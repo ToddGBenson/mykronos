@@ -99,6 +99,8 @@ LINUX_ABSENT_TASKS = {
 HOST_CHECK_TASKS = {
     ("thehub.yml", "post-merge", "report-verdict"),
     ("thehub.yml", "container-tiers", "fetch-image"),
+    # TheHub #62487: api-inventory checks the commit in its own image.
+    ("thehub.yml", "api-inventory", "fetch-image"),
     *(
         ("thehub.yml", job, "linux-verdict")
         for job in ("pr-gates", "gate-smoke", "container-tiers", "unit")
