@@ -88,7 +88,11 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # reaches twice because one YAML alias sits under on_error and on_failure
 # (+7); `export-tree` in unit (+1); the uploader line moved to `upload-unit`.
 # thehub 57 -> 58 (TheHub #62421): container-tiers' `digest-verdict`.
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 58, "personal-soc": 6}
+# thehub 58 -> 59 (TheHub #62487): `export-tree` in api-inventory, which now
+# runs in the commit's own image the way container-tiers does.
+# thehub 59 -> 60 (TheHub #62487, Fable on #803): memory-guard around the
+# api-inventory backend in `check-inventory`.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 60, "personal-soc": 6}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:

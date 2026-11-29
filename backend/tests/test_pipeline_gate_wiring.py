@@ -111,7 +111,9 @@ REQUIRED_GATE: dict[str, dict[str, list[str]]] = {
     # `["deploy-demo"]` from #59999; the set of analysers that must pass is
     # unchanged, and the demo deploy is no longer a precondition of a verdict.
     "oracle-gate": {"source": sorted((*ANALYSERS, "unit"))},
-    "api-inventory": {"source": ["deploy-demo"]},
+    # TheHub #62487: behind `build`, in the commit's own image, checking a
+    # loopback backend of its own. It read the demo, which is off since 11-18.
+    "api-inventory": {"source": ["build"]},
     "dast-demo": {"source": ["deploy-demo"]},
     "functional-demo": {"source": ["deploy-demo"]},
 }
@@ -197,6 +199,11 @@ EXPLAINED_DIVERGENCE = {
         "ours names `unit` beside the six analysers, which no longer wait on "
         "it (2026-10-21, same decision as the entry above); the mirror "
         "follows on the next export after set-pipeline"
+    ),
+    "api-inventory: get source passed: ours=['build'] theirs=['deploy-demo']": (
+        "ours since TheHub #62487: the job checks a loopback backend of its own "
+        "in the commit's image instead of the demo, which is off. TheHub's "
+        "read-only mirror follows on the next export after set-pipeline"
     ),
     "functional-demo": (
         "ours only, added 2026-10-17: TheHub's tests/functional suite against "
@@ -371,9 +378,11 @@ class TestTheCommittedGate:
         )
 
     def test_the_demo_lanes_stay_behind_the_demo_deploy(self) -> None:
-        """The other half of #349: these two genuinely need a running demo."""
+        """The other half of #349: these genuinely need a running demo.
+        `api-inventory` left them with TheHub #62487: it checks a backend of
+        its own, in the commit's image, behind `build`."""
         gate = committed_gates()
-        for job in ("dast-demo", "api-inventory", "functional-demo"):
+        for job in ("dast-demo", "functional-demo"):
             assert "deploy-demo" in closure(gate, job), f"`{job}` no longer waits for demo"
 
     def test_the_gate_says_what_it_did_not_measure(self) -> None:

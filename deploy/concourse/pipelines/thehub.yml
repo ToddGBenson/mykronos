@@ -6846,24 +6846,133 @@ jobs:
       do:
         - <<: *hub_report
           params: { <<: *hub_params, STAGE: api_inventory, STATUS: aborted, TARGET_ENV: demo }
+    # [TheHub #62487] Behind `build`, in the commit's own image, against a
+    # backend of its own. It read the demo through ((thehub-demo-url)) behind
+    # `deploy-demo`; the demo has been off since 11-18, so the job never
+    # started and its last builds were red against a backend that was gone.
+    # TheHub's scripts/ci/api-inventory-ephemeral.sh starts the commit's
+    # backend on loopback inside this task (a throwaway sqlite, a dummy gate
+    # token, frontend/ beside it), waits for /health, runs the check and
+    # stops it on every exit. Nothing outside the task can reach it, and it
+    # is never the demo or production. `dast-prod` seeds its crawl from
+    # source/docs/api/inventory.json with its own target, so it never read
+    # this job's. The `demo` TARGET_ENV on the reports above is unchanged:
+    # the Hub's stage history for this lane keeps one environment.
     plan:
       - get: source
         attempts: *retry_fetch
         trigger: true
-        passed: [deploy-demo]
+        passed: [build]
       - get: python
         attempts: *retry_fetch
-      - *preflight
+      - get: image-fetcher
+        attempts: *retry_fetch
+      # Tagged: memory-guard's budget makes this a heavy job, and every
+      # task of one runs on this host (test_concourse_worker_tags.py).
+      - <<: *preflight
+        tags: [thehub]
+      - <<: *export_tree
+        image: python
+      - load_var: sha
+        file: commit/sha
+        format: trim
+        reveal: true
+      - <<: *fetch_image
+        params:
+          REPOSITORY: ((registry))/thehub
+          TAG: ((.:sha))
+      # [TheHub #62487, Fable on #803] Two tasks. `check-inventory` starts
+      # the backend and checks it, and holds NO Mykronos credential:
+      # TheHub's script also starts the backend under `env -i`, but the token
+      # is not in this container at all. `report-inventory` alone gets
+      # MYKRONOS_TOKEN and uploads the verdict. That is the split
+      # `dast-staging` made with `report-dast` (TheHub #62099).
       - task: check-inventory
+        tags: [thehub]
         container_limits: {cpu: 512}
         timeout: 20m
-        image: python
+        image: thehub-image
+        input_mapping: { source: tree }
         params:
-          <<: *mykronos_env
-          TARGET_URL: ((thehub-demo-url))
+          # TheHub's script refuses to start a backend without this: the
+          # task container is throwaway, so a backend in it is too.
+          API_INVENTORY_DISPOSABLE: "1"
+          # [#61106] memory-guard, not `container_limits.memory`, which runc
+          # refuses on these workers (test_thehub_task_limits.py). The budget
+          # covers the backend and the checker together, well under this
+          # host's 3g worker, so the kill is named before the cgroup picks a
+          # victim (thehub/unit #456 on worker-1 was exit 137 with no name).
+          # The job stays in `dast` only: `pytest-memory` is for the full
+          # suites alone (test_thehub_serial_lanes.py).
+          MEMORY_GUARD: *memory_guard
+          MEMORY_BUDGET_MB: "1536"
         config:
           platform: linux
-          inputs: [{ name: source }]
+          inputs: [{ name: source }, { name: commit }]
+          # `checked` carries the verdict to `report-inventory`. `infra` is
+          # written only when nothing was judged; this task installs no
+          # uploader, so nothing else can write it.
+          outputs: [{ name: checked }, { name: infra }]
+          run:
+            path: bash
+            # `-c`, not `-ec`: every outcome here is a captured exit code.
+            args:
+              - -c
+              - |
+                set -uo pipefail
+                cd source
+
+                # No verdict: say why where the hooks read it (`infra/reason`),
+                # so TheHub hears errored, not failed, and stop.
+                no_verdict() {
+                  printf '%s\n' "$2" > ../infra/reason
+                  printf '%s\n' "$1" > ../infra/exit_code
+                  echo "::error:: $2"
+                  exit "$1"
+                }
+
+                # A commit from before TheHub #62487 has no script to start a
+                # backend with. It cannot be judged, and says so, the same way
+                # container-tiers refuses a commit that predates its script.
+                if [ ! -f scripts/ci/api-inventory-ephemeral.sh ]; then
+                  no_verdict 2 "NO VERDICT: this commit predates scripts/ci/api-inventory-ephemeral.sh (TheHub #62487), so its API cannot be checked in its own image. Judge a newer commit."
+                fi
+
+                # The check's exit: 0 the committed inventory matches this
+                # commit's own API, 1 it has drifted (both verdicts); 75 the
+                # backend could not be brought up, 2 the script refused to run,
+                # 137 memory (none of them a verdict).
+                MEMGUARD="$(mktemp -d)"
+                MEMORY_GUARD_DIR="$MEMGUARD" MEMORY_GUARD_LABEL="the api-inventory backend and check" \
+                  python -c "$MEMORY_GUARD" bash scripts/ci/api-inventory-ephemeral.sh "$PWD" < /dev/null 2>&1 \
+                  | tee ../checked/inventory.txt
+                rc=${PIPESTATUS[0]}
+
+                case "$rc" in
+                  0)
+                    echo "The committed inventory matches this commit's own API." ;;
+                  1)
+                    echo "The committed inventory has drifted from this commit's own API." ;;
+                  137)
+                    reason="$(head -c 1000 "$MEMGUARD/reason" 2>/dev/null || true)"
+                    no_verdict 137 "${reason:-INFRASTRUCTURE, NOT A VERDICT: killed: out of memory - the api-inventory backend and check exited 137, so the API was not checked.}" ;;
+                  75)
+                    no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the api-inventory backend could not be brought up in this task, so the API was not checked. The task's output has the reason." ;;
+                  *)
+                    no_verdict "$rc" "NO VERDICT: api-inventory-ephemeral.sh exited ${rc} without checking the API (2 is a refusal: see the task's output)." ;;
+                esac
+                printf '%s\n' "$rc" > ../checked/rc
+      - task: report-inventory
+        tags: [thehub]
+        container_limits: {cpu: 512}
+        timeout: 10m
+        image: python
+        input_mapping: { source: tree }
+        params:
+          <<: *mykronos_env
+        config:
+          platform: linux
+          inputs: [{ name: source }, { name: commit }, { name: checked }]
           outputs: [{ name: results }]
           run:
             path: bash
@@ -6871,9 +6980,13 @@ jobs:
               - -ec
               - |
                 set -uo pipefail
+                COMMIT_SHA="$(tr -d '[:space:]' < commit/sha)"
+                rc="$(tr -dc '0-9' < checked/rc)"
+                test -n "$rc" || { echo "::error::check-inventory handed over no exit code."; exit 1; }
                 # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
                 # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
+                # note at the top of `anchors:`. git is for the uploader's
+                # `pip install git+https://...`.
                 echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
                 apt-get update -qq && apt-get install -y -qq git >/dev/null
                 cd source
@@ -6885,39 +6998,19 @@ jobs:
                 # ever checked. `qa`/`junit` for the same reason the lint lane
                 # uses it: one registered adapter for the capability
                 # (`adapters/registry.py`), and quality stages record a run and
-                # never a finding (D-046).
-                #
-                # No dependencies for the check itself: the generator uses only
-                # the standard library, precisely so this job needs nothing
-                # installed and cannot fail for a reason unrelated to the API.
-                # `set +e` for the same reason as `dependencies` and
-                # `lint-and-types`: `bash -ec` plus pipefail means a non-zero
-                # exit through a pipe kills the shell before ${PIPESTATUS} is
-                # read. `--check` exits non-zero precisely when the inventory
-                # has drifted, which is the case every branch below exists to
-                # describe.
-                set +e
-                rc=0
-                python scripts/api_inventory.py --url "$TARGET_URL" --check 2>&1 \
-                  | tee /tmp/inventory.txt
-                rc=${PIPESTATUS[0]}
-                set -e
-
-                if [ "$rc" -eq 0 ]; then
-                  echo "The committed inventory matches the deployed API."
-                fi
-
+                # never a finding (D-046). Only a verdict reaches here:
+                # `check-inventory` stops the job on anything else.
                 bash -c "$MYKRONOS_INSTALL_UPLOADER"
                 python -m mykronos.junit_stage \
                   --out ../results/api-inventory.xml --suite api-inventory \
-                  --case "inventory:${rc}:/tmp/inventory.txt"
+                  --case "inventory:${rc}:../checked/inventory.txt"
                 upload_rc=0
                 MYKRONOS_JOB=api-inventory python -m mykronos.upload \
                   --capability qa --tool junit \
                   --results-path ../results \
                   --ingestion-url "$MYKRONOS_URL" --token "$MYKRONOS_TOKEN" \
                   --repo ToddGBenson/TheHub \
-                  --commit-sha "$(git rev-parse HEAD)" \
+                  --commit-sha "$COMMIT_SHA" \
                   --branch "$SCANNED_BRANCH" --workspace "$PWD" \
                   --severity-threshold low --blocking false || upload_rc=$?
 
@@ -6933,7 +7026,6 @@ jobs:
                   echo "::error::Uploading the api-inventory results to Mykronos failed (exit $upload_rc) - this run is NOT on record there."
                   exit "$upload_rc"
                 fi
-
   # -- Functional: the deployed demo, as a visitor reaches it ------------------
   #
   # MyKronos defines `functional` and TheHub never reported one: the lake held

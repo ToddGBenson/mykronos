@@ -99,6 +99,13 @@ LINUX_ABSENT_TASKS = {
 HOST_CHECK_TASKS = {
     ("thehub.yml", "post-merge", "report-verdict"),
     ("thehub.yml", "container-tiers", "fetch-image"),
+    # TheHub #62487: api-inventory checks the commit in its own image.
+    ("thehub.yml", "api-inventory", "fetch-image"),
+    # TheHub #62487 (Fable on #803): starts the backend and checks it. It
+    # installs nothing, and writes infra/reason only when nothing was judged
+    # (75, 2, 137); a verdict goes on in `checked/` to report-inventory,
+    # which uploads and declares no infra.
+    ("thehub.yml", "api-inventory", "check-inventory"),
     *(
         ("thehub.yml", job, "linux-verdict")
         for job in ("pr-gates", "gate-smoke", "container-tiers", "unit")
