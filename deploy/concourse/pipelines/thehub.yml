@@ -6821,24 +6821,49 @@ jobs:
       do:
         - <<: *hub_report
           params: { <<: *hub_params, STAGE: api_inventory, STATUS: aborted, TARGET_ENV: demo }
+    # [TheHub #62487] Behind `build`, in the commit's own image, against a
+    # backend of its own. It read the demo through ((thehub-demo-url)) behind
+    # `deploy-demo`; the demo has been off since 11-18, so the job never
+    # started and its last builds were red against a backend that was gone.
+    # TheHub's scripts/ci/api-inventory-ephemeral.sh starts the commit's
+    # backend on loopback inside this task (a throwaway sqlite, a dummy gate
+    # token, frontend/ beside it), waits for /health, runs the check and
+    # stops it on every exit. Nothing outside the task can reach it, and it
+    # is never the demo or production. `dast-prod` seeds its crawl from
+    # source/docs/api/inventory.json with its own target, so it never read
+    # this job's. The `demo` TARGET_ENV on the reports above is unchanged:
+    # the Hub's stage history for this lane keeps one environment.
     plan:
       - get: source
         attempts: *retry_fetch
         trigger: true
-        passed: [deploy-demo]
+        passed: [build]
       - get: python
         attempts: *retry_fetch
+      - get: image-fetcher
+        attempts: *retry_fetch
       - *preflight
+      - <<: *export_tree
+        image: python
+      - load_var: sha
+        file: commit/sha
+        format: trim
+        reveal: true
+      - <<: *fetch_image
+        params:
+          REPOSITORY: ((registry))/thehub
+          TAG: ((.:sha))
       - task: check-inventory
+        tags: [thehub]
         container_limits: {cpu: 512}
         timeout: 20m
-        image: python
+        image: thehub-image
+        input_mapping: { source: tree }
         params:
           <<: *mykronos_env
-          TARGET_URL: ((thehub-demo-url))
         config:
           platform: linux
-          inputs: [{ name: source }]
+          inputs: [{ name: source }, { name: commit }]
           outputs: [{ name: results }]
           run:
             path: bash
@@ -6846,12 +6871,22 @@ jobs:
               - -ec
               - |
                 set -uo pipefail
+                COMMIT_SHA="$(tr -d '[:space:]' < commit/sha)"
                 # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
                 # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
+                # note at the top of `anchors:`. git is for the uploader's
+                # `pip install git+https://...`; TheHub's image does not ship it.
                 echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
                 apt-get update -qq && apt-get install -y -qq git >/dev/null
                 cd source
+                # A commit from before TheHub #62487 has no script to start a
+                # backend with. It cannot be judged, and says so, the same way
+                # container-tiers refuses a commit that predates its script.
+                if [ ! -f scripts/ci/api-inventory-ephemeral.sh ]; then
+                  echo "::error::This commit predates scripts/ci/api-inventory-ephemeral.sh (TheHub #62487),"
+                  echo "::error::so its API cannot be checked in its own image. Judge a newer commit."
+                  exit 2
+                fi
 
                 # PS-1: this lane ran on every deploy and told Mykronos
                 # nothing. It reported its stage to TheHub's own lifecycle and
@@ -6873,13 +6908,13 @@ jobs:
                 # describe.
                 set +e
                 rc=0
-                python scripts/api_inventory.py --url "$TARGET_URL" --check 2>&1 \
+                bash scripts/ci/api-inventory-ephemeral.sh "$PWD" < /dev/null 2>&1 \
                   | tee /tmp/inventory.txt
                 rc=${PIPESTATUS[0]}
                 set -e
 
                 if [ "$rc" -eq 0 ]; then
-                  echo "The committed inventory matches the deployed API."
+                  echo "The committed inventory matches this commit's own API."
                 fi
 
                 bash -c "$MYKRONOS_INSTALL_UPLOADER"
@@ -6892,7 +6927,7 @@ jobs:
                   --results-path ../results \
                   --ingestion-url "$MYKRONOS_URL" --token "$MYKRONOS_TOKEN" \
                   --repo ToddGBenson/TheHub \
-                  --commit-sha "$(git rev-parse HEAD)" \
+                  --commit-sha "$COMMIT_SHA" \
                   --branch "$SCANNED_BRANCH" --workspace "$PWD" \
                   --severity-threshold low --blocking false || upload_rc=$?
 
