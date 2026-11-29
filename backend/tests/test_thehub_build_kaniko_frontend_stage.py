@@ -106,7 +106,9 @@ def _run(
     # Prints each argument and, like kaniko, writes the pushed digest to
     # --digest-file without a newline. Then it empties /busybox, as kaniko's
     # build does.
-    write = "" if digest is None else f"  [ \"$prev\" = --digest-file ] && printf '%s' '{digest}' > \"$a\"\n"
+    write = ""
+    if digest is not None:
+        write = f"  [ \"$prev\" = --digest-file ] && printf '%s' '{digest}' > \"$a\"\n"
     stub.write_text(
         "#!/bin/sh\nprev=''\nfor a in \"$@\"; do echo \"ARG $a\";\n"
         f"{write}"
@@ -219,7 +221,9 @@ def test_a_build_whose_digest_is_not_a_sha256_fails(tmp_path: Path, digest: str 
     rc, output, _ = _run(tmp_path, DOCKERFILE, digest=digest)
     assert rc != 0, f"the build passed with digest {digest!r}:\n{output}"
     assert "#62515" in output
-    assert not re.search(r"(?m)^pushed \S+ at", output), "a `pushed` line was printed with no usable digest"
+    assert not re.search(r"(?m)^pushed \S+ at", output), (
+        "a `pushed` line was printed with no usable digest"
+    )
 
 
 def test_a_dockerfile_without_the_stage_copy_is_built_as_committed(tmp_path: Path) -> None:
