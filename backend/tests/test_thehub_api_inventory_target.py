@@ -17,8 +17,9 @@ so it is unaffected; the last test here pins that.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import yaml
 
