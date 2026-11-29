@@ -6867,7 +6867,10 @@ jobs:
         attempts: *retry_fetch
       - get: image-fetcher
         attempts: *retry_fetch
-      - *preflight
+      # Tagged: memory-guard's budget makes this a heavy job, and every
+      # task of one runs on this host (test_concourse_worker_tags.py).
+      - <<: *preflight
+        tags: [thehub]
       - <<: *export_tree
         image: python
       - load_var: sha
@@ -6960,6 +6963,7 @@ jobs:
                 esac
                 printf '%s\n' "$rc" > ../checked/rc
       - task: report-inventory
+        tags: [thehub]
         container_limits: {cpu: 512}
         timeout: 10m
         image: python

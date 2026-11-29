@@ -160,7 +160,8 @@ def test_the_backend_runs_under_memory_guard_with_a_budget() -> None:
     assert int(params.get("MEMORY_BUDGET_MB") or 0) > 0
     assert "memory" not in (task.get("container_limits") or {})
     script = task["config"]["run"]["args"][-1]
-    assert re.search(r'python -c "\$MEMORY_GUARD" bash scripts/ci/api-inventory-ephemeral\.sh', script)
+    guarded = r'python -c "\$MEMORY_GUARD" bash scripts/ci/api-inventory-ephemeral\.sh'
+    assert re.search(guarded, script), "the backend does not run under memory-guard"
 
 
 def test_the_check_publishes_infra_for_the_hooks() -> None:

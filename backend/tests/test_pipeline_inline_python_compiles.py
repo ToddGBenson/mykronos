@@ -90,7 +90,9 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # thehub 57 -> 58 (TheHub #62421): container-tiers' `digest-verdict`.
 # thehub 58 -> 59 (TheHub #62487): `export-tree` in api-inventory, which now
 # runs in the commit's own image the way container-tiers does.
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 59, "personal-soc": 6}
+# thehub 59 -> 60 (TheHub #62487, Fable on #803): memory-guard around the
+# api-inventory backend in `check-inventory`.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 60, "personal-soc": 6}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
