@@ -18,6 +18,16 @@ every layer. The Dockerfile's own stamp step then stamps sw.js and fails the
 build if it does not carry the commit.
 
 These run the job's real script with a stub executor.
+
+The stub also does what kaniko does to the task's own filesystem (TheHub
+#62515). Kaniko builds into its root filesystem, and a multi-stage build
+takes /busybox with it (thehub/image-refresh met this on 2026-10-14). So
+once the executor returns, only the shell's builtins are left. Builds 258
+and 259 printed "/busybox/sh: cat: not found" and an empty digest, and still
+passed. Every `risk_gate.py digest-verdict` then read "printed 0 `pushed ...
+at` lines", and every fast deploy was refused. The script runs with its tools
+in a stand-in /busybox, which the stub empties, and the digest must still be
+printed. A digest that isn't sha256:<64 hex> must fail the build.
 """
 
 from __future__ import annotations
@@ -38,6 +48,12 @@ TASK = "kaniko"
 EXECUTOR = "/kaniko/executor"
 SHA = "a" * 40
 DIGEST = "sha256:" + "d" * 64
+# What TheHub's scripts/lib/risk_gate.py reads from this step's log, verbatim:
+# exactly one such line, or the digest is "not-built-by-ci".
+PUSHED = re.compile(rf"^pushed \S+/thehub:{SHA} at (sha256:[0-9a-f]{{64}})$", re.M)
+# The external tools the script may use BEFORE the executor, from the kaniko
+# image's /busybox. After it, none of them is there.
+BUSYBOX = ("awk", "cat", "cp", "grep", "head", "mkdir", "rm", "sed", "tail", "tr", "wc")
 
 STAGE_COPY = "COPY --from=frontend / /app/frontend/"
 BAKED = ["COPY .ci-frontend/ /app/frontend/", "RUN rm -rf /app/.ci-frontend"]
@@ -60,18 +76,42 @@ def _script() -> str:
     return str(step["config"]["run"]["args"][-1])
 
 
-def _run(tmp_path: Path, dockerfile: str, frontend: bool = True) -> tuple[int, str, list[str]]:
-    """Run the task's script; returns (rc, output, the args kaniko got)."""
+def _busybox(tmp_path: Path) -> Path:
+    """A stand-in for the kaniko image's /busybox, the script's only PATH."""
+    box = tmp_path / "busybox"
+    box.mkdir()
+    for tool in BUSYBOX:
+        real = shutil.which(tool)
+        if real is None:
+            continue
+        wrapper = box / tool
+        wrapper.write_text(f"#!/bin/sh\nexec '{Path(real).as_posix()}' \"$@\"\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+    return box
+
+
+def _run(
+    tmp_path: Path, dockerfile: str, frontend: bool = True, digest: str | None = DIGEST
+) -> tuple[int, str, list[str]]:
+    """Run the task's script; returns (rc, output, the args kaniko got).
+
+    `digest` is what the stub writes to --digest-file (None: no file at all).
+    """
     sh = shutil.which("bash")
-    if sh is None:
+    rm = shutil.which("rm")
+    if sh is None or rm is None:
         pytest.skip("no bash on this host")
+    box = _busybox(tmp_path)
     stub = tmp_path / "executor"
     # Prints each argument and, like kaniko, writes the pushed digest to
-    # --digest-file.
+    # --digest-file without a newline. Then it empties /busybox, as kaniko's
+    # build does.
+    write = "" if digest is None else f"  [ \"$prev\" = --digest-file ] && printf '%s' '{digest}' > \"$a\"\n"
     stub.write_text(
         "#!/bin/sh\nprev=''\nfor a in \"$@\"; do echo \"ARG $a\";\n"
-        f"  [ \"$prev\" = --digest-file ] && printf '%s' '{DIGEST}' > \"$a\"\n"
-        "  prev=\"$a\"; done\n",
+        f"{write}"
+        "  prev=\"$a\"; done\n"
+        f"'{Path(rm).as_posix()}' -f '{box.as_posix()}'/*\n",
         encoding="utf-8",
     )
     (tmp_path / "meta").mkdir()
@@ -88,9 +128,9 @@ def _run(tmp_path: Path, dockerfile: str, frontend: bool = True) -> tuple[int, s
     script = _script()
     assert EXECUTOR in script, f"{JOB}/{TASK} no longer calls {EXECUTOR}"
     out = subprocess.run(
-        [sh, "-ec", script.replace(EXECUTOR, f"sh '{stub.as_posix()}'")],
+        [sh, "-ec", script.replace(EXECUTOR, f"'{Path(sh).as_posix()}' '{stub.as_posix()}'")],
         cwd=tmp_path,
-        env={"REGISTRY": "registry.invalid", "PATH": "/usr/bin:/bin"},
+        env={"REGISTRY": "registry.invalid", "PATH": str(box)},
         capture_output=True,
         text=True,
         timeout=60,
@@ -138,6 +178,48 @@ def test_the_pushed_digest_is_printed(tmp_path: Path) -> None:
     assert rc == 0, output
     assert args[args.index("--digest-file") + 1] == "meta/digest"
     assert f"pushed registry.invalid/thehub:{SHA} at {DIGEST}" in output
+
+
+def test_the_digest_is_printed_once_the_executor_has_taken_busybox(tmp_path: Path) -> None:
+    """TheHub #62515: after the executor only builtins run, and risk_gate.py
+    reads exactly one `pushed <ref>/thehub:<sha> at sha256:<64 hex>` line."""
+    rc, output, _ = _run(tmp_path, DOCKERFILE)
+    assert rc == 0, output
+    assert PUSHED.findall(output) == [DIGEST], (
+        "risk_gate.py digest-verdict needs exactly one `pushed ... at <digest>` line "
+        f"from this step, and finds {PUSHED.findall(output)!r}; anything after "
+        f"{EXECUTOR} must be a shell builtin, since kaniko removed /busybox.\n{output}"
+    )
+
+
+def test_the_stand_in_busybox_is_there_before_the_executor_and_gone_after(tmp_path: Path) -> None:
+    """Guard on the harness above: `cat meta/sha` before the build works (the
+    tag carries the commit), and the stub leaves nothing behind it."""
+    rc, output, args = _run(tmp_path, DOCKERFILE)
+    assert rc == 0, output
+    assert args[args.index("--destination") + 1] == f"registry.invalid/thehub:{SHA}"
+    assert list((tmp_path / "busybox").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "digest",
+    [
+        None,  # no file at all
+        "",  # builds 258 and 259 printed this and passed
+        "sha256:short",
+        "sha256:" + "d" * 63,
+        "sha256:" + "d" * 65,
+        "sha256:" + "D" * 64,
+        "sha512:" + "d" * 64,
+        "d" * 64,
+    ],
+)
+def test_a_build_whose_digest_is_not_a_sha256_fails(tmp_path: Path, digest: str | None) -> None:
+    """A build must never pass with a digest no verdict can name (TheHub #62515)."""
+    rc, output, _ = _run(tmp_path, DOCKERFILE, digest=digest)
+    assert rc != 0, f"the build passed with digest {digest!r}:\n{output}"
+    assert "#62515" in output
+    assert not re.search(r"(?m)^pushed \S+ at", output), "a `pushed` line was printed with no usable digest"
 
 
 def test_a_dockerfile_without_the_stage_copy_is_built_as_committed(tmp_path: Path) -> None:
