@@ -4993,8 +4993,33 @@ jobs:
                   --digest-file meta/digest \
                   --insecure --skip-tls-verify \
                   --single-snapshot
-                # The digest container-tiers' verdict will name (#62421).
-                echo "pushed ${REGISTRY}/thehub:${SHA} at $(cat meta/digest)"
+                # The digest container-tiers' verdict will name (#62421), printed
+                # as the one line TheHub's risk_gate.py digest-verdict reads:
+                # `pushed <ref>/thehub:<sha> at sha256:<64 hex>`.
+                #
+                # [TheHub #62515] Shell builtins only from here on. Kaniko builds
+                # into this container's own root filesystem, and a multi-stage
+                # build takes /busybox with it (image-refresh met the same thing on
+                # 2026-10-14), so `cat` is gone once the executor returns. Builds
+                # 258 and 259 printed "/busybox/sh: cat: not found" and an empty
+                # digest, passed, and every fast deploy read "not-built-by-ci".
+                # `read` is a builtin. Kaniko writes the file without a newline, so
+                # read's status is no test: the value is. A digest that is not
+                # sha256:<64 hex> fails the build here, by name.
+                DIGEST=
+                read -r DIGEST < meta/digest || true
+                HEX=${DIGEST#sha256:}
+                case "$HEX" in
+                  "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+                esac
+                case "${#HEX}" in
+                  64) ;;
+                  *)
+                    echo "kaniko: ${REGISTRY}/thehub:${SHA} was built but meta/digest holds '${DIGEST}', not sha256:<64 hex>, so no verdict can name the image (TheHub #62515)" >&2
+                    exit 1
+                    ;;
+                esac
+                echo "pushed ${REGISTRY}/thehub:${SHA} at ${DIGEST}"
 
   # == Stage 3: security ====================================================
   #
