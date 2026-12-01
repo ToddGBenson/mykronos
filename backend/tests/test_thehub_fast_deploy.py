@@ -76,9 +76,10 @@ TARGET_VERDICT_MINUTES = 45.0
 # unit 29.8, build 7.5, containers 8.1, container-tiers 32.9, oracle-gate 2.2,
 # api-inventory 7.0; post-merge 1-6.5 (replayed at 6.5). The job, not the
 # kaniko step: container-tiers starts when build's JOB ends, 0.8-4.3m after
-# kaniko does. At these medians the replay gives ~40.4m. The 45m holds with
-# build up to about its 75th-80th percentile (its p90 of 13.2 gives 45.2m);
-# every p90 at once is over target, which the PR states as residual risk.
+# kaniko does. At these medians the replay gives 40.4m. The 45m holds with
+# build's job up to ~12.1m, about its 75th-80th percentile (its p90 of 13.2
+# gives 46.1m); every p90 at once is over target, which the PR states as
+# residual risk.
 MEASURED = {
     "unit": 29.8, "build": 7.5, "containers": 8.1, "container-tiers": 32.9,
     "oracle-gate": 2.2, "post-merge": 6.5,
