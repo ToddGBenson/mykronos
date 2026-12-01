@@ -389,6 +389,13 @@ class CommitInfo:
     message: str
     url: str = ""
     committed_at: datetime | None = None
+    #: How many parents it has (2 for a merge), its author's login and
+    #: whether GitHub verified its signature: what TheHub #62418's builder
+    #: reading needs to excuse a merge or a signed Dependabot commit. Read by
+    #: `compare` only; elsewhere the defaults (one parent, unknown author).
+    parents: int = 1
+    author: str = ""
+    verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -1994,6 +2001,11 @@ class RestGitHubClient:
                 url=str(c.get("html_url") or ""),
                 committed_at=_parse_time(
                     ((c.get("commit") or {}).get("committer") or {}).get("date")
+                ),
+                parents=len(c.get("parents") or []) or 1,
+                author=str((c.get("author") or {}).get("login") or ""),
+                verified=bool(
+                    ((c.get("commit") or {}).get("verification") or {}).get("verified")
                 ),
             )
             for c in item.get("commits") or []

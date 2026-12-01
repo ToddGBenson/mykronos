@@ -159,6 +159,8 @@ EXACT_IDS = frozenset(
         "claude-opus-5-5",
         # Claude Sonnet 4.6 has no dated snapshot; this is its id (TheHub #61124).
         "claude-sonnet-4-6",
+        # The pull request reviewer's alternate model (TheHub #62418).
+        "claude-fable-5-2",
     }
 )
 

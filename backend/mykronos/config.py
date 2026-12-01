@@ -506,6 +506,32 @@ class Settings(BaseSettings):
             "reviewed change (D-167)."
         ),
     )
+    reviewer_alternate_model: str = Field(
+        default="claude-fable-5-2",  # D-167 alternate (TheHub #62418)
+        description=(
+            "The second model the platform reviewer may run, for pull request "
+            "merges only (TheHub #62418). Under `pull_request_reviewer_rule: "
+            "per_pr` the platform picks `reviewer_model`, and this one when "
+            "`reviewer_model` is a model the change names, so the reviewer is never "
+            "the builder's model. An exact id, like `reviewer_model`; a delegation "
+            "must name it before its approvals count. Empty turns it off."
+        ),
+    )
+    pull_request_reviewer_rule: str = Field(
+        default="per_pr",
+        description=(
+            "THE reviewer-model rule for pull request merges (TheHub #62418), one "
+            "setting so the operator's decision is a value, not a rewrite. "
+            "`per_pr` (option b; the operator's decided policy, 2026-12-01, not "
+            "merely a default): the platform picks per pull request "
+            "the first of `reviewer_model`, `reviewer_alternate_model` that is not "
+            "a model the change names. `different_family` (option a): only "
+            "`reviewer_model`, and only for a change whose builders are of another "
+            "vendor lineage, so a Claude build waits for a person. Any other value "
+            "picks no reviewer. An agent approval is checked against it again "
+            "when the `independent-review` check is posted."
+        ),
+    )
     threat_model_sync_interval_seconds: int = Field(
         default=21_600,
         ge=300,
