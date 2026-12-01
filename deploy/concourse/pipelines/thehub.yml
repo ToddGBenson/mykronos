@@ -604,11 +604,24 @@ anchors:
   # A head it cannot read (GitHub down, the key refused, no git) is NOT a
   # supersede: the job runs exactly as before. Fail open, because the cost
   # of a wrong stop is a lost verdict and the cost of a missed one is time.
+  # "Cannot read" includes a hang: apt-get, ls-remote and fetch each have
+  # their own deadline that ends in carry_on, well inside the step's 5m cap.
+  # The cap is a backstop only: a step that hits it ends failed with no
+  # infra/reason, which reads as a red on the newest head (#1244 review, B3).
+  #
+  # [skip ci]. The `source` resource has no disable_ci_skip, so Concourse
+  # never emits a commit whose message holds [skip ci] or [ci skip]. A head
+  # like that has no chain of its own, and stopping the commit under it
+  # would leave nothing newer to judge (#1244 review, B2). So a newer head
+  # stops this build only when the first-parent commits after it hold one
+  # the resource would build. If those commits cannot be fetched, carry on.
+  # SUPERSEDED_CALL_TIMEOUT is unset in the pipeline (45s); the tests
+  # shorten it.
   superseded: &superseded
     task: superseded
     tags: [thehub]
     container_limits: {cpu: 512}
-    timeout: 3m
+    timeout: 5m
     image: python
     params:
       SOURCE_DEPLOY_KEY: ((source-deploy-key))
@@ -625,28 +638,37 @@ anchors:
           - |
             set -u
             carry_on() { echo "superseded: could not read $1; carrying on as the head (TheHub #62433)."; exit 0; }
+            is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+            t=${SUPERSEDED_CALL_TIMEOUT:-45}
             if ! command -v git >/dev/null 2>&1; then
               # #59976: IPv4 for apt, as everywhere in this file.
               echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 2>/dev/null || true
-              { apt-get update -qq && apt-get install -y -qq git openssh-client; } >/dev/null 2>&1 || carry_on "git (apt failed)"
+              { timeout -k 5 60 apt-get update -qq && timeout -k 5 90 apt-get install -y -qq git openssh-client; } >/dev/null 2>&1 || carry_on "git (apt failed or timed out)"
             fi
             own=$(git -C source rev-parse HEAD 2>/dev/null) || carry_on "this build's commit"
+            is_sha "$own" || carry_on "this build's commit (not a sha)"
             # The `pick` / `secrets` pattern: the read-only deploy key, GitHub's
             # published host key, BatchMode so a prompt is an exit code.
             install -d -m 700 /tmp/ssh
             ( umask 077; printf '%s\n' "$SOURCE_DEPLOY_KEY" > /tmp/ssh/id )
             echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > /tmp/ssh/known_hosts
             trap 'rm -rf /tmp/ssh' EXIT
-            ssh_cmd="ssh -i /tmp/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=/tmp/ssh/known_hosts -o StrictHostKeyChecking=yes"
-            refs=$(GIT_SSH_COMMAND="$ssh_cmd" git ls-remote "$REPO_URI" "refs/heads/${BRANCH}" 2>&1) \
-              || carry_on "the head of ${BRANCH} ($(printf '%s' "$refs" | tail -n1 | head -c 200))"
-            head=$(printf '%s\n' "$refs" | awk -v ref="refs/heads/${BRANCH}" '$2 == ref {print $1}')
-            case "$head" in
-              [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
-              *) carry_on "the head of ${BRANCH} (no such ref)" ;;
-            esac
+            export GIT_SSH_COMMAND="ssh -i /tmp/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o UserKnownHostsFile=/tmp/ssh/known_hosts -o StrictHostKeyChecking=yes"
+            # Output to a file, not $(...): a killed git can leave ssh holding a pipe open.
+            timeout -k 5 "$t" git ls-remote "$REPO_URI" "refs/heads/${BRANCH}" > /tmp/refs 2>&1 \
+              || carry_on "the head of ${BRANCH} ($(tail -n1 /tmp/refs | head -c 200))"
+            head=$(awk -v ref="refs/heads/${BRANCH}" '$2 == ref {print $1}' /tmp/refs)
+            is_sha "$head" || carry_on "the head of ${BRANCH} (no such ref)"
             if [ "$head" = "$own" ]; then
               echo "superseded: ${own:0:12} is still the head of ${BRANCH}; carrying on."
+              exit 0
+            fi
+            timeout -k 5 "$t" git -C source fetch -q "$REPO_URI" "refs/heads/${BRANCH}" > /tmp/fetched 2>&1 \
+              || carry_on "the commits after ${own:0:12} ($(tail -n1 /tmp/fetched | head -c 200))"
+            newer=$(git -C source rev-list --first-parent --invert-grep --grep='\[ci skip\]' --grep='\[skip ci\]' "${own}..FETCH_HEAD" 2>/dev/null) \
+              || carry_on "the commits after ${own:0:12}"
+            if [ -z "$newer" ]; then
+              echo "superseded: every commit after ${own:0:12} on ${BRANCH} is [skip ci], so Concourse builds none of them; carrying on."
               exit 0
             fi
             reason="SUPERSEDED, NOT A VERDICT: ${BRANCH} moved from ${own:0:12} to ${head:0:12} while this build waited, so it stopped before its heavy step and judged nothing. The newer head runs its own chain; risk_gate judges that one (TheHub #62433)."
