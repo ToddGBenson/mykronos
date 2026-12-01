@@ -653,9 +653,9 @@ anchors:
             ( umask 077; printf '%s\n' "$SOURCE_DEPLOY_KEY" > /tmp/ssh/id )
             echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > /tmp/ssh/known_hosts
             trap 'rm -rf /tmp/ssh' EXIT
-            export GIT_SSH_COMMAND="ssh -i /tmp/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o UserKnownHostsFile=/tmp/ssh/known_hosts -o StrictHostKeyChecking=yes"
+            ssh_cmd="ssh -i /tmp/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o UserKnownHostsFile=/tmp/ssh/known_hosts -o StrictHostKeyChecking=yes"
             # Output to a file, not $(...): a killed git can leave ssh holding a pipe open.
-            timeout -k 5 "$t" git ls-remote "$REPO_URI" "refs/heads/${BRANCH}" > /tmp/refs 2>&1 \
+            GIT_SSH_COMMAND="$ssh_cmd" timeout -k 5 "$t" git ls-remote "$REPO_URI" "refs/heads/${BRANCH}" > /tmp/refs 2>&1 \
               || carry_on "the head of ${BRANCH} ($(tail -n1 /tmp/refs | head -c 200))"
             head=$(awk -v ref="refs/heads/${BRANCH}" '$2 == ref {print $1}' /tmp/refs)
             is_sha "$head" || carry_on "the head of ${BRANCH} (no such ref)"
@@ -663,7 +663,7 @@ anchors:
               echo "superseded: ${own:0:12} is still the head of ${BRANCH}; carrying on."
               exit 0
             fi
-            timeout -k 5 "$t" git -C source fetch -q "$REPO_URI" "refs/heads/${BRANCH}" > /tmp/fetched 2>&1 \
+            GIT_SSH_COMMAND="$ssh_cmd" timeout -k 5 "$t" git -C source fetch -q "$REPO_URI" "refs/heads/${BRANCH}" > /tmp/fetched 2>&1 \
               || carry_on "the commits after ${own:0:12} ($(tail -n1 /tmp/fetched | head -c 200))"
             newer=$(git -C source rev-list --first-parent --invert-grep --grep='\[ci skip\]' --grep='\[skip ci\]' "${own}..FETCH_HEAD" 2>/dev/null) \
               || carry_on "the commits after ${own:0:12}"
