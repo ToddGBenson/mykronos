@@ -150,8 +150,12 @@ SCANS_EVERY_COMMIT: dict[str, dict[str, Any]] = {
     "thehub.yml": {
         "quality_gate": "unit",
         "verdicts": ("oracle-gate", "deploy-demo"),
+        # post-merge (TheHub #62433): it grades develop's tip, and has done so
+        # on every tip, behind no gate, since it was a half-hourly timer. Its
+        # `source` now triggers too, so a merge is graded when it lands; the
+        # verdicts below still wait for `unit`.
         "lanes": frozenset(
-            {"secrets", "sast", "dependencies", "iac", "prompt-evals", "ai-models", "qa"}
+            {"secrets", "sast", "dependencies", "iac", "prompt-evals", "ai-models", "qa", "post-merge"}
         ),
     },
 }

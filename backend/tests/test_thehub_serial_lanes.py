@@ -28,11 +28,16 @@ TARGET_MINUTES = 30.0
 # read anonymously from Concourse (/api/v1/teams/main/pipelines/thehub/jobs/
 # <job>/builds?limit=50) on 2026-10-22. Run time only: a build's start_time is
 # set when it leaves the serial queue, so these do not include waiting.
+#
+# [TheHub #62433] unit, build, containers, container-tiers and oracle-gate
+# re-measured 2026-12-01 (builds since 11-20): unit 27-34 on its remote path
+# (median ~30), build's kaniko 3-11 (median 5:15), containers 5-12 (~8),
+# container-tiers 28-38 (~32), oracle-gate 1.6-4.5 (~1.7).
 P50 = {
-    "unit": 19.0,
+    "unit": 30.0,
     "qa": 2.0,
-    "build": 5.4,
-    "containers": 4.3,
+    "build": 5.3,
+    "containers": 8.0,
     "secrets": 2.35,
     "sast": 5.9,
     "dependencies": 3.85,
@@ -40,16 +45,12 @@ P50 = {
     "ai-models": 1.9,
     "prompt-evals": 2.75,
     "remediate": 1.8,
-    "oracle-gate": 1.6,
+    "oracle-gate": 1.7,
     "deploy-demo": 5.75,
     "api-inventory": 1.5,
     "functional-demo": 3.45,
     "dast-demo": 2.1,
-    # TheHub #61321. Not yet measured: the job is new. An estimate from its
-    # parts -- the service install and bootstrap (~5m), the integration tier
-    # and `unit`'s 19m run of tests/unit plus tests/security -- rounded up.
-    # Replace it with the measured median once the job has 50 green builds.
-    "container-tiers": 45.0,
+    "container-tiers": 32.0,
 }
 
 # post-merge is on the half-hourly clock and grades develop's tip, so it runs
@@ -82,6 +83,8 @@ REMOTE_TAG = "linux"
 LIGHT_HOST_TASKS = {
     "preflight", "pick", "smoke-inputs", "export-tree", "export-pr", "fetch-image",
     "linux-verdict", "report-verdict", "report-check-run",
+    # TheHub #62433: one `git ls-remote` of the branch head (3m cap).
+    "superseded",
 }
 LIGHT_HOST_CAP_MINUTES = 15
 
@@ -152,6 +155,8 @@ def _replay(with_post_merge: bool) -> tuple[dict[str, float], dict[str, float]]:
     order = list(jobs)
     deps = _per_commit()
     dur = dict(P50)
+    # [TheHub #62433] post-merge also triggers on the merge itself now.
+    dur["post-merge"] = POST_MERGE_P90
     if with_post_merge:
         deps["post-merge"] = []
         dur["post-merge"] = POST_MERGE_P90

@@ -578,6 +578,82 @@ anchors:
             echo "::error:: ${reason}"
             printf '%s\n' "$reason" > infra/reason
 
+  # -- A newer merge supersedes an older sha's chain (TheHub #62433) ------
+  #
+  # Concourse already skips a QUEUED build of an older `source` version (no
+  # `version: every`). What it does not do is stop a build already running
+  # when develop moves on, so an older sha's unit, kaniko, trivy and tiers
+  # ran to the end and held their lanes in front of the newer head. Each
+  # chain job (unit, build, containers, container-tiers) runs this check as
+  # a top-level step RIGHT BEFORE its heavy step: still the head, carry on;
+  # not the head, stop there.
+  #
+  # Stopping writes infra/reason, so the job's hooks report `errored` to
+  # TheHub (with this reason first in log_tail, so it reads SUPERSEDED, not
+  # broken) and `cancelled` to GitHub. Never green: the older sha is left
+  # unjudged, risk_gate refuses it, and the newest head is what deploys.
+  # It runs before anything in the job reaches a verdict, which is the only
+  # place `infra` may be written (see install_uploader).
+  #
+  # It never interrupts a running step (PO, 2026-12-01: abort before the
+  # heavy steps, never kill a running pytest), and it does not guard unit's
+  # host fallback: that copy runs from the on_failure of a `try`, and a check
+  # failing inside it would start the very run it meant to stop. post-merge
+  # is not guarded: its watermark already grades only the tip.
+  #
+  # A head it cannot read (GitHub down, the key refused, no git) is NOT a
+  # supersede: the job runs exactly as before. Fail open, because the cost
+  # of a wrong stop is a lost verdict and the cost of a missed one is time.
+  superseded: &superseded
+    task: superseded
+    tags: [thehub]
+    container_limits: {cpu: 512}
+    timeout: 3m
+    image: python
+    params:
+      SOURCE_DEPLOY_KEY: ((source-deploy-key))
+      REPO_URI: git@github.com:ToddGBenson/TheHub.git
+      BRANCH: ((thehub-branch))
+    config:
+      platform: linux
+      inputs: [{ name: source }]
+      outputs: [{ name: infra }]
+      run:
+        path: bash
+        args:
+          - -c
+          - |
+            set -u
+            carry_on() { echo "superseded: could not read $1; carrying on as the head (TheHub #62433)."; exit 0; }
+            if ! command -v git >/dev/null 2>&1; then
+              # #59976: IPv4 for apt, as everywhere in this file.
+              echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 2>/dev/null || true
+              { apt-get update -qq && apt-get install -y -qq git openssh-client; } >/dev/null 2>&1 || carry_on "git (apt failed)"
+            fi
+            own=$(git -C source rev-parse HEAD 2>/dev/null) || carry_on "this build's commit"
+            # The `pick` / `secrets` pattern: the read-only deploy key, GitHub's
+            # published host key, BatchMode so a prompt is an exit code.
+            install -d -m 700 /tmp/ssh
+            ( umask 077; printf '%s\n' "$SOURCE_DEPLOY_KEY" > /tmp/ssh/id )
+            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > /tmp/ssh/known_hosts
+            trap 'rm -rf /tmp/ssh' EXIT
+            ssh_cmd="ssh -i /tmp/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=/tmp/ssh/known_hosts -o StrictHostKeyChecking=yes"
+            refs=$(GIT_SSH_COMMAND="$ssh_cmd" git ls-remote "$REPO_URI" "refs/heads/${BRANCH}" 2>&1) \
+              || carry_on "the head of ${BRANCH} ($(printf '%s' "$refs" | tail -n1 | head -c 200))"
+            head=$(printf '%s\n' "$refs" | awk -v ref="refs/heads/${BRANCH}" '$2 == ref {print $1}')
+            case "$head" in
+              [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+              *) carry_on "the head of ${BRANCH} (no such ref)" ;;
+            esac
+            if [ "$head" = "$own" ]; then
+              echo "superseded: ${own:0:12} is still the head of ${BRANCH}; carrying on."
+              exit 0
+            fi
+            reason="SUPERSEDED, NOT A VERDICT: ${BRANCH} moved from ${own:0:12} to ${head:0:12} while this build waited, so it stopped before its heavy step and judged nothing. The newer head runs its own chain; risk_gate judges that one (TheHub #62433)."
+            echo "::error:: ${reason}"
+            printf '%s\n' "$reason" > infra/reason
+            exit 75
+
   # The first `linux` step of each remote job: a no-op that only asks for a
   # remote worker, in a short wrapper (5m: the first run on a worker also
   # streams the task image to it). Without it a job whose remote host is off
@@ -827,7 +903,8 @@ anchors:
 
   # -- The gating lane: a linux worker first, then this host (TheHub #62325)
   #
-  # `unit` gates build, containers, Oracle and both deploys, so the rule for
+  # `unit` gates Oracle and both deploys (and, until TheHub #62433, build
+  # and containers), so the rule for
   # the suites above (no linux worker: ERRORED, `linux_absent`) would stop
   # every deploy whenever the laptops are off. Its tag is a preference, not
   # a pin, as mykronos.yml's `unit` and `frontend` are (mykronos #1213,
@@ -2116,8 +2193,12 @@ jobs:
       - get: half-hourly
         trigger: true
         attempts: *retry_fetch
+      # [TheHub #62433] A merge is graded when it lands, not at the next tick
+      # (up to 30m later): the verdict needs this job's grade. The tick stays,
+      # to re-grade a red; the watermark makes a tick on a graded tip a no-op.
       - get: source
         attempts: *retry_fetch
+        trigger: true
       - get: python
         attempts: *retry_fetch
       - <<: *preflight
@@ -2738,16 +2819,27 @@ jobs:
   # Every build and scan job below is in exactly one of three serial lanes, so
   # at most three of them run at a time (TheHub #60928, D-172):
   #
-  #   unit-chain  unit -> build -> containers. The commit's critical path:
-  #               `build` is `passed: [unit]` and `containers` is
-  #               `passed: [build]`, so nothing else may queue in front of it.
+  #   unit-chain  build -> containers: the image chain, kaniko then trivy,
+  #               both on this host. `containers` is `passed: [build]`, so
+  #               nothing else may queue in front of it. [TheHub #62433]
+  #               `unit` left it: since #62325 its tier runs on a linux
+  #               worker, so holding this lane for its 27-34 minutes only
+  #               made build wait, and build no longer waits for unit.
   #   scanners    qa, secrets, sast, dependencies, iac, prompt-evals,
   #               ai-models, remediate. ~21m of median work, run while the
   #               unit tier does.
   #   dast        every DAST lane plus the host jobs off the commit's
   #               clock: api-inventory, functional-demo, cicd-drift
   #               (quarterly). Idle for a commit's first ~35m, until
-  #               deploy-demo has passed. Also image-refresh (daily),
+  #               deploy-demo has passed. [TheHub #62433] So `unit` waits
+  #               here: its remote run (27-34m) fits that idle window, and
+  #               its fallback on this host (a heavy run, #62325) still sits
+  #               in one of the three host lanes. The cost: a daily DAST or
+  #               image-refresh run already going when a merge lands delays
+  #               that merge's unit by its own run, and api-inventory can wait
+  #               one unit run; neither is on the verdict's critical path
+  #               (build -> container-tiers, ~42m replayed,
+  #               test_thehub_fast_deploy.py). Also image-refresh (daily),
   #               whose kaniko build is remote but whose trivy scan and
   #               publish are not. post-merge, container-tiers, pr-gates and
   #               gate-smoke were here too, and left for the remote lanes
@@ -2788,8 +2880,9 @@ jobs:
   # container-tiers run held every DAST lane, every PR verdict and the daily
   # image refresh behind it. The heavy tasks of four jobs now run on the
   # remote `linux` workers (linux-1 and linux-2, another machine on the LAN,
-  # 5g and 4 CPU each, containerd), and those jobs left `dast` and
-  # `pytest-memory` for lanes of their own:
+  # 5g and 3 CPU each, containerd; the CPU read 4 until TheHub #62433
+  # measured it), and those jobs left `dast` and `pytest-memory` for lanes
+  # of their own:
   #
   #   linux-suites  post-merge (`grade`) and container-tiers (`tiers`): the
   #                 two full suites, one at a time, so they never share one
@@ -3725,7 +3818,8 @@ jobs:
 
   - name: unit
     public: true
-    serial_groups: [unit-chain, pytest-memory]
+    # [TheHub #62433] `dast`, not `unit-chain`: see "The lanes" above.
+    serial_groups: [dast, pytest-memory]
     on_success:
       do:
         - <<: *hub_report
@@ -3824,6 +3918,8 @@ jobs:
                   exit 1
                 fi
                 echo "The git-backed guards ran on this host's checkout, and none skipped for want of git."
+      # [TheHub #62433] Still the head of the branch? See `superseded`.
+      - *superseded
       - try:
           do:
             # The probe alone, with no linux_absent: no linux worker is not
@@ -4837,10 +4933,12 @@ jobs:
         - <<: *hub_report
           params: { <<: *hub_params, STAGE: package_artifact, STATUS: aborted, TARGET_ENV: prod }
     plan:
+      # [TheHub #62433] Straight from the trigger, beside `unit`, not after it:
+      # container-tiers runs deploy.sh's unit tier again in this image, and
+      # oracle-gate's passed list still holds unit before anything deploys.
       - get: source
         attempts: *retry_fetch
         trigger: true
-        passed: [unit]
       - get: python
         attempts: *retry_fetch
       - <<: *preflight
@@ -4873,6 +4971,8 @@ jobs:
                 git -C source rev-parse HEAD | tr -d '\n' > meta/sha
                 echo "Building $(cat meta/sha)"
 
+      # [TheHub #62433] Still the head of the branch? See `superseded`.
+      - *superseded
       - task: kaniko
         tags: [thehub]
         container_limits: {cpu: 512}
@@ -5860,6 +5960,8 @@ jobs:
                 # nothing and containers 189 (2026-10-15) asked for localhost.
                 python -m mykronos.estate_images --root source --output estate/images.txt --set "REGISTRY=${REGISTRY}"
 
+      # [TheHub #62433] Still the head of the branch? See `superseded`.
+      - *superseded
       - task: scan-image
         tags: [thehub]
         container_limits: {cpu: 512}
@@ -6138,6 +6240,8 @@ jobs:
         file: commit/sha
         format: trim
         reveal: true
+      # [TheHub #62433] Still the head of the branch? See `superseded`.
+      - *superseded
       - <<: *fetch_image
         params:
           REPOSITORY: ((registry))/thehub
