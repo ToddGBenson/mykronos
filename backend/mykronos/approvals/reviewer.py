@@ -441,8 +441,20 @@ def run_review(
         )
     shadow = current == "shadow"
     model = reviewer_family(settings)
-    family = model
     req = _load(db, request_id)
+    if req["duty"] == "pull_request_merge":
+        # TheHub #62418: the reviewer is never a model the change names. The
+        # one rule is `pull_request_reviewer_rule`; the stamp checks it again.
+        from mykronos.approvals.pull_requests import reviewer_model_for
+
+        chosen, why = reviewer_model_for(settings, req["evidence"] or {})
+        if chosen is None:
+            raise ReviewerUnavailableError(
+                f"No reviewer model may review this pull request: {why}. "
+                "The request stays pending for a person."
+            )
+        model = chosen
+    family = model
     # The preflight asks whether `decide` would accept this reviewer's answer.
     # A shadow answer never reaches `decide`, so there is nothing to refuse.
     if not shadow:

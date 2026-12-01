@@ -40,6 +40,7 @@ from mykronos.approvals.engine import (
     Subject,
     _append_event,
     create_request,
+    model_lineage,
     register_adapter,
     register_dedicated_route,
 )
@@ -51,6 +52,7 @@ from mykronos.db.models import (
     RepoOnboarding,
 )
 from mykronos.github import GitHubClient
+from mykronos.github.client import PullRequestFile
 from mykronos.github.factory import GitHubClientFactory
 from mykronos.schemas import utcnow
 
@@ -119,6 +121,144 @@ def classify_file(duty: Duty, path: str, previous: str | None = None) -> str:
     return _most_restrictive(duty, [classify_path(duty, n) for n in names])
 
 
+# -- Builders and the reviewer-model rule (TheHub #62418) ---------------------
+#
+# "A model different from the builder" needs the builder's model. GitHub cannot
+# say which agent wrote a commit (spec 34 §1.2), so the platform reads what the
+# change claims: every commit's `Co-Authored-By: Claude ...` trailer and a
+# `Built-by:` line in the pull request's description. Claims, so they only
+# ever narrow who may review: a builder that names more models gets fewer
+# reviewers, and a commit that names none leaves the builder unknown, which no
+# agent reviewer can be shown to differ from - a person approves it.
+
+_TRAILER = re.compile(r"(?i)^\s*co-authored-by:\s*(.+?)\s*<[^>]*>\s*$")
+_BUILT_BY = re.compile(r"(?im)^\s*built[- ]by:\s*(.+?)\s*$")
+_MODEL_WORD = re.compile(r"(?i)\b(claude|opus|sonnet|haiku|fable)\b")
+#: Authors that are not agents and carry no model trailer, when GitHub
+#: verified the commit's signature (as the agent-review gate reads them).
+_BOT_AUTHORS = frozenset({"dependabot[bot]"})
+
+#: The rule's values. `per_pr` is option (b) of TheHub #62418, the operator's
+#: decided policy (2026-12-01), not merely a default: the platform
+#: picks, per pull request, the first reviewer model that is not a model the
+#: change names (`reviewer_model`, then `reviewer_alternate_model`). With the
+#: defaults that is #855's matrix: Opus reviews a Sonnet or Fable build, Fable
+#: reviews an Opus build.
+#: `different_family` is option (a): the pinned reviewer only, and only when
+#: its vendor lineage is not the builder's - so a Claude build waits for a
+#: person. Anything else picks no reviewer: the rule fails closed.
+REVIEWER_RULES = ("per_pr", "different_family")
+
+
+def model_key(name: str) -> str:
+    """'Claude Opus 5.5', 'claude-opus-5-5' and 'Opus 5.5' all become 'opus-5-5'.
+    A bare 'Claude' becomes '', which matches every model."""
+    tokens = re.findall(r"[a-z]+|[0-9]+", name.lower())
+    return "-".join(t for t in tokens if t != "claude")
+
+
+def same_model(a: str, b: str) -> bool:
+    """Whether two model keys can name one model. A key without a version
+    ('opus') matches every version of it; an empty key matches everything."""
+    if not a or not b:
+        return True
+    ta, tb = a.split("-"), b.split("-")
+    n = min(len(ta), len(tb))
+    return ta[:n] == tb[:n]
+
+
+def _lineage(name: str) -> str:
+    return "anthropic" if _MODEL_WORD.search(name or "") else model_lineage(name)
+
+
+def builder_models(commits: list[Any], body: str, *, truncated: bool) -> tuple[list[str], bool]:
+    """(the models the change names, whether every commit names one).
+
+    A merge commit names none and needs none; so does a Dependabot commit
+    GitHub verified. Any other commit without a model trailer, or a commit
+    list GitHub cut short, makes the answer incomplete."""
+    names: set[str] = set()
+    complete = not truncated
+    for c in commits:
+        found = {m.group(1) for line in (c.message or "").splitlines()
+                 if (m := _TRAILER.match(line.rstrip("\r"))) and _MODEL_WORD.search(m.group(1))}
+        names |= found
+        if found or getattr(c, "parents", 1) > 1:
+            continue
+        if getattr(c, "author", "") in _BOT_AUTHORS and getattr(c, "verified", False):
+            continue
+        complete = False
+    for m in _BUILT_BY.finditer(body or ""):
+        if _MODEL_WORD.search(m.group(1)):
+            names.add(m.group(1))
+    return sorted(names), complete
+
+
+def _rule(settings: Any) -> str:
+    """The rule's value. Unset is the default, `per_pr`; set to anything that
+    is not a rule, it is kept as it is and picks no reviewer."""
+    value = getattr(settings, "pull_request_reviewer_rule", None)
+    return "per_pr" if value is None else str(value).strip().lower()
+
+
+def reviewer_model_for(settings: Any, evidence: dict[str, Any]) -> tuple[str | None, str]:
+    """(the model the platform reviewer runs for this pull request, why).
+
+    None when no candidate may review it: the builder is not fully named, or
+    every candidate is a model the change names. The request then waits for
+    a person. THE ONE SETTING: `pull_request_reviewer_rule`."""
+    rule = _rule(settings)
+    builders = evidence.get("builder_models")
+    if rule not in REVIEWER_RULES:
+        return None, f"pull_request_reviewer_rule {rule!r} is not one of {REVIEWER_RULES}"
+    if builders is None or not evidence.get("builder_models_complete"):
+        return None, ("not every commit names its builder model, so no agent reviewer "
+                      "can be shown to differ from it")
+    primary = str(getattr(settings, "reviewer_model", "") or "")
+    if rule == "different_family":
+        candidates = [primary]
+        ok = [m for m in candidates
+              if m and all(_lineage(b) != model_lineage(m) for b in builders)]
+    else:
+        alternate = str(getattr(settings, "reviewer_alternate_model", "") or "")
+        candidates = [m for m in (primary, alternate) if m]
+        ok = [m for m in candidates
+              if not any(same_model(model_key(m), model_key(b)) for b in builders)]
+    if not ok:
+        return None, (f"every reviewer model ({', '.join(candidates) or 'none'}) is a model "
+                      f"the change names ({', '.join(builders) or 'none'}) under rule {rule}")
+    return ok[0], f"rule {rule}; builders {', '.join(builders) or 'none'}"
+
+
+def independence_violation(settings: Any, evidence: dict[str, Any],
+                           decisions: list[Any]) -> str | None:
+    """Why an approval may not be stamped as independent, or None.
+
+    Checked when the stamp is posted, whoever approved: an agent approval
+    counts only from a model `reviewer_model_for` could have picked. A
+    person's approval is a person's."""
+    for d in decisions:
+        if d.verdict != "approve" or d.approver_kind != ActorKind.AGENT.value:
+            continue
+        prov = d.approver_provenance or {}
+        model = str(prov.get("model") or prov.get("family") or "")
+        rule = _rule(settings)
+        builders = evidence.get("builder_models")
+        if rule not in REVIEWER_RULES:
+            return f"pull_request_reviewer_rule {rule!r} is not a known rule"
+        if builders is None or not evidence.get("builder_models_complete"):
+            return ("an agent approved, but not every commit names its builder model, so it "
+                    "cannot be shown to be a different model; a person approves this one")
+        if rule == "different_family":
+            clash = [b for b in builders if _lineage(b) == model_lineage(model)]
+        else:
+            clash = [b for b in builders if same_model(model_key(model), model_key(b))]
+        if not model or clash:
+            return (f"the approving reviewer runs {model or 'an unrecorded model'}, which is "
+                    f"a model the change names ({', '.join(clash) or 'unknown'})")
+    return None
+
+
 # -- Evidence ------------------------------------------------------------------
 
 
@@ -171,6 +311,9 @@ async def snapshot(
     # GitHub's `changed_files` shares `base.sha`'s staleness, so it cannot
     # say the listing is short; the comparison's own cap can.
     incomplete = comparison.truncated
+    builders, builders_complete = builder_models(
+        comparison.commits, pr.body, truncated=comparison.commits_truncated
+    )
     classes = [f["class"] for f in files]
     if incomplete or not classes:
         # Files nobody saw are not assumed routine, and an empty listing is
@@ -188,6 +331,9 @@ async def snapshot(
         "change_class": _most_restrictive(duty, classes),
         "files_listed": len(listed),
         "files_listing_incomplete": incomplete,
+        # TheHub #62418: who the change says built it, for the reviewer-model rule.
+        "builder_models": builders,
+        "builder_models_complete": builders_complete,
         "files": files,
     }
 
@@ -372,8 +518,14 @@ async def publish(
     request_id: str,
     *,
     reopen: bool = False,
+    settings: Any = None,
 ) -> ApprovalStamp | None:
     """Post the check run for a request's current state, if it is not posted yet.
+
+    An approval by an agent whose model is one the change names is posted as
+    a failure, not a pass (TheHub #62418, `independence_violation`): the
+    stamp is where independence from the builder is enforced, whatever
+    started the reviewer.
 
     A failed post is recorded with its error and retried by the job: the
     decision stands whether or not GitHub heard about it.
@@ -394,9 +546,36 @@ async def publish(
         repo = str(request.evidence.get("repo", ""))
         sha = str(request.evidence.get("head_sha", ""))
         title, summary = _summary(session, policy, request)
+        conclusion = CONCLUSIONS[state]
+        if state == "approved":
+            violation = independence_violation(
+                _settings(settings), request.evidence, _decisions(session, request_id)
+            )
+            if violation:
+                conclusion = "failure"
+                title = "Not independent of the builder"
+                summary = f"**Why**: {violation}.\n\n" + summary
 
     return await _post(
-        db, github_factory, request_id, repo, sha, state, CONCLUSIONS[state], title, summary
+        db, github_factory, request_id, repo, sha, state, conclusion, title, summary
+    )
+
+
+def _settings(settings: Any) -> Any:
+    if settings is not None:
+        return settings
+    from mykronos.config import get_settings  # late: config imports nothing from here
+
+    return get_settings()
+
+
+def _decisions(session: Any, request_id: str) -> list[ApprovalDecision]:
+    return list(
+        session.execute(
+            select(ApprovalDecision)
+            .where(ApprovalDecision.request_id == request_id)
+            .order_by(ApprovalDecision.created_at)
+        ).scalars()
     )
 
 
@@ -633,6 +812,11 @@ async def request_missing(
                 pending -= earlier
             if pr.draft or ref in asked:
                 continue
+            try:
+                if await carry(db, policy, github_factory, github, repo, pr):
+                    continue
+            except Exception as exc:  # noqa: BLE001 - a failed carry only means asking again
+                logger.warning("Could not check %s for a carried approval: %s", ref, exc)
             first = _first_seen.setdefault(ref, now)
             if now - first < REQUEST_GRACE:
                 continue
@@ -657,3 +841,131 @@ async def request_missing(
             await publish(db, policy, github_factory, request.id)
             opened.append(request.id)
     return opened
+
+
+# -- Carrying an approval to a new head (TheHub #62418) -------------------------
+#
+# The operator decided (2026-11-14) that a review stands across a merge of the
+# base branch when the change is unchanged. The merge queue's train merges the
+# base into a BEHIND pull request; that is a new head with no check on it, and
+# without this every train step would wait for a second review of the same
+# change. The platform decides it here, from its own reading of GitHub - never
+# from anything the requester says - and stamps the new head only when:
+#
+#   * the new head descends from the approved one (`ahead`),
+#   * the pull request changes the same files in the same way against the
+#     base, before and after, and
+#   * nothing between the two heads touches a file the pull request changes.
+#
+# That is what a clean merge of the base leaves. A conflict resolved by hand,
+# a fixup commit, or a base change to one of the PR's own files fails it, and
+# the new head waits for an approval of its own. Any listing GitHub cut short
+# fails it too.
+
+
+def _paths(files: list[PullRequestFile]) -> set[str]:
+    return {p for f in files for p in (f.filename, f.previous_filename) if p}
+
+
+def _shape(files: list[PullRequestFile]) -> list[tuple[str, str, str]]:
+    return sorted((f.filename, f.status, f.previous_filename or "") for f in files)
+
+
+async def same_change(github: GitHubClient, repo: str, base: str, old: str, new: str) -> bool:
+    """Whether `new` makes exactly `old`'s change, as a clean merge of `base` would."""
+    if old == new:
+        return True
+    try:
+        before = await github.compare(repo, base, old)
+        after = await github.compare(repo, base, new)
+        step = await github.compare(repo, old, new)
+    except Exception:  # noqa: BLE001 - unknown is not the same
+        return False
+    if before.truncated or after.truncated or step.truncated:
+        return False
+    if step.status != "ahead":
+        return False
+    if _shape(before.files) != _shape(after.files):
+        return False
+    return not (_paths(step.files) & (_paths(before.files) | _paths(after.files)))
+
+
+async def carry(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    github: GitHubClient,
+    repo: str,
+    pr: Any,
+    *,
+    settings: Any = None,
+) -> bool:
+    """Stamp `pr`'s head from an approval at an earlier head of it, when the
+    change is the same. True when the head is stamped (now or before)."""
+    prefix = f"{repo}#{pr.number}@"
+    with db.session() as session:
+        approved = (
+            session.execute(
+                select(ApprovalRequest)
+                .where(
+                    ApprovalRequest.duty == DUTY,
+                    ApprovalRequest.state == "approved",
+                    ApprovalRequest.subject_ref.startswith(prefix),
+                )
+                .order_by(ApprovalRequest.created_at.desc())
+            )
+            .scalars()
+            .first()
+        )
+        if approved is None:
+            return False
+        request_id = approved.id
+        old = str(approved.evidence.get("head_sha", ""))
+        base = str(approved.evidence.get("base_branch") or pr.base_branch or "")
+        target = f"github_check:{repo}@{pr.head_sha}"
+        done = (
+            session.execute(
+                select(ApprovalStamp).where(
+                    ApprovalStamp.request_id == request_id,
+                    ApprovalStamp.target == target,
+                    ApprovalStamp.error.is_(None),
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if done is not None:
+            return True
+        evidence = dict(approved.evidence)
+        _, body = _summary(session, policy, approved)
+        violation = independence_violation(
+            _settings(settings), evidence, _decisions(session, request_id)
+        )
+    if not old or not base or not await same_change(github, repo, base, old, pr.head_sha):
+        return False
+    conclusion = "failure" if violation else "success"
+    title = (
+        "Not independent of the builder" if violation
+        else f"Approved at {old[:8]}, carried: the same change"
+    )
+    summary = "\n".join(
+        [
+            f"**Carried from** `{old}` to `{pr.head_sha}` (TheHub #62418): the new head "
+            "descends from the approved one, changes the same files in the same way "
+            "against the base, and nothing between the two touches a file this pull "
+            "request changes. The platform read all of this from GitHub itself.",
+            *([f"**Why not**: {violation}."] if violation else []),
+            "",
+            body,
+        ]
+    )
+    stamp = await _post(
+        db, github_factory, request_id, repo, pr.head_sha, "approved", conclusion, title, summary
+    )
+    with db.session() as session:
+        _append_event(
+            session, request_id, "carried", AUTO_REQUESTER.actor,
+            {"from": old, "to": pr.head_sha, "conclusion": conclusion,
+             "error": stamp.error},
+        )
+    return stamp.error is None

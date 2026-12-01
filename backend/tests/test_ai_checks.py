@@ -486,6 +486,10 @@ class TestThisRepositorysOwnModelIsPinned:
     """
 
     ROOT = Path(__file__).resolve().parents[2]
+    #: TheHub #62418: the pull request reviewer's alternate model is a second
+    #: pinned id on purpose (`reviewer_alternate_model`). Its line carries this
+    #: mark, and `test_the_alternate_is_one_other_exact_id` holds it.
+    ALTERNATE_MARK = "# D-167 alternate"
 
     def configured(self) -> dict[str, str]:
         import re
@@ -502,6 +506,8 @@ class TestThisRepositorysOwnModelIsPinned:
         ):
             text = (self.ROOT / rel).read_text(encoding="utf-8")
             for number, line in enumerate(text.splitlines(), 1):
+                if self.ALTERNATE_MARK in line:
+                    continue  # the alternate is held to its own test below
                 for identifier in check_ai.model_references(line):
                     found[f"{rel}:{number}"] = identifier
         env = (self.ROOT / "backend/.env.example").read_text(encoding="utf-8")
@@ -545,3 +551,22 @@ class TestThisRepositorysOwnModelIsPinned:
 
     def test_every_place_names_the_same_model(self) -> None:
         assert set(self.configured().values()) == {"claude-opus-5-5"}
+
+    def test_the_alternate_is_one_other_exact_id(self) -> None:
+        """TheHub #62418: exactly one marked line, in config.py, naming one exact
+        id that is not the reviewer's own model."""
+        from mykronos.config import Settings
+
+        marked = [
+            (rel, line)
+            for rel in ("backend/mykronos/config.py", "backend/mykronos/approvals/reviewer.py",
+                        "deploy/mykronos/docker-compose.yml")
+            for line in (self.ROOT / rel).read_text(encoding="utf-8").splitlines()
+            if self.ALTERNATE_MARK in line
+        ]
+        assert [rel for rel, _ in marked] == ["backend/mykronos/config.py"]
+        ids = check_ai.model_references(marked[0][1])
+        alternate = str(Settings.model_fields["reviewer_alternate_model"].default)
+        assert ids == [alternate]
+        assert check_ai.is_pinned(alternate)
+        assert alternate != str(Settings.model_fields["reviewer_model"].default)
