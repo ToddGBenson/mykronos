@@ -5836,7 +5836,10 @@ jobs:
       - task: derive-estate-images
         tags: [thehub]
         container_limits: {cpu: 512}
-        timeout: 10m
+        # 20m, not 10m (2026-12-01): like resolve-sha it installs packages at run
+        # time, and under host load it ran past 10m (containers #272, #273),
+        # refusing a production deploy. 62655 removes the runtime apt.
+        timeout: 20m
         image: python
         params:
           <<: *mykronos_env
