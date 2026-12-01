@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -204,7 +205,10 @@ def test_the_hub_report_carries_the_reason_first() -> None:
 def test_a_hanging_head_read_carries_on_before_the_cap(tmp_path: Path) -> None:
     """B3: an ls-remote that never answers ends in carry_on at its own
     deadline (SUPERSEDED_CALL_TIMEOUT, 2s here), never at the step's cap."""
-    rc, out, reason = _run(tmp_path, OWN, NEWER, remote="exec sleep 25")
+    began = time.monotonic()
+    # Longer than _run's 30s limit: without its own deadline the step hangs.
+    rc, out, reason = _run(tmp_path, OWN, NEWER, remote="exec sleep 60")
+    assert time.monotonic() - began < 15, "carried on only after the hang ended"
     assert rc == 0, out
     assert reason == ""
     assert "could not read" in out
