@@ -112,14 +112,6 @@ HOST_CHECK_TASKS = {
     ),
 }
 
-#: TheHub #62433. A newer develop merge supersedes this build: the check runs
-#: right before each chain job's heavy step, so nothing in the job has reached
-#: a verdict yet. It installs no uploader, and writes infra/reason only when
-#: the branch head is a different commit (SUPERSEDED, NOT A VERDICT).
-SUPERSEDED_TASKS = {
-    ("thehub.yml", job, "superseded") for job in ("unit", "build", "containers", "container-tiers")
-}
-
 
 def _text(name: str) -> str:
     return (PIPELINES / name).read_text(encoding="utf-8")
@@ -333,7 +325,7 @@ def test_only_tasks_before_any_verdict_declare_infra() -> None:
         for job, task in _tasks(name)
         if any(o.get("name") == "infra" for o in task["config"].get("outputs") or [])
     }
-    assert declared == INFRA_TASKS | OOM_TASKS | LINUX_ABSENT_TASKS | HOST_CHECK_TASKS | SUPERSEDED_TASKS
+    assert declared == INFRA_TASKS | OOM_TASKS | LINUX_ABSENT_TASKS | HOST_CHECK_TASKS
 
 
 @pytest.mark.parametrize("name,job,task_name", sorted(OOM_TASKS))

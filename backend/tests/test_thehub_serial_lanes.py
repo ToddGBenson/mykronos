@@ -83,8 +83,6 @@ REMOTE_TAG = "linux"
 LIGHT_HOST_TASKS = {
     "preflight", "pick", "smoke-inputs", "export-tree", "export-pr", "fetch-image",
     "linux-verdict", "report-verdict", "report-check-run",
-    # TheHub #62433: one `git ls-remote` of the branch head (3m cap).
-    "superseded",
 }
 LIGHT_HOST_CAP_MINUTES = 15
 
