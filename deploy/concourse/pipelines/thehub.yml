@@ -4853,7 +4853,11 @@ jobs:
       - task: resolve-sha
         tags: [thehub]
         container_limits: {cpu: 512}
-        timeout: 5m
+        # 15m, not 5m (2026-12-01): the step installs git with apt at run time, and
+        # under host load that alone took >5m four times running (containers #273,
+        # .1, .2, .3), stopping a production deploy. apt update measured 34 s at 1
+        # CPU unloaded. 62655 replaces runtime apt with a pre-baked image.
+        timeout: 15m
         image: python
         config:
           platform: linux
@@ -5791,7 +5795,11 @@ jobs:
       - task: resolve-sha
         tags: [thehub]
         container_limits: {cpu: 512}
-        timeout: 5m
+        # 15m, not 5m (2026-12-01): the step installs git with apt at run time, and
+        # under host load that alone took >5m four times running (containers #273,
+        # .1, .2, .3), stopping a production deploy. apt update measured 34 s at 1
+        # CPU unloaded. 62655 replaces runtime apt with a pre-baked image.
+        timeout: 15m
         image: python
         config:
           platform: linux
