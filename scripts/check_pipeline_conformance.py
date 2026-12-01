@@ -149,6 +149,10 @@ GATE_EXEMPT = frozenset({"pin-check"})
 SCANS_EVERY_COMMIT: dict[str, dict[str, Any]] = {
     "thehub.yml": {
         "quality_gate": "unit",
+        # A deliberate exception (TheHub #62433): container-tiers prints a
+        # per-digest verdict and no longer waits for unit, not even through
+        # build. It is not listed here because nothing deploys on it alone:
+        # every deploy asks TheHub's release gates, where unit is gating.
         "verdicts": ("oracle-gate", "deploy-demo"),
         # post-merge (TheHub #62433): it grades develop's tip, and has done so
         # on every tip, behind no gate, since it was a half-hourly timer. Its

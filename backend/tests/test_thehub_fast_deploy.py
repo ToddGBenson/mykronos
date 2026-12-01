@@ -40,7 +40,9 @@ def test_container_tiers_and_containers_still_follow_build() -> None:
 def test_build_never_queues_behind_unit() -> None:
     jobs = _jobs()
     shared = _serial(jobs["build"]) & _serial(jobs["unit"])
-    assert not shared, f"build and unit share serial group(s) {sorted(shared)}, so build waits for unit's whole run"
+    assert not shared, (
+        f"build and unit share serial group(s) {sorted(shared)}: build waits for unit's whole run"
+    )
 
 
 # -- the lanes (design D2) and post-merge's trigger (D3) -----------------------
@@ -69,22 +71,26 @@ def test_post_merge_grades_a_merge_when_it_lands() -> None:
 
 TARGET_VERDICT_MINUTES = 45.0
 
-# Concourse, 2026-12-01 (coordinator's pull from the anonymous API, builds since
-# 11-20): unit 27-34 on the remote path (median ~30); build's kaniko 3-11,
-# median 5:15 -- replayed at its p90, 10, because running beside the scanners
-# adds host load; containers 5-12 (~8); container-tiers 28-38 (~32, recent
-# 32.2-34.3); oracle-gate 1.6-4.5 (~1.7); post-merge 1-6.5 (replayed at 6.5).
-# Medians except build and post-merge, with a busy dast lane on top: every
-# upper end at once (unit 34, containers 12, container-tiers 34, oracle-gate
-# 4.5) projects 46.5m, which the PR states as the residual risk.
+# Job run times (start to end, not a step's), Concourse's anonymous API,
+# succeeded builds since 11-29, as the #1244 review measured them: medians
+# unit 29.8, build 7.5, containers 8.1, container-tiers 32.9, oracle-gate 2.2,
+# api-inventory 7.0; post-merge 1-6.5 (replayed at 6.5). The job, not the
+# kaniko step: container-tiers starts when build's JOB ends, 0.8-4.3m after
+# kaniko does. At these medians the replay gives ~40.4m. The 45m holds with
+# build up to about its 75th-80th percentile (its p90 of 13.2 gives 45.2m);
+# every p90 at once is over target, which the PR states as residual risk.
 MEASURED = {
-    "unit": 30.0, "build": 10.0, "containers": 8.0, "container-tiers": 32.0,
-    "oracle-gate": 1.7, "post-merge": 6.5,
+    "unit": 29.8, "build": 7.5, "containers": 8.1, "container-tiers": 32.9,
+    "oracle-gate": 2.2, "post-merge": 6.5,
     "qa": 2.0, "secrets": 2.35, "sast": 5.9, "dependencies": 3.85, "iac": 2.1,
     "ai-models": 1.9, "prompt-evals": 2.75, "remediate": 1.8,
-    "deploy-demo": 5.75, "api-inventory": 1.5, "functional-demo": 3.45, "dast-demo": 2.1,
+    "deploy-demo": 5.75, "api-inventory": 7.0, "functional-demo": 3.45, "dast-demo": 2.1,
 }
-# The worst case in `dast` when a merge lands: a daily DAST lane already running.
+# One daily DAST lane already running in `dast` when a merge lands. NOT the
+# worst case: the nightly tick queues three DAST jobs at once (the lane was
+# held 10.3-31.1m on 11-28..30) and image-refresh adds 23-33m when it runs.
+# A merge in that window waits behind them and misses 45m (the review's
+# replay: 50.3m and 62.8m). The PR states that window; it is off-hours.
 DAST_BUSY_AT_MERGE = 8.0
 
 # What risk_gate needs green for the sha (TheHub config/release-gates.yml,
@@ -96,7 +102,11 @@ GATING = {"unit", "container-tiers", "post-merge", "qa", "build", "secrets", "sa
 def _verdict_replay() -> tuple[dict[str, float], dict[str, float]]:
     jobs = _jobs()
     order = list(jobs)
-    deps = {n: list((_source_get(j) or {}).get("passed", [])) for n, j in jobs.items() if _source_get(j) is not None}
+    deps = {
+        n: list((_source_get(j) or {}).get("passed", []))
+        for n, j in jobs.items()
+        if _source_get(j) is not None
+    }
     missing = set(deps) - set(MEASURED)
     assert not missing, f"no measured duration for per-commit job(s) {sorted(missing)}"
     groups = {n: _serial(jobs[n]) for n in deps}
@@ -126,7 +136,9 @@ def test_a_merge_reaches_its_verdict_in_45_minutes() -> None:
     judged = GATING & set(end)
     assert judged == GATING, f"gating job(s) with no source trigger: {sorted(GATING - judged)}"
     last = max(judged, key=lambda n: end[n])
-    timeline = "\n".join(f"  {n:16} {start[n]:5.1f} -> {end[n]:5.1f}" for n in sorted(start, key=start.get))
+    timeline = "\n".join(
+        f"  {n:16} {start[n]:5.1f} -> {end[n]:5.1f}" for n in sorted(start, key=start.get)
+    )
     assert end[last] <= TARGET_VERDICT_MINUTES, (
         f"verdict at {end[last]:.1f}m (last: {last}), target {TARGET_VERDICT_MINUTES}m\n{timeline}"
     )

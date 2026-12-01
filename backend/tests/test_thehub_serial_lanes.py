@@ -31,12 +31,14 @@ TARGET_MINUTES = 30.0
 #
 # [TheHub #62433] unit, build, containers, container-tiers and oracle-gate
 # re-measured 2026-12-01 (builds since 11-20): unit 27-34 on its remote path
-# (median ~30), build's kaniko 3-11 (median 5:15), containers 5-12 (~8),
-# container-tiers 28-38 (~32), oracle-gate 1.6-4.5 (~1.7).
+# (median ~30), containers 5-12 (~8), container-tiers 28-38 (~32),
+# oracle-gate 1.6-4.5 (~1.7). build and api-inventory are the job's median
+# (succeeded builds since 11-29, the #1244 review): build 7.5, not kaniko's
+# 5.3 step; api-inventory 7.0 (3.7-15.3, n=15), not the 1.5 it read.
 P50 = {
     "unit": 30.0,
     "qa": 2.0,
-    "build": 5.3,
+    "build": 7.5,
     "containers": 8.0,
     "secrets": 2.35,
     "sast": 5.9,
@@ -47,7 +49,7 @@ P50 = {
     "remediate": 1.8,
     "oracle-gate": 1.7,
     "deploy-demo": 5.75,
-    "api-inventory": 1.5,
+    "api-inventory": 7.0,
     "functional-demo": 3.45,
     "dast-demo": 2.1,
     "container-tiers": 32.0,
@@ -248,7 +250,11 @@ def test_only_the_full_suites_share_the_memory_group() -> None:
 
 
 def test_the_unit_tier_does_not_queue_behind_a_scanner() -> None:
-    """unit -> build -> containers is the critical path; nothing else may lengthen it."""
+    """unit is a gating input (oracle-gate waits for it); no scanner may lengthen it.
+
+    [TheHub #62433] No longer unit -> build -> containers: build takes the
+    trigger beside unit, and the critical path is build -> container-tiers
+    (test_thehub_fast_deploy.py)."""
     jobs = _jobs()
     chain = set(jobs["unit"].get("serial_groups") or [])
     for scanner in _scanners() - {"containers"}:
