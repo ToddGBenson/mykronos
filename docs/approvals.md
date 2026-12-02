@@ -70,6 +70,20 @@ platform reads the diff itself, computes the tier from the files touched
 on the head commit: in progress, then success or failure. The approval covers
 that commit only; a new push needs a new request.
 
+It also covers one diff: the head against its merge base with the branch it
+merges into (`base_branch`, `merge_base_sha` and the branch's tip `base_sha` in
+the evidence). On each pass the job reads the tip of every base with a live
+request on it. When a pull request is retargeted, or its base moves and the
+merge base with it, the request becomes `superseded` (a `base_moved` event with
+`carried: false` and the reason, then `superseded`) and a new request for the
+same head opens at once, its tier computed from the new diff, so the check goes
+back to in progress. For a draft, or if no request can be opened, the check is
+failed with the reason instead. A base that only moves forward, which is what
+every merge to `main` does to the others, leaves the merge base and the diff as
+they were: the request keeps its state and gets a `base_moved` event with
+`carried: true`. If GitHub doesn't answer, nothing is voided, and the job asks
+again on the next pass.
+
 The check's summary names the requesting and approving principals. That is
 the record an audit cites, because every GitHub action reads as one shared
 account.

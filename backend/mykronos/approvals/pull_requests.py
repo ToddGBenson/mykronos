@@ -18,6 +18,12 @@ separation lives here instead:
 - **The approval is of one commit.** The subject is `repo#number@sha`, and
   the `independent-review` check run is posted on that sha. A new push has a
   new sha with no green check, which is what makes branch protection hold.
+- **...and of one diff** (TheHub #62675). GitHub reads that check against
+  whatever base the pull request names now, so the evidence also binds the
+  base branch and the merge base the diff was taken from. A retarget, or a
+  base that moves so the merge base changes, supersedes the request and the
+  platform asks again on the new diff; a base that only moves forward leaves
+  the diff as it was, and the approval carries, recorded on its chain.
 
 The check run is the stamp: it names the requesting and approving principals
 and the record, which is what an audit cites instead of the GitHub account.
@@ -46,11 +52,13 @@ from mykronos.approvals.engine import (
 from mykronos.approvals.policy import ApprovalPolicy, Duty
 from mykronos.db.models import (
     ApprovalDecision,
+    ApprovalEvent,
     ApprovalRequest,
     ApprovalStamp,
     RepoOnboarding,
 )
-from mykronos.github import GitHubClient
+from mykronos.github import GitHubClient, GitHubError, PullRequest
+from mykronos.github.client import Comparison
 from mykronos.github.factory import GitHubClientFactory
 from mykronos.schemas import utcnow
 
@@ -73,6 +81,10 @@ CONCLUSIONS: dict[str, str | None] = {
     "rejected": "failure",
     "expired": "failure",
 }
+
+#: A request in one of these states still speaks for its head: a decision can
+#: still be made on it, or it is the one the check shows green.
+LIVE = ("pending", "approved")
 
 
 # -- Classification ------------------------------------------------------------
@@ -185,6 +197,9 @@ async def snapshot(
         "head_branch": pr.head_branch,
         "base_branch": base,
         "merge_base_sha": comparison.merge_base_sha,
+        # The base's tip when the diff was read: where the job starts from
+        # when it asks whether the base has moved since (TheHub #62675).
+        "base_sha": comparison.base_sha,
         "change_class": _most_restrictive(duty, classes),
         "files_listed": len(listed),
         "files_listing_incomplete": incomplete,
@@ -230,22 +245,31 @@ async def propose(
     duty = policy.duty(DUTY)
     snap = await snapshot(github, duty, repo, number)
     ref = snap["subject_ref"]
+    stale: list[tuple[str, dict[str, Any]]] = []
     with db.session() as session:
-        existing = (
-            session.execute(
-                select(ApprovalRequest).where(
-                    ApprovalRequest.duty == DUTY,
-                    ApprovalRequest.subject_ref == ref,
-                    ApprovalRequest.state.in_(("pending", "approved")),
+        for existing in session.execute(
+            select(ApprovalRequest).where(
+                ApprovalRequest.duty == DUTY,
+                ApprovalRequest.subject_ref == ref,
+                ApprovalRequest.state.in_(LIVE),
+            )
+        ).scalars():
+            evidence = dict(existing.evidence or {})
+            reason = base_change(evidence, snap["base_branch"], snap["merge_base_sha"])
+            if reason is None:
+                raise ApprovalError(
+                    f"{ref} already has approval request {existing.id} ({existing.state})."
                 )
-            )
-            .scalars()
-            .first()
-        )
-        if existing is not None:
-            raise ApprovalError(
-                f"{ref} already has approval request {existing.id} ({existing.state})."
-            )
+            # Approved against another base: it covers a different diff, so
+            # it gives way to this request rather than refusing it (#62675).
+            current = {
+                "base_branch": snap["base_branch"],
+                "base_sha": snap["base_sha"],
+                "merge_base_sha": snap["merge_base_sha"],
+            }
+            stale.append((existing.id, _found(evidence, reason, current)))
+    for request_id, found in stale:
+        _void(db, request_id, snap["head_sha"], found)
     return create_request(
         db,
         policy,
@@ -286,8 +310,15 @@ def _summary(session: Any, policy: ApprovalPolicy, request: ApprovalRequest) -> 
         f"policy `{request.policy_version}`.",
         "",
         f"**Requested by** `{request.requested_by}` ({request.requester_kind}).",
-        f"**Commit** `{ev.get('head_sha', '')}`. An approval covers this commit only; "
-        "a new push needs a new one.",
+        f"**Commit** `{ev.get('head_sha', '')}`"
+        + (
+            f" into `{ev['base_branch']}` from merge base "
+            f"`{str(ev.get('merge_base_sha') or '')[:12]}`"
+            if ev.get("base_branch")
+            else ""
+        )
+        + ". An approval covers this diff only; a new push, a retarget or a merge base "
+        "that moves needs a new one.",
         f"**Independence required**: {', '.join(rules) or 'none'}.",
         "",
         "GitHub shows one shared account for every action on this repository. The "
@@ -565,6 +596,205 @@ def _supersede(db: Any, refs: Collection[str], head_sha: str) -> list[str]:
     return superseded
 
 
+# -- The base an approval is bound to (TheHub #62675) ---------------------------
+
+#: The chain event recording what the job found when a live request's base
+#: moved: `carried` (the diff is the one approved) or not, and why.
+BASE_EVENT = "base_moved"
+BASE_CHANGED_TITLE = "The base changed: the approval no longer covers this pull request"
+
+
+def base_change(
+    evidence: dict[str, Any], base_branch: str, merge_base_sha: str | None = None
+) -> str | None:
+    """Why a request no longer covers its pull request merging into
+    `base_branch` from `merge_base_sha`, or None while it still does.
+
+    The diff a pull request merges is its head against the merge base with
+    its base branch; with the head fixed, the same branch and merge base mean
+    the same diff, however far the branch's tip has moved. Evidence naming
+    neither predates D-152: nothing says which diff it approved, so it fails
+    closed. `merge_base_sha` None means it was not looked up, and only the
+    branch is compared.
+    """
+    bound_branch = str(evidence.get("base_branch") or "")
+    bound_merge_base = str(evidence.get("merge_base_sha") or "")
+    if not bound_branch or not bound_merge_base:
+        return "unbound"
+    if base_branch != bound_branch:
+        return "retargeted"
+    if merge_base_sha is None:
+        return None
+    if not merge_base_sha:
+        return "merge_base_unknown"
+    return None if merge_base_sha == bound_merge_base else "merge_base_moved"
+
+
+def _found(evidence: dict[str, Any], reason: str, current: dict[str, Any]) -> dict[str, Any]:
+    """The `base_moved` payload for a request that does not carry."""
+    found = {"reason": reason, **current}
+    if evidence.get("base_branch") != current["base_branch"]:
+        found["previous_base_branch"] = str(evidence.get("base_branch") or "")
+    found["previous_merge_base_sha"] = str(evidence.get("merge_base_sha") or "")
+    return found
+
+
+def _void(db: Any, request_id: str, head_sha: str, found: dict[str, Any]) -> bool:
+    """Supersede a live request whose base no longer matches, saying why on
+    its chain. Its decisions stay as the record of what was approved."""
+    with db.session() as session:
+        request = session.get(ApprovalRequest, request_id)
+        if request is None or request.state not in LIVE:
+            return False
+        request.state = "superseded"
+        _append_event(session, request.id, BASE_EVENT, "platform", {"carried": False, **found})
+        _append_event(
+            session, request.id, "superseded", "platform",
+            {"head_sha": head_sha, "reason": "base_changed"},
+        )
+        db.audit(
+            session,
+            actor="platform",
+            action="approval.base_changed",
+            entity_type="approval_request",
+            entity_id=request.id,
+            reason=found["reason"],
+        )
+    return True
+
+
+def _seen_tip(session: Any, request: ApprovalRequest) -> str:
+    """The base tip this request was last held against: its newest carry,
+    else what its evidence recorded ("" for evidence older than #62675)."""
+    payload = session.execute(
+        select(ApprovalEvent.payload)
+        .where(ApprovalEvent.request_id == request.id, ApprovalEvent.event == BASE_EVENT)
+        .order_by(ApprovalEvent.seq.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    source = payload if payload is not None else (request.evidence or {})
+    return str(source.get("base_sha") or "")
+
+
+def _base_changed_summary(request_id: str, found: dict[str, Any], draft: bool) -> str:
+    was = found.get("previous_base_branch", found["base_branch"])
+    was_from = str(found.get("previous_merge_base_sha") or "")[:12] or "unknown"
+    now_from = str(found.get("merge_base_sha") or "")[:12]
+    return "\n".join(
+        [
+            f"**Approval record** `{request_id}` covered the diff against `{was}` from "
+            f"merge base `{was_from}`. The pull request now merges into `{found['base_branch']}`"
+            + (f" from merge base `{now_from}`" if now_from else "")
+            + f" ({found['reason']}).",
+            "",
+            "An approval covers one diff, so this check does not stay green on it. Ask for "
+            "an approval of the pull request as it stands"
+            + (" once it is out of draft" if draft else "")
+            + f": `POST {ROUTE}`.",
+        ]
+    )
+
+
+async def rebind(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    github: GitHubClient,
+    repo: str,
+    pr: PullRequest,
+    tips: dict[str, str],
+) -> list[str]:
+    """Hold each live request for `pr`'s head to the base it was approved
+    against; the ids of any requests opened in place of one.
+
+    A retarget voids it. Otherwise, once the base's tip (`tips`, read once a
+    pass per branch) has moved since the request last looked, one comparison
+    says whether the merge base is the one approved: if so the request
+    carries, recorded on its chain; if not it is voided. A voided request is
+    replaced at once by a request for the same head, its tier computed from
+    the diff as it is now, which puts the check back in progress. For a
+    draft, or when no request can be opened, the check is failed with the
+    reason instead: it never stays green on a diff nobody approved.
+
+    GitHub errors propagate to the job, which retries next pass: a question
+    nobody answered is not a change, and voids nothing.
+    """
+    ref = subject_ref(repo, pr.number, pr.head_sha)
+    with db.session() as session:
+        live = [
+            (r.id, dict(r.evidence or {}), _seen_tip(session, r))
+            for r in session.execute(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.duty == DUTY,
+                    ApprovalRequest.subject_ref == ref,
+                    ApprovalRequest.state.in_(LIVE),
+                )
+            ).scalars()
+        ]
+    if not live:
+        return []
+    # As `snapshot` reads it, so the two agree on what the base is.
+    base = pr.base_branch or str((await github.get_repo(repo)).get("default_branch") or "main")
+    comparison: Comparison | None = None
+    voided: list[tuple[str, dict[str, Any]]] = []
+    for request_id, evidence, seen in live:
+        reason = base_change(evidence, base)
+        if reason is not None:
+            found = _found(evidence, reason, {"base_branch": base})
+        else:
+            if base not in tips:
+                tips[base] = await github.get_branch_sha(repo, base)
+            if tips[base] == seen:
+                continue
+            comparison = comparison or await github.compare(repo, base, pr.head_sha)
+            current = {
+                "base_branch": base,
+                "base_sha": comparison.base_sha or tips[base],
+                "previous_base_sha": seen,
+                "merge_base_sha": comparison.merge_base_sha,
+            }
+            reason = base_change(evidence, base, comparison.merge_base_sha)
+            if reason is None:
+                with db.session() as session:
+                    _append_event(
+                        session, request_id, BASE_EVENT, "platform",
+                        {"carried": True, "reason": "merge_base_unchanged", **current},
+                    )
+                continue
+            found = _found(evidence, reason, current)
+        if _void(db, request_id, pr.head_sha, found):
+            voided.append((request_id, found))
+    if not voided:
+        return []
+
+    last_id, found = voided[-1]
+    if not pr.draft:
+        try:
+            request = await propose(
+                db,
+                policy,
+                github,
+                requested_by=AUTO_REQUESTER,
+                repo=repo,
+                number=pr.number,
+                statement=(
+                    f"Opened by the platform: request {last_id} for this commit was approved "
+                    f"against another base ({found['reason']}), and an approval covers one "
+                    "diff. The tier is computed from the diff against the base as it is now."
+                ),
+            )
+        except (ApprovalError, GitHubError) as exc:
+            logger.warning("Could not ask again about %s: %s", ref, exc)
+        else:
+            await publish(db, policy, github_factory, request.id)
+            return [request.id]
+    await _post(
+        db, github_factory, last_id, repo, pr.head_sha, "superseded", "failure",
+        BASE_CHANGED_TITLE, _base_changed_summary(last_id, found, pr.draft),
+    )
+    return []
+
+
 async def request_missing(
     db: Any,
     policy: ApprovalPolicy,
@@ -585,7 +815,8 @@ async def request_missing(
     platform-started reviewer, never by the agent that wrote the change.
 
     A pending request for a head the pull request has moved past is
-    superseded on sight, whoever filed it.
+    superseded on sight, whoever filed it. A live request for the head it
+    is still at is held to its base (`rebind`, TheHub #62675).
     """
     now = now or utcnow()
     with db.session() as session:
@@ -622,6 +853,7 @@ async def request_missing(
         except Exception as exc:  # noqa: BLE001 - one repository never stops the rest
             logger.warning("Could not list pull requests for %s: %s", repo, exc)
             continue
+        tips: dict[str, str] = {}
         for pr in pulls:
             if not pr.head_sha:
                 continue
@@ -631,7 +863,15 @@ async def request_missing(
                 for request_id in _supersede(db, earlier, pr.head_sha):
                     logger.info("Superseded %s: the pull request is now %s", request_id, ref)
                 pending -= earlier
-            if pr.draft or ref in asked:
+            if ref in asked:
+                # Drafts too: an approval retargeted while in draft must not
+                # be green when the pull request comes out of it.
+                try:
+                    opened += await rebind(db, policy, github_factory, github, repo, pr, tips)
+                except Exception as exc:  # noqa: BLE001 - retried next pass, voids nothing
+                    logger.warning("Could not check the base of %s: %s", ref, exc)
+                continue
+            if pr.draft:
                 continue
             first = _first_seen.setdefault(ref, now)
             if now - first < REQUEST_GRACE:
