@@ -109,6 +109,126 @@ class TestTheRoleReachesTheReport:
         assert counts["tool_reports"] == 0
 
 
+#: A tool served from the estate's own registry, as compose declares it.
+_DIGEST = "sha256:" + "6" * 64
+_CI_TOOLS = "${REGISTRY:-localhost:5000}/mykronos/ci-tools:1-p20261202@" + _DIGEST
+#: What the containers lane scanned it as: the lane sets REGISTRY to the LAN
+#: address for `derive-estate-images`, but the upload step annotates from a
+#: derivation that never heard it, so its reference says localhost:5000.
+_SCANNED = "192.0.2.1:5000/mykronos/ci-tools:1-p20261202@" + _DIGEST
+
+
+def _registry_compose(root: Path, extra_services: str = "") -> None:
+    (root / "docker-compose.yml").write_text(
+        "services:\n"
+        "  ci-tools:\n    image: " + _CI_TOOLS + "\n    x-mykronos-role: tool\n"
+        "  db:\n    image: ${REGISTRY:-localhost:5000}/library/postgres:15.20\n"
+        + extra_services,
+        encoding="utf-8",
+    )
+
+
+def _write_reports(results: Path, *images: str) -> None:
+    results.mkdir()
+    for index, image in enumerate(images):
+        (results / f"trivy-estate-{index}.sarif").write_text(json.dumps(_report(image)))
+
+
+def _role(results: Path, index: int) -> str | None:
+    document = json.loads((results / f"trivy-estate-{index}.sarif").read_text())
+    return document["runs"][0]["properties"].get("mykronosRole")
+
+
+class TestTheRoleSurvivesTheRegistry:
+    """TheHub #62655: a declared tool is a tool whichever registry it was scanned from.
+
+    oracle-gate/299 on main cf0df860 counted 1 critical and 83 highs from the
+    ci-tools image, declared `x-mykronos-role: tool`, because its report named
+    `192.168.65.254:5000/...` and the annotation looked for `localhost:5000/...`.
+    """
+
+    def test_a_declared_tool_scanned_under_another_registry_is_marked(
+        self, tmp_path: Path
+    ) -> None:
+        _registry_compose(tmp_path)
+        results = tmp_path / "results"
+        _write_reports(results, _SCANNED, "192.0.2.1:5000/library/postgres:15.20")
+
+        # `{}`: the upload step's derivation, which sets no REGISTRY.
+        counts = annotate_reports(derive(tmp_path, {}), results)
+
+        assert counts == {"reports": 2, "tool_reports": 1}
+        assert _role(results, 0) == "tool"
+        assert _role(results, 1) is None
+
+    def test_the_same_registry_still_matches(self, tmp_path: Path) -> None:
+        _registry_compose(tmp_path)
+        results = tmp_path / "results"
+        _write_reports(results, _SCANNED)
+
+        counts = annotate_reports(derive(tmp_path, {"REGISTRY": "192.0.2.1:5000"}), results)
+
+        assert counts["tool_reports"] == 1
+
+    def test_a_service_sharing_the_repository_keeps_it_a_service(
+        self, tmp_path: Path
+    ) -> None:
+        """Fail-safe, as `builds()` and `as_dict()` decide: anything running a
+        repository as a service makes every report of it count, whatever its
+        registry or tag."""
+        _registry_compose(
+            tmp_path,
+            "  live:\n    image: registry.example.com/mykronos/ci-tools:2\n",
+        )
+        results = tmp_path / "results"
+        _write_reports(
+            results, _SCANNED, "registry.example.com/mykronos/ci-tools:2"
+        )
+
+        counts = annotate_reports(derive(tmp_path, {}), results)
+
+        assert counts["tool_reports"] == 0
+        assert _role(results, 0) is None
+        assert _role(results, 1) is None
+
+    def test_a_built_service_sharing_the_repository_keeps_it_a_service(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "app").mkdir()
+        (tmp_path / "app" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        _registry_compose(
+            tmp_path,
+            "  app:\n    image: mykronos/ci-tools:local\n    build: ./app\n",
+        )
+        results = tmp_path / "results"
+        _write_reports(results, _SCANNED, "192.0.2.1:5000/mykronos/ci-tools:abc123")
+
+        counts = annotate_reports(derive(tmp_path, {}), results)
+
+        assert counts["tool_reports"] == 0
+
+    def test_this_repository_marks_ci_tools_as_the_lane_scans_it(
+        self, tmp_path: Path
+    ) -> None:
+        """The real compose files, derived as the upload step derives them,
+        against the name the containers lane reported on main cf0df860."""
+        root = Path(__file__).resolve().parents[2]
+        derivation = derive(root, {})
+        ci_tools = next(
+            reference for reference in derivation.images() if "/mykronos/ci-tools:" in reference
+        )
+        assert ci_tools.startswith("localhost:5000/")
+        scanned = "192.0.2.1:5000/" + ci_tools.removeprefix("localhost:5000/")
+        results = tmp_path / "results"
+        _write_reports(results, scanned, "192.0.2.1:5000/mykronos-backend:abc123")
+
+        counts = annotate_reports(derivation, results)
+
+        assert _role(results, 0) == "tool"
+        assert _role(results, 1) is None
+        assert counts["tool_reports"] == 1
+
+
 class TestTheRoleReachesTheFinding:
     def test_a_marked_report_stamps_its_findings(self) -> None:
         outcome = normalize(json.dumps(_report(ZAP, {"mykronosRole": "tool"})).encode(), _context())
