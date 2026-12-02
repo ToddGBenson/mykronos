@@ -174,7 +174,8 @@ def test_the_pick_keeps_its_cap() -> None:
 
 def _wrapper() -> dict[str, Any]:
     """The timed `do:` that holds `gates`, with its linux_absent hooks."""
-    return next(s for s in _job()["plan"] if any(i.get("task") == "gates" for i in s.get("do") or []))
+    return next(s for s in _job()["plan"]
+                if any(i.get("task") == "gates" for i in s.get("do") or []))
 
 
 def _gates_script() -> str:
@@ -264,10 +265,14 @@ def _absent(work: Path) -> str:
 def test_gates_cut_off_by_their_wrapper_timeout_reach_github_as_cancelled(tmp_path: Path) -> None:
     work = _run_gates(tmp_path, "hang")
     rc = work / "ran" / "rc"
-    assert not rc.exists(), f"gates wrote ran/rc={rc.read_text(encoding='ascii').strip()!r} on SIGTERM"
+    assert not rc.exists(), (
+        f"gates wrote ran/rc={rc.read_text(encoding='ascii').strip()!r} on SIGTERM"
+    )
     _absent(work)
     reason = (work / "infra" / "reason").read_text(encoding="utf-8")
-    assert reason.startswith("INFRASTRUCTURE, NOT A VERDICT: no linux worker finished gates"), reason
+    assert reason.startswith(
+        "INFRASTRUCTURE, NOT A VERDICT: no linux worker finished gates"
+    ), reason
     assert _report(work, "on_failure")["conclusion"] == "cancelled"
 
 
