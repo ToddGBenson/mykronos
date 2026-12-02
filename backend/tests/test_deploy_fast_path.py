@@ -200,6 +200,12 @@ $global:Next = '{RUNNING}'
 $global:Samples = 0
 function Invoke-RestMethod {{
   param([string]$Uri, [string]$Method, $Headers, $Body, $ContentType, $TimeoutSec)
+  if ($Uri -like '*/api/releases') {{
+    # #1236's Invoke-ReleaseNotes, once merged, posts here instead of the stub below.
+    $made = $Body | ConvertFrom-Json
+    Add-Content -Path '{notes}' -Value "$($made.sha) $($made.previous_sha)"
+    return [pscustomobject]@{{ pull_requests = @() }}
+  }}
   if ($Uri -notlike '*deploy-gate*') {{ return [pscustomobject]@{{ found = $false }} }}
   Add-Content -Path '{asked}' -Value $Uri
   $i = [Math]::Min($global:Asked, $global:Answers.Count - 1)
@@ -214,7 +220,8 @@ function Invoke-WebRequest {{
   return [pscustomobject]@{{ StatusCode = 200 }}
 }}
 function Invoke-ReleaseNotes {{
-  # Stands in for #1236's function: the fast path calls it when it exists.
+  # Stands in for #1236's function until it merges: the fast path calls it
+  # when it exists, and deploy.ps1's own definition then shadows this one.
   param([string]$Sha, [string]$PreviousSha, $Answer)
   Add-Content -Path '{notes}' -Value "$Sha $PreviousSha"
 }}
