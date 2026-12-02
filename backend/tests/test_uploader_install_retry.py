@@ -47,14 +47,17 @@ PARAM = "MYKRONOS_INSTALL_UPLOADER"
 # token, and `upload-semgrep` on this host, which uploads.
 # thehub.yml 17 -> 18 in TheHub #62099: dast-staging's zap-baseline moves to
 # linux-3 holding no token, and `report-dast` on this host installs and uploads.
-CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 18, "personal-soc.yml": 7}
+# thehub.yml 18 -> 17 in TheHub #62655: derive-estate-images runs on the
+# ci-tools image, which carries mykronos.estate_images, and installs nothing.
+CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 17, "personal-soc.yml": 7}
 
 #: The only tasks that may declare `infra`, and why each is safe: each runs
 #: before anything in its job reaches a verdict, so a failed install there means
 #: nothing was judged. A marker from an `upload` that follows a real failing
 #: scan would launder that failure into an outage, so no upload is listed.
+# TheHub #62655: derive-estate-images left this list when it stopped
+# installing the uploader (it runs on ci-tools); it declares no `infra` now.
 INFRA_TASKS = {
-    ("thehub.yml", "containers", "derive-estate-images"),
     ("thehub.yml", "image-refresh", "plan"),
     # Since #1045 this job reports to TheHub; the install precedes pytest.
     ("thehub.yml", "functional-demo", "run-functional"),

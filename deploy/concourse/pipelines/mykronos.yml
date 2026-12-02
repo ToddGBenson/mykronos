@@ -206,6 +206,17 @@ resources:
         - deploy/concourse/vars/
 
 anchors:
+  # -- The verdict path's tools image (TheHub #62655) -------------------
+  #
+  # The same image, tag and digest as `ci_tools` in thehub.yml: git, curl,
+  # jq, openssh-client and python, baked (deploy/images/ci-tools). Here only
+  # resolve-sha uses it, so its `.git/ref` fallback no longer runs apt.
+  # backend/tests/test_ci_tools_image.py holds the pins to one value.
+  ci_tools: &ci_tools
+    type: registry-image
+    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261202, insecure: true }
+    version: { digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
+
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
   #
   # `apt-get install curl jq git` fails in task containers with "network is
@@ -3427,9 +3438,10 @@ jobs:
         attempts: *retry_fetch
       - task: resolve-sha
         timeout: 5m
-        image: python
         config:
           platform: linux
+          # [TheHub #62655] git baked in: the fallback below runs no apt.
+          image_resource: *ci_tools
           inputs: [{ name: source }]
           outputs: [{ name: meta }]
           run:
@@ -3456,12 +3468,7 @@ jobs:
                 if [ -s source/.git/ref ]; then
                   tr -d '\n' < source/.git/ref > meta/sha
                 else
-                  echo "No source/.git/ref; falling back to installing git." >&2
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  apt-get update -qq && apt-get install -y -qq git >/dev/null
+                  echo "No source/.git/ref; falling back to git (baked into ci-tools)." >&2
                   git -C source rev-parse HEAD | tr -d '\n' > meta/sha
                 fi
                 # Never let an empty or malformed SHA leave this task: it
@@ -3595,9 +3602,10 @@ jobs:
         attempts: *retry_fetch
       - task: resolve-sha
         timeout: 5m
-        image: python
         config:
           platform: linux
+          # [TheHub #62655] git baked in: the fallback below runs no apt.
+          image_resource: *ci_tools
           inputs: [{ name: source }]
           outputs: [{ name: meta }]
           run:
@@ -3624,12 +3632,7 @@ jobs:
                 if [ -s source/.git/ref ]; then
                   tr -d '\n' < source/.git/ref > meta/sha
                 else
-                  echo "No source/.git/ref; falling back to installing git." >&2
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  apt-get update -qq && apt-get install -y -qq git >/dev/null
+                  echo "No source/.git/ref; falling back to git (baked into ci-tools)." >&2
                   git -C source rev-parse HEAD | tr -d '\n' > meta/sha
                 fi
                 # Never let an empty or malformed SHA leave this task: it
@@ -3681,9 +3684,10 @@ jobs:
         attempts: *retry_fetch
       - task: resolve-sha
         timeout: 5m
-        image: python
         config:
           platform: linux
+          # [TheHub #62655] git baked in: the fallback below runs no apt.
+          image_resource: *ci_tools
           inputs: [{ name: source }]
           outputs: [{ name: meta }]
           run:
@@ -3710,12 +3714,7 @@ jobs:
                 if [ -s source/.git/ref ]; then
                   tr -d '\n' < source/.git/ref > meta/sha
                 else
-                  echo "No source/.git/ref; falling back to installing git." >&2
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  apt-get update -qq && apt-get install -y -qq git >/dev/null
+                  echo "No source/.git/ref; falling back to git (baked into ci-tools)." >&2
                   git -C source rev-parse HEAD | tr -d '\n' > meta/sha
                 fi
                 # Never let an empty or malformed SHA leave this task: it
@@ -3841,9 +3840,10 @@ jobs:
       # right up until the ref is packed.
       - task: resolve-sha
         timeout: 5m
-        image: python
         config:
           platform: linux
+          # [TheHub #62655] git baked in: the fallback below runs no apt.
+          image_resource: *ci_tools
           inputs: [{ name: source }]
           outputs: [{ name: meta }]
           run:
@@ -3870,12 +3870,7 @@ jobs:
                 if [ -s source/.git/ref ]; then
                   tr -d '\n' < source/.git/ref > meta/sha
                 else
-                  echo "No source/.git/ref; falling back to installing git." >&2
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  apt-get update -qq && apt-get install -y -qq git >/dev/null
+                  echo "No source/.git/ref; falling back to git (baked into ci-tools)." >&2
                   git -C source rev-parse HEAD | tr -d '\n' > meta/sha
                 fi
                 # Never let an empty or malformed SHA leave this task: it

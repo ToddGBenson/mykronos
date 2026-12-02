@@ -103,8 +103,11 @@ def _plumbing(pipeline: str) -> list[tuple[str, dict[str, Any]]]:
 
 
 def _script(task: dict[str, Any]) -> str:
+    """The task's script with comment lines dropped: a comment that tells
+    the history of an apt call is not an apt call."""
     run = (task.get("config") or {}).get("run") or {}
-    return "\n".join(str(a) for a in run.get("args") or [])
+    text = "\n".join(str(a) for a in run.get("args") or [])
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
 
 
 def _minutes(value: str) -> float:
@@ -166,7 +169,9 @@ def test_the_pin_is_what_delivery_pushed_not_the_placeholder() -> None:
     the all-zero placeholder until the pin-only commit lands, and this stays
     red until then: a placeholder would make every report hook fail to pull."""
     (_, digest), = _pins()
-    assert digest != PLACEHOLDER, "ci-tools is still the placeholder digest: Delivery's push has not been pinned"
+    assert digest != PLACEHOLDER, (
+        "ci-tools is still the placeholder digest: Delivery's push has not been pinned"
+    )
 
 
 def _compose_service() -> dict[str, Any]:
@@ -192,7 +197,9 @@ def test_the_compose_entry_names_the_pinned_image_and_never_starts() -> None:
 def test_image_refresh_plans_it_and_the_containers_lane_scans_it() -> None:
     from mykronos import estate_images, image_refresh
 
-    recipes = image_refresh.plan_mykronos(ROOT, "20990101", "reg:5000", env={"REGISTRY": "reg:5000"})
+    recipes = image_refresh.plan_mykronos(
+        ROOT, "20990101", "reg:5000", env={"REGISTRY": "reg:5000"}
+    )
     assert any(r.candidate.startswith("reg:5000/mykronos/ci-tools:") for r in recipes)
     images = estate_images.derive(ROOT, {"REGISTRY": "reg:5000"}).images()
     assert any(i.startswith("reg:5000/mykronos/ci-tools:") for i in images), images

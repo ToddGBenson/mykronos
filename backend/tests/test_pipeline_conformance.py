@@ -326,16 +326,18 @@ def test_every_apt_task_forces_ipv4_first() -> None:
     # Any of them narrowing (a task moving to `run.path`, a pipeline dropping
     # out of the glob) empties `missing` and turns this green while asserting
     # nothing. So the discovery is asserted alongside the property: 144 scripts
-    # run apt today, 22/13/109 across the three pipelines.
+    # ran apt when this was written, 22/13/109 across the three pipelines; 64
+    # (26/13/25) since TheHub #62655 moved hub_report and the other plumbing
+    # onto the ci-tools image.
     assert all(inspected.values()), (
         "This test inspected no apt-running script in "
         + ", ".join(name for name, count in inspected.items() if not count)
         + " -- discovery broke, so a green result here means nothing. "
         f"Found: {inspected}"
     )
-    assert sum(inspected.values()) >= 100, (
+    assert sum(inspected.values()) >= 50, (
         f"Only {sum(inspected.values())} apt-running scripts were found, against "
-        "144 when this was written. A drop that large is discovery breaking, not "
+        "64 since TheHub #62655. A drop that large is discovery breaking, not "
         f"lanes being removed. Found: {inspected}"
     )
 

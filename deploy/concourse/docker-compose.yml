@@ -688,6 +688,24 @@ services:
       - concourse-worker-2-data:/worker-state
       - ./keys:/keys:ro
 
+  # [TheHub #62655] The pipelines' tools image, not a service: the profile
+  # keeps `up` from ever starting it. It is declared here so the two lanes
+  # that read this file cover it: image-refresh rebuilds the recipe (a new
+  # -p date is a reviewed re-pin, as for every image here) and the containers
+  # lane scans `image:` as a tool. The tag and digest are the ones both
+  # pipelines pin (`ci_tools` in thehub.yml and mykronos.yml); a test holds
+  # all three to one value.
+  ci-tools:
+    image: ${REGISTRY:-localhost:5000}/mykronos/ci-tools:1-p20261202@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    x-mykronos-role: tool
+    x-mykronos-build:
+      context: ../images/ci-tools
+      base: python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+      publish: mykronos/ci-tools:1
+      refresh_arg: APT_REFRESH
+      args: { MYKRONOS_REF: v18 }
+    profiles: [ci-tools]
+
 volumes:
   vault-data:
   registry-data:
