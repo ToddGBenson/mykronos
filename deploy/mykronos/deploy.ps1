@@ -91,8 +91,9 @@
     health; the stamp; a smoke of /healthz; and a 15-minute watch
     (DeployWatch.ps1). A failure or breach anywhere after the swap switches
     back to the previous images and exits non-zero, with an `event=switch_back`
-    line in the ledger. The Hub recorder runs only after the watch held.
-    Without -Fast nothing here changes: that is the way back.
+    line in the ledger. The Hub recorder and the release notes (TheHub
+    #61703) run only after the watch held. Without -Fast nothing here
+    changes: that is the way back.
 
     SCOPE. D-125 retired the GHCR `:latest`, which is what this script pulls by
     default. A SECOND promote exists in the Concourse `mykronos.yml` pipeline
@@ -333,17 +334,42 @@ function Invoke-DeployRecorder {
     }
 }
 
+function Invoke-ReleaseNotes {
+    # TheHub #61703. Ask the backend, now confirmed running $Sha, to write
+    # this release's HTML notes (PREVIOUS..SHA, by pull request) and show
+    # them in the dashboard. Called only on a confirmed deploy that is not a
+    # -Restore; the backend also refuses a rollback and a sha it is not
+    # running. Never fatal: the deploy happened whatever the notes say.
+    param([string]$Sha, [string]$PreviousSha, $Answer)
+    if ($Sha -notmatch '^[0-9a-f]{40}$' -or $PreviousSha -notmatch '^[0-9a-f]{40}$') {
+        Write-Host "No release notes: the previous or new build stamp is not a full sha." -ForegroundColor DarkGray
+        return
+    }
+    $body = @{ sha = $Sha; previous_sha = $PreviousSha }
+    if ($Answer) {
+        $body.gate = @{ verdict = "$($Answer.verdict)"; direction = "$($Answer.direction)";
+            baseline_score = $Answer.baseline_score; candidate_score = $Answer.candidate_score;
+            introduced = $Answer.introduced; fixed = $Answer.fixed }
+    }
+    try {
+        $made = Invoke-RestMethod -Method Post -Uri "$PlatformUrl/api/releases" `
+            -Headers @{ Authorization = "Bearer $riskToken" } -ContentType "application/json" `
+            -Body ($body | ConvertTo-Json -Depth 4 -Compress) -TimeoutSec 120
+        Write-Host "Release notes: $($made.pull_requests.Count) pull requests, in the dashboard." -ForegroundColor DarkGray
+    } catch {
+        Write-Host "Release notes were not written: $($_.Exception.Message). The deploy is fine." -ForegroundColor Yellow
+    }
+}
+
 function Complete-ConfirmedDeploy {
     # [TheHub #62424] What a fast deploy does once its 15-minute watch held:
-    # the Hub recorder, then the release notes when this script has them
-    # (#1236's Invoke-ReleaseNotes; whichever of the two merges second calls
-    # it from here). Never before the watch: a deploy that is switched back
-    # shipped nothing.
+    # the Hub recorder, then the release notes (TheHub #61703), in the order
+    # the confirmed branch without -Fast runs them. Never before the watch: a
+    # deploy that is switched back shipped nothing. Never on a restore either:
+    # -Fast refuses -Restore before anything moves.
     param([string]$Sha, [string]$PreviousSha)
     Invoke-DeployRecorder -Sha $Sha -PreviousSha $PreviousSha
-    if (Get-Command Invoke-ReleaseNotes -ErrorAction SilentlyContinue) {
-        Invoke-ReleaseNotes -Sha $Sha -PreviousSha $PreviousSha -Answer $answer
-    }
+    Invoke-ReleaseNotes -Sha $Sha -PreviousSha $PreviousSha -Answer $answer
 }
 
 # ---------------------------------------------------------------------------
@@ -1384,6 +1410,7 @@ try {
         # [TheHub #61046] Only a confirmed deploy is recorded: on a mismatch
         # the stories in the range are not what is running.
         Invoke-DeployRecorder -Sha $running -PreviousSha $previousSha
+        if (-not $Restore) { Invoke-ReleaseNotes -Sha $running -PreviousSha $previousSha -Answer $answer }
     } else {
         # Not a throw. The stack is up and healthy; what failed is the
         # deploy's intent, and the operator needs both facts.
