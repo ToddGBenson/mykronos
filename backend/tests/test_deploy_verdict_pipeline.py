@@ -232,6 +232,12 @@ class TestTheReaderReadsWhatThePipelinePrints:
         _step(names["DeployVerdictJob"], names["DeployVerdictStep"])
         for job in names["DeployVerdictPublishJobs"].split(","):
             _step(job, names["DeployVerdictPushStep"])
+        # Review B2: the verdict's age is the judgement's, read from the
+        # builds of the job promote's `source` passed.
+        gets = [s for s in _job(names["DeployVerdictJob"])["plan"] if s.get("get") == "source"]
+        assert [g.get("passed") for g in gets] == [[names["DeployVerdictJudgeJob"]]]
+        judge = [s for s in _job(names["DeployVerdictJudgeJob"])["plan"] if s.get("get") == "source"]
+        assert len(judge) == 1, "the judgement takes the commit's source version, so input_to lists it"
 
     def test_the_real_reader_calls_the_printed_output_clean(self, tmp_path: Path) -> None:
         if shutil.which("pwsh") is None:
@@ -269,15 +275,15 @@ function New-P([string]$Id, [string]$Step) {{
 $now = [double][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 $builds = @(
   (New-B 1 'publish-backend' ($now - 900)), (New-B 2 'publish-frontend' ($now - 800)),
-  (New-B 3 'promote' ($now - 60))
+  (New-B 3 'oracle-gate' ($now - 120)), (New-B 4 'promote' ($now - 60))
 )
 $plans = @{{
-  1 = (New-P 'k1' 'kaniko'); 2 = (New-P 'k2' 'kaniko'); 3 = (New-P 'v3' 'deploy-verdict')
+  1 = (New-P 'k1' 'kaniko'); 2 = (New-P 'k2' 'kaniko'); 4 = (New-P 'v4' 'deploy-verdict')
 }}
 $events = @{{
   1 = (New-Ev 'k1' $logs.'publish-backend') + "event: end`n"
   2 = (New-Ev 'k2' $logs.'publish-frontend') + "event: end`n"
-  3 = (New-Ev 'v3' $logs.promote) + "event: end`n"
+  4 = (New-Ev 'v4' $logs.promote) + "event: end`n"
 }}
 $v = Get-DeployVerdictClassification -Sha '{SHA}' -Builds $builds `
   -PlanOf {{ param($b) $plans[[int]$b.id] }} `
