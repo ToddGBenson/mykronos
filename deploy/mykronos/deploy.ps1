@@ -158,8 +158,9 @@
     Deploy the digests promote's stored verdict names, without waiting for
     the gate, then watch 15 minutes and switch back on a breach (TheHub
     #62424; see THE FAST PATH above). Opt-in. Needs the full 40-character
-    -Tag and the LAN registry the pipeline pushes to (-Registry
-    localhost:5000); refuses with -Restore, and refuses when the running
+    -Tag, and pulls from the LAN registry the pipeline pushes to
+    (localhost:5000 unless -Registry says otherwise); refuses with
+    -Restore, and refuses when the running
     containers' images cannot be read (`no_way_back`), so a first deploy on
     an empty host takes the path without -Fast. Watch-AutoDeploy.ps1 passes
     it on its forward deploy.
@@ -698,6 +699,10 @@ if ($Fast -and $Restore) {
 if ($Fast -and $Tag -cnotmatch '^[0-9a-f]{40}$') {
     Stop-BeforeMove -Kind "usage" -Message "-Fast needs the full 40-character lowercase commit sha the stored verdict names, not '$Tag'."
 }
+# The verdict names the digests the pipeline pushed to the LAN registry; GHCR's
+# images are other builds with other digests. Pulled by digest, the registry
+# decides availability, not content.
+if ($Fast -and -not $PSBoundParameters.ContainsKey("Registry")) { $Registry = "localhost:5000" }
 if ($ForceReason -and -not $Force) {
     Write-Host "-ForceReason was given without -Force; it will only be recorded if the gate actually refuses." -ForegroundColor DarkGray
 }
