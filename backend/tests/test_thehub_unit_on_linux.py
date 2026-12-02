@@ -94,7 +94,8 @@ def test_only_the_remote_copy_has_a_new_name() -> None:
 
 
 def test_the_suite_runs_on_a_linux_worker() -> None:
-    assert _task(REMOTE).get("tags") == ["linux"]
+    """A large one (TheHub #62434): linux-1 or linux-2, never linux-3."""
+    assert _task(REMOTE).get("tags") == ["linux", "large"]
 
 
 def test_the_suite_is_given_the_tree_and_the_commit_never_the_git_get() -> None:
@@ -151,7 +152,9 @@ def test_the_suite_starts_only_once_a_linux_worker_took_the_probe() -> None:
     first, *rest = body["do"]
     assert first.get("timeout") == "5m"
     assert [s.get("task") for s in first["do"]] == ["linux-worker-probe"]
-    assert first["do"][0]["tags"] == ["linux"]
+    # The suite's own tags: a probe that took linux-3 would leave the suite
+    # waiting out its 160m wrapper for a large worker (TheHub #62434).
+    assert first["do"][0]["tags"] == ["linux", "large"]
     # No linux_absent hook: no linux worker is not an outage here, it is a
     # run on this host.
     assert not any(h in first for h in HOOKS)
