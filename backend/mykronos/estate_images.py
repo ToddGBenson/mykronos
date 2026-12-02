@@ -616,16 +616,27 @@ def annotate_reports(derivation: Derivation, directory: Path) -> dict[str, int]:
     (TheHub #62655).
 
     The stricter answer wins, as in `builds()` and `as_dict()`: a repository
-    that anything runs as a service - pulled or built, under any registry or
-    tag - is never marked, so the looser match cannot cost a finding.
+    that any compose service not declared a tool runs is never marked, so the
+    looser match cannot cost a finding. That is every service, whatever its
+    origin - pulled, built, a deploy-time override such as
+    `${MYKRONOS_IMAGE_BACKEND:-mykronos-backend:latest}`, a `build:` with an
+    interpolated `image:`, or unresolved - and its repository as this
+    derivation resolved it, under any registry or tag. Only the tools are
+    limited to what the lane scans by reference or builds. What it cannot
+    cover is a service whose `image:` resolves to no repository at all
+    (`${IMAGE}` unset): nothing names it, so nothing can be subtracted.
     """
     images = derivation.as_dict()["images"]
     builds = derivation.builds()
+    # Every non-tool service, not only the ones `images` and `builds` list (a
+    # superset of both): a deploy-time override, an interpolated `build:`
+    # image and an unresolved image are in neither, and a tool naming one of
+    # their repositories must not mark its reports (TheHub #62655 review B1).
     services = {
-        _repository_name(str(image["reference"]))
-        for image in images
-        if image.get("role") != "tool"
-    } | {_repository_name(build.name) for build in builds if build.role != "tool"}
+        _repository_name(service.reference)
+        for service in derivation.services
+        if service.role != "tool" and service.reference
+    }
     tools = (
         {
             _repository_name(str(image["reference"]))
