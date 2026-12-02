@@ -45,14 +45,16 @@ Describe 'Step-DeployWatch: what counts as a breach' {
         (Invoke-Steps @(New-Sample)).Verdict | Should -Be 'continue'
     }
 
+    # Test cases are built at discovery, before BeforeAll defines New-Box, so
+    # they carry the box's arguments and the test builds it.
     It 'breaches at once on <name>' -TestCases @(
-        @{ name = 'an unhealthy backend'; change = @{ Backend = (New-Box -Health 'unhealthy') }; reason = 'unhealthy' }
-        @{ name = 'an unhealthy frontend'; change = @{ Frontend = (New-Box -Health 'unhealthy') }; reason = 'unhealthy' }
-        @{ name = 'a backend restart'; change = @{ Backend = (New-Box -Restarts 1) }; reason = 'restarted' }
-        @{ name = 'an OOM kill'; change = @{ Frontend = (New-Box -OOM $true) }; reason = 'oom_killed' }
+        @{ name = 'an unhealthy backend'; part = 'Backend'; box = @{ Health = 'unhealthy' }; reason = 'unhealthy' }
+        @{ name = 'an unhealthy frontend'; part = 'Frontend'; box = @{ Health = 'unhealthy' }; reason = 'unhealthy' }
+        @{ name = 'a backend restart'; part = 'Backend'; box = @{ Restarts = 1 }; reason = 'restarted' }
+        @{ name = 'an OOM kill'; part = 'Frontend'; box = @{ OOM = $true }; reason = 'oom_killed' }
     ) {
-        param($name, $change, $reason)
-        $step = Invoke-Steps @((New-Sample), (New-Sample -Change $change))
+        param($name, $part, $box, $reason)
+        $step = Invoke-Steps @((New-Sample), (New-Sample -Change @{ $part = (New-Box @box) }))
         $step.Verdict | Should -Be 'breach'
         $step.Reason | Should -Be $reason
         $step.Detail | Should -Not -BeNullOrEmpty
