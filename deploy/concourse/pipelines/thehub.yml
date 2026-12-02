@@ -3488,6 +3488,14 @@ jobs:
                     mkdir -p "$RAN_DIR"
                     : > "$RAN_DIR/commit"
                     if [ -f pr/.git/HEAD ]; then head -c 64 pr/.git/HEAD > "$RAN_DIR/commit"; fi
+                    # [TheHub #62588] A signal is not an exit, as in `unit`
+                    # (review of mykronos #1213). The wrapper's timeout
+                    # SIGTERMs this task and Concourse keeps its outputs; the
+                    # EXIT trap alone wrote ran/rc 0 (build 2968), and
+                    # linux_absent let the timeout stand as a red verdict.
+                    # With no ran/rc it reads as infrastructure: the check
+                    # says cancelled, and `pick` asks once more.
+                    trap 'trap - EXIT; exit 143' TERM INT HUP
                     trap 'rc=$?; echo "$rc" > "$HUB_LOG_DIR/exit_code"; echo "$rc" > "$RAN_DIR/rc"; exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true; exit "$rc"' EXIT
 
                     if [ ! -f pr/.git/HEAD ]; then
