@@ -531,7 +531,7 @@ def _tagged_anywhere(pipeline: str, tag: str) -> set[tuple[str, str, str]]:
 def test_exactly_the_declared_large_tasks_carry_the_large_tag() -> None:
     """TheHub #62434 / #62442, pinned literally: `tiers`, unit's remote suite,
     pr-gates' and gate-smoke's `gates`, and the three jobs' probes."""
-    assert REMOTE_LARGE == {
+    want = {
         ("thehub", "pr-gates", "linux-worker-probe"),
         ("thehub", "pr-gates", "gates"),
         ("thehub", "gate-smoke", "gates"),
@@ -540,6 +540,7 @@ def test_exactly_the_declared_large_tasks_carry_the_large_tag() -> None:
         ("thehub", "unit", "linux-worker-probe"),
         ("thehub", "unit", "pytest-on-linux"),
     }
+    assert want == REMOTE_LARGE
     assert REMOTE_LARGE <= REMOTE_COMPUTE, "a large task is a remote task first"
     tagged = set().union(*(_tagged_anywhere(p, LARGE_TAG) for p in PIPELINES))
     assert tagged == set(REMOTE_LARGE), {
@@ -600,9 +601,9 @@ def _holding_wrapper(steps: Any, task_name: str) -> dict[str, Any] | None:
             inner_hit = _holding_wrapper(child, task_name)
             if inner_hit is not None:
                 return inner_hit
-            if any(isinstance(s, dict) and s.get("task") == task_name for s in child):
-                if step.get("timeout") and ("do" in step or "try" in step):
-                    return step
+            holds = any(isinstance(s, dict) and s.get("task") == task_name for s in child)
+            if holds and step.get("timeout") and ("do" in step or "try" in step):
+                return step
     return None
 
 
