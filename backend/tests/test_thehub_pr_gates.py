@@ -298,8 +298,9 @@ def test_a_parked_head_is_unparked_by_a_new_push(tmp_path, mykronos) -> None:
     assert pick == "" and "cancelled 2 times" in out
 
     new_head = "e" * 40
-    pushed = REFS.replace(f"{OPEN_HEAD}\trefs/heads/feat/newer", f"{new_head}\trefs/heads/feat/newer")
-    pushed = pushed.replace(f"{OPEN_HEAD}\trefs/pull/12/head", f"{new_head}\trefs/pull/12/head")
+    pushed = REFS
+    for ref in ("refs/heads/feat/newer", "refs/pull/12/head"):
+        pushed = pushed.replace(f"{OPEN_HEAD}\t{ref}", f"{new_head}\t{ref}")
     server.posted.clear()
     pick, _ = _pick(tmp_path, url, refs=pushed, times={**TIMES, new_head: 1_764_009_000})
     assert pick == f"12 {new_head}\n"
