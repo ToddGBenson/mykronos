@@ -297,6 +297,12 @@ delegations:
 - The platform posts an **`independent-review` GitHub check run** on the head sha, green only when
   an approval satisfying the duty exists *for that sha*. Branch protection requires it. A new push
   dismisses it — the approval was of the old digest.
+- The approval is also of **one diff**: the head against the merge base with the branch it merges
+  into, both recorded in the evidence. GitHub reads the check against whatever base the PR names
+  now, so a retarget, or a base move that changes the merge base, supersedes the request and the
+  platform asks again with the tier computed from the new diff; until then the check is in
+  progress or failed, never green. A base that only moves forward leaves the merge base, and so
+  the diff, unchanged: the approval carries, and the carry is recorded on its chain (TheHub #62675).
 - **GitHub's own review approvals are not used**, because with one account (§1.2) a GitHub
   "approve" cannot distinguish reviewer from author — GitHub refuses self-approval, and there is
   no second account to give. The check run is where separation lives; its summary names the

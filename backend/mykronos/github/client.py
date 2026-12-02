@@ -14,7 +14,8 @@ logic tested against it is tested against the rules that actually bite.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+import hashlib
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -356,6 +357,10 @@ class Comparison:
     #: What `head` resolved to, and when `base` was committed.
     head_sha: str = ""
     base_committed_at: datetime | None = None
+    #: What `base` resolved to: the branch's tip when GitHub answered. A pull
+    #: request approval records it so the job can tell when the base moved
+    #: (TheHub #62675).
+    base_sha: str = ""
 
     @property
     def truncated(self) -> bool:
@@ -564,6 +569,13 @@ class GitHubClient(Protocol):
     async def get_checks_summary(
         self, repo_full_name: str, ref: str
     ) -> ChecksSummary: ...
+
+    async def get_branch_sha(self, repo_full_name: str, branch: str) -> str:
+        """The commit `branch` points at now. One small read, so the approval
+        job can ask it of each base every pass and compare only when it moved
+        (TheHub #62675). Errors propagate: "could not read" is not "unchanged".
+        """
+        ...
 
     # NOTE: there is deliberately no `merge_pull_request` here, and there must
     # never be one added casually.
@@ -860,6 +872,9 @@ class FakeRepo:
     #: the listing of the open PR whose head is `head`: the two agree unless a
     #: test says otherwise, and the stale-base test says otherwise.
     comparisons: dict[tuple[str, str], Comparison] = field(default_factory=dict)
+    #: Branch -> the commit it points at. Unset, a branch has a fixed tip of
+    #: its own; setting a new one is how a test moves the base (TheHub #62675).
+    branch_heads: dict[str, str] = field(default_factory=dict)
     check_runs: list[dict[str, Any]] = field(default_factory=list)
     #: Bytes per language, as GitHub reports them (B-051). Empty by default,
     #: which reads as "nothing measured" rather than as "nothing analysable".
@@ -894,6 +909,15 @@ class FakeRepo:
     #: both `visibility` and `private` out of `get_repo`, which is how a test
     #: asks for "GitHub did not say".
     visibility: str | None = "private"
+
+
+def _fake_sha(seed: str) -> str:
+    """A stable, commit-shaped id (40 hex) for a fake ref."""
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:40]
+
+
+def _fake_tip(repo: FakeRepo, branch: str) -> str:
+    return repo.branch_heads.get(branch) or _fake_sha(f"{repo.full_name}:{branch}")
 
 
 class FakeGitHubClient:
@@ -1114,12 +1138,26 @@ class FakeGitHubClient:
     async def compare(self, repo_full_name: str, base: str, head: str) -> Comparison:
         self.calls.append(("compare", f"{repo_full_name}@{base}...{head}"))
         repo = self._repo(repo_full_name)
+        # GitHub always says what `base` resolved to; a comparison a test
+        # set without one gets the branch's tip, as GitHub's would.
+        tip = _fake_tip(repo, base)
         if (base, head) in repo.comparisons:
-            return repo.comparisons[(base, head)]
+            found = repo.comparisons[(base, head)]
+            return found if found.base_sha else replace(found, base_sha=tip)
         for pr in repo.pull_requests:
             if pr.head_sha == head:
-                return Comparison(files=list(repo.pull_request_files.get(pr.number, [])))
+                return Comparison(
+                    files=list(repo.pull_request_files.get(pr.number, [])),
+                    # Fixed per base, not the tip: a base that moves on
+                    # leaves the merge base where it was, as in git.
+                    merge_base_sha=_fake_sha(f"{repo.full_name}:{base}:merge-base"),
+                    base_sha=tip,
+                )
         raise GitHubError(f"No comparison {base}...{head}", status=404)
+
+    async def get_branch_sha(self, repo_full_name: str, branch: str) -> str:
+        self.calls.append(("get_branch_sha", f"{repo_full_name}:{branch}"))
+        return _fake_tip(self._repo(repo_full_name), branch)
 
     async def list_commits(
         self,
@@ -2022,7 +2060,14 @@ class RestGitHubClient:
             base_committed_at=_parse_time(
                 ((base_commit.get("commit") or {}).get("committer") or {}).get("date")
             ),
+            base_sha=str(base_commit.get("sha") or ""),
         )
+
+    async def get_branch_sha(self, repo_full_name: str, branch: str) -> str:
+        item = await self._json(
+            "GET", f"/repos/{repo_full_name}/git/ref/heads/{quote(branch, safe='/')}"
+        )
+        return str((item.get("object") or {}).get("sha") or "")
 
     async def list_commits(
         self,
