@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -425,9 +426,19 @@ _STUBS = {
     # psql's counts: enum types, users and tables, all over their floors.
     "su": "cat >/dev/null 2>&1 || true\necho 60",
     "python": 'case "$1" in\n'
-              '  -c) case "$2" in *memory-guard*) _long ;; *secrets*) echo t ;; esac ;;\n'
+              '  -c) case "$2" in *memory-guard*) _long ;; *secrets*) echo t ;;\n'
+              '        *PowerShell/PowerShell*) [ "$STUB_MODE" = no-download ] && exit 1 ;;\n'
+              "      esac ;;\n"
               "esac\n"
               "exit 0",
+    # [TheHub #62673] The pwsh install: the architecture, libicu's name, the
+    # checksum, the unpack and the version pwsh reports.
+    "dpkg": 'echo "${STUB_ARCH:-amd64}"',
+    "apt-cache": '[ "$STUB_MODE" = no-icu ] || echo "libicu76 - International Components"',
+    "sha256sum": 'cat >/dev/null\n[ "$STUB_MODE" = bad-sha ] && { echo "FAILED"; exit 1; }\nexit 0',
+    "tar": "exit 0",
+    "chmod": "exit 0",
+    "pwsh": 'echo "${STUB_PWSH_VERSION:-}"',
 }
 
 
@@ -439,7 +450,7 @@ def _signal_group(pgid: int, sig: int) -> None:
         os.kill(-pgid, sig)
 
 
-def _run_unit(tmp_path: Path, mode: str) -> tuple[Path, str]:
+def _run_unit(tmp_path: Path, mode: str, **extra: str) -> tuple[Path, str]:
     if not hasattr(os, "killpg") or shutil.which("bash") is None:
         pytest.skip("needs bash and POSIX process groups (CI runs this on linux)")
     stubs, work, scratch = tmp_path / "bin", tmp_path / "task", tmp_path / "scratch"
@@ -466,6 +477,8 @@ def _run_unit(tmp_path: Path, mode: str) -> tuple[Path, str]:
         "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
         "STUB_MODE": mode,
         "STUB_STARTED": str(started),
+        "STUB_PWSH_VERSION": _pinned_pwsh()["version"],
+        **extra,
     }
     proc = subprocess.Popen(
         ["bash", "-ec", script], cwd=work, env=env, start_new_session=True,
@@ -517,6 +530,125 @@ def test_the_same_suite_left_to_finish_writes_ran_rc_and_the_commit(tmp_path: Pa
     assert (work / "ran" / "rc").read_text(encoding="ascii").strip() == "0", out
     assert (work / "ran" / "commit").read_text(encoding="ascii").strip() == HOST, out
     assert _linux_finished(work) == 0
+
+
+# -- pwsh (TheHub #62673) ----------------------------------------------------
+#
+# python:3.14-slim has no pwsh, so TheHub's PowerShell tests skipped here and
+# the lane went green on tests it never ran (#358's defect, for node). The
+# suite installs Microsoft's release tarball, pinned by version and sha256 and
+# checked before it is unpacked, and sets REQUIRE_PWSH=1 so a pwsh that goes
+# missing fails those tests instead. The install is setup: a download that
+# fails leaves no ran/rc, so this host runs the suite, and when it fails here
+# too linux-verdict errors the build as infrastructure, never a red verdict.
+
+_PWSH_VERSION = re.compile(r"^PWSH_VERSION=(\S+)$", re.MULTILINE)
+_PWSH_SHA = re.compile(
+    r"^(amd64|arm64)\) PWSH_ARCH=\S+;\s+PWSH_SHA256=(\S+) ;;$", re.MULTILINE
+)
+
+
+def _pinned_pwsh() -> dict[str, Any]:
+    text = "\n".join(ln.strip() for ln in _script(_task(REMOTE)).splitlines())
+    versions = _PWSH_VERSION.findall(text)
+    assert len(versions) == 1, f"PWSH_VERSION is set {len(versions)} times"
+    return {"version": versions[0], "sha256": dict(_PWSH_SHA.findall(text))}
+
+
+def test_the_pwsh_pin_is_on_the_line_the_pwsh_resource_runs() -> None:
+    """One 7.5 line for the estate's PowerShell: PSScriptAnalyzer's `pwsh`
+    resource (7.5-debian-12) and the tests' runtime. An exact patch release,
+    never a floating one, with the hash of each architecture's tarball."""
+    tag = next(r for r in _doc()["resources"] if r["name"] == "pwsh")["source"]["tag"]
+    line = tag.split("-", 1)[0]
+    pin = _pinned_pwsh()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", pin["version"]), pin["version"]
+    assert pin["version"].startswith(line + "."), (pin["version"], tag)
+    assert set(pin["sha256"]) == {"amd64", "arm64"}, pin["sha256"]
+    for arch, sha in pin["sha256"].items():
+        assert re.fullmatch(r"[0-9a-f]{64}", sha), (arch, sha)
+
+
+def test_the_tarball_is_checked_before_it_is_unpacked() -> None:
+    lines = _lines(_script(_task(REMOTE)))
+    script = "\n".join(lines)
+    assert "https://github.com/PowerShell/PowerShell/releases/download/v%s/%s" in script
+    check = lines.index('echo "${PWSH_SHA256}  ${PWSH_TGZ}" | sha256sum -c -')
+    unpack = next(i for i, ln in enumerate(lines) if ln.startswith('tar -xzf "$PWSH_TGZ"'))
+    assert check < unpack
+    # The binary that runs is the one unpacked, and it says which it is.
+    assert any("$PSVersionTable.PSVersion" in ln for ln in lines[unpack:])
+    assert 'if [ "$PWSH_GOT" != "$PWSH_VERSION" ]; then' in lines
+
+
+def test_pwsh_is_setup_and_required_wherever_the_suite_runs() -> None:
+    step = _task(REMOTE)
+    lines = _lines(_script(step))
+    trap = next(i for i, ln in enumerate(lines) if ln.startswith("trap ") and "RAN_DIR/rc" in ln
+                and ln.endswith("EXIT"))
+    install = [i for i, ln in enumerate(lines)
+               if "PWSH_" in ln or "sha256sum" in ln or ln.startswith("pwsh ")]
+    assert install and max(install) < trap, "the pwsh install must finish before ran/rc is armed"
+    _, check = _fallback()
+    for copy in (step, check["on_error"]):
+        params = copy.get("params") or {}
+        assert params.get("REQUIRE_PWSH") == "1", copy.get("task")
+        assert params.get("REQUIRE_NODE") == "1", copy.get("task")
+
+
+def test_every_task_that_requires_pwsh_installs_it() -> None:
+    """REQUIRE_PWSH=1 where nothing installs pwsh fails every PowerShell test
+    for a reason that is about the task, not the code. post-merge's `grade`
+    installs no pwsh (or node), so it sets neither and those tests skip there."""
+    requiring = []
+    for job in _doc()["jobs"]:
+        for step in _steps(job["plan"]):
+            if str((step.get("params") or {}).get("REQUIRE_PWSH")) == "1":
+                requiring.append(f"{job['name']}/{step.get('task')}")
+                assert "sha256sum -c" in _script(step), f"{job['name']}/{step.get('task')}"
+    assert sorted(set(requiring)) == ["unit/pytest", "unit/pytest-on-linux"], requiring
+
+
+@pytest.mark.parametrize(
+    ("mode", "extra", "says"),
+    [
+        ("no-download", {}, ""),
+        ("bad-sha", {}, "FAILED"),
+        ("no-icu", {}, "no libicu package"),
+        ("done", {"STUB_PWSH_VERSION": "7.4.0"}, "pwsh reports 7.4.0"),
+        ("done", {"STUB_ARCH": "s390x"}, "no pinned pwsh"),
+    ],
+    ids=["download-fails", "checksum-mismatch", "no-libicu", "wrong-version", "unknown-arch"],
+)
+def test_a_pwsh_install_that_fails_errors_the_build_never_a_red_verdict(
+    tmp_path: Path, mode: str, extra: dict[str, str], says: str
+) -> None:
+    work, out = _run_unit(tmp_path, mode, **extra)
+    assert says in out, out
+    assert "PostgreSQL ready" not in out, "the script went on past a failed pwsh install"
+    assert not (work / "ran" / "rc").exists(), f"a failed pwsh install wrote ran/rc:\n{out}"
+    # No ran/rc on the linux worker: this host runs the suite next.
+    assert _linux_finished(work) == 1
+    # And when this host's install fails the same way, linux-verdict refuses
+    # with infra/reason, which hub_report turns from failed into errored.
+    (work / "infra").mkdir()
+    (work / "expect").mkdir()
+    (work / "expect" / "sha").write_text(HOST + "\n", encoding="ascii")
+    verdict = subprocess.run(
+        ["sh", "-c", _script(_doc()["anchors"]["linux_verdict"])], cwd=work,
+        env={**os.environ, "LINUX_STEP": "unit/pytest", "EXPECT": "sha", "HOST_FALLBACK": "1"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert verdict.returncode == 1, verdict.stdout + verdict.stderr
+    reason = (work / "infra" / "reason").read_text(encoding="utf-8")
+    assert reason.startswith("INFRASTRUCTURE, NOT A VERDICT:"), reason
+    assert "the pwsh download" in reason, reason
+
+
+def test_the_install_reaches_pytest_when_everything_is_there(tmp_path: Path) -> None:
+    work, out = _run_unit(tmp_path, "done")
+    assert f"pwsh {_pinned_pwsh()['version']}" in out, out
+    assert (work / "ran" / "rc").read_text(encoding="ascii").strip() == "0", out
 
 
 # -- the git-backed guards, on this host's checkout (review F1) --------------
