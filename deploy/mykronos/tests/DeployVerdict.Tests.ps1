@@ -89,13 +89,26 @@ BeforeAll {
     }
 
     function Invoke-Classify {
-        param([hashtable]$World, [string]$Sha = $script:Sha, [double]$MaxAge = 604800)
+        # No -MaxAge: the classifier's own default, which is what ships.
+        param([hashtable]$World, [string]$Sha = $script:Sha, [double]$MaxAge = 0)
         $plans = $World.Plans
         $events = $World.Events
+        $ageArg = @{}
+        if ($MaxAge -gt 0) { $ageArg['MaxAgeSeconds'] = $MaxAge }
         return Get-DeployVerdictClassification -Sha $Sha -Builds $World.Builds `
             -PlanOf { param($b) $plans[[int]$b.id] }.GetNewClosure() `
             -EventsOf { param($b) $events[[int]$b.id] }.GetNewClosure() `
-            -NowEpoch $script:Now -MaxAgeSeconds $MaxAge
+            -NowEpoch $script:Now @ageArg
+    }
+
+    function Set-WorldAge {
+        # The judgement (oracle-gate #20) ended -Seconds ago, and promote #30,
+        # which follows it, five minutes later.
+        param([hashtable]$World, [double]$Seconds)
+        foreach ($b in $World.Builds) {
+            if ($b.job_name -eq 'oracle-gate') { $b.end_time = $script:Now - $Seconds }
+            if ($b.job_name -eq 'promote') { $b.end_time = $script:Now - $Seconds + 300 }
+        }
     }
 }
 
@@ -228,6 +241,55 @@ Describe 'Get-DeployVerdictClassification: a block that is not this verdict' {
         $w = Get-World
         $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'promote' }) + @(Get-FakeBuild -Id 30 -Job 'promote' -Status 'succeeded' -Ended $null)
         (Invoke-Classify $w).Kind | Should -Be 'inconsistent'
+    }
+}
+
+Describe 'The verdict age as shipped: 24 hours (PO ruling 2026-12-02, review B1)' {
+
+    It 'pins the shipped maximum at 86400 seconds' {
+        $script:DeployVerdictMaxAgeSeconds | Should -Be 86400
+        (Get-Command Get-DeployVerdictClassification).Parameters['MaxAgeSeconds'] | Should -Not -BeNullOrEmpty
+    }
+
+    It 'Get-DeployVerdict, as shipped, deploys a verdict judged 23 hours ago' {
+        $script:W = Get-World
+        Set-WorldAge -World $script:W -Seconds (23 * 3600)
+        Mock Read-ConcourseJson {
+            param($Path)
+            if ($Path -like '*/versions?filter=ref:*') { return @([pscustomobject]@{ id = 7; version = @{ ref = $script:Sha } }) }
+            if ($Path -like '*/versions/7/input_to') { return @($script:W.Builds) }
+            if ($Path -match '/builds/(\d+)/plan$') { return $script:W.Plans[[int]$Matches[1]] }
+            throw "unexpected $Path"
+        }
+        Mock Read-ConcourseEvents { param($Path) if ($Path -match '/builds/(\d+)/events$') { return $script:W.Events[[int]$Matches[1]] } }
+        $v = Get-DeployVerdict -Sha $script:Sha -NowEpoch $script:Now
+        $v.State | Should -Be 'clean'
+    }
+
+    It 'Get-DeployVerdict, as shipped, refuses a verdict judged 25 hours ago, and says so in hours' {
+        $script:W = Get-World
+        Set-WorldAge -World $script:W -Seconds (25 * 3600)
+        Mock Read-ConcourseJson {
+            param($Path)
+            if ($Path -like '*/versions?filter=ref:*') { return @([pscustomobject]@{ id = 7; version = @{ ref = $script:Sha } }) }
+            if ($Path -like '*/versions/7/input_to') { return @($script:W.Builds) }
+            if ($Path -match '/builds/(\d+)/plan$') { return $script:W.Plans[[int]$Matches[1]] }
+            throw "unexpected $Path"
+        }
+        Mock Read-ConcourseEvents { param($Path) if ($Path -match '/builds/(\d+)/events$') { return $script:W.Events[[int]$Matches[1]] } }
+        $v = Get-DeployVerdict -Sha $script:Sha -NowEpoch $script:Now
+        $v.State | Should -Be 'unjudged'
+        $v.Kind | Should -Be 'stale'
+        $v.Detail | Should -Match '\b2[45] hour'
+        $v.Detail | Should -Match 'older than 24 hours'
+    }
+
+    It 'the classifier, with no -MaxAgeSeconds, is clean at 23 hours and stale at 25 hours' {
+        $w = Get-World
+        Set-WorldAge -World $w -Seconds (23 * 3600)
+        (Invoke-Classify $w).State | Should -Be 'clean'
+        Set-WorldAge -World $w -Seconds (25 * 3600)
+        (Invoke-Classify $w).Kind | Should -Be 'stale'
     }
 }
 
