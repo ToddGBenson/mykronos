@@ -18,7 +18,7 @@
 
     WHAT IS ACCEPTED, and only this is `clean`:
       - the NEWEST promote build that took the commit succeeded, ended within
-        seven days, and its plan has a step named deploy-verdict;
+        24 hours, and its plan has a step named deploy-verdict;
       - the log events whose origin is that step's plan id hold exactly one
         DEPLOY VERDICT block (a block any other step printed is not read);
       - the block names this repository, this commit, two sha256 digests and
@@ -52,7 +52,9 @@ $script:DeployVerdictStep = 'deploy-verdict'
 $script:DeployVerdictPublishJobs = 'publish-backend,publish-frontend'
 $script:DeployVerdictPushStep = 'kaniko'
 $script:DeployVerdictBlock = '(?m)^={50}\nDEPLOY VERDICT: ([^\n]*)\n={50}$'
-$script:DeployVerdictMaxAgeSeconds = 604800
+# 24 hours (PO ruling 2026-12-02): a day-old sha is judged again, not deployed
+# on an old verdict. DeployVerdict.Tests.ps1 pins it.
+$script:DeployVerdictMaxAgeSeconds = 86400
 
 function New-DeployVerdictResult {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Pure constructor: returns a result object and changes no state.')]
@@ -153,7 +155,7 @@ function Get-DeployVerdictClassification {
         [Parameter(Mandatory = $true)][scriptblock]$PlanOf,
         [Parameter(Mandatory = $true)][scriptblock]$EventsOf,
         [double]$NowEpoch = 0,
-        [double]$MaxAgeSeconds = 604800
+        [double]$MaxAgeSeconds = 86400
     )
     if ($NowEpoch -le 0) { $NowEpoch = [double][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
     $short = $Sha.Substring(0, [Math]::Min(12, $Sha.Length))
@@ -233,8 +235,8 @@ function Get-DeployVerdictClassification {
     }
     $age = $NowEpoch - [double]$ended
     if ($age -gt $MaxAgeSeconds) {
-        return (New-DeployVerdictResult -State 'unjudged' -Kind 'stale' -Detail ("$label ended $([int]($age / 86400)) day(s) ago; a verdict " +
-            "older than $([int]($MaxAgeSeconds / 86400)) days is not deployed (re-run promote)") -Build $label)
+        return (New-DeployVerdictResult -State 'unjudged' -Kind 'stale' -Detail ("$label ended $([int]($age / 3600)) hour(s) ago; a verdict " +
+            "older than $([int]($MaxAgeSeconds / 3600)) hours is not deployed (re-run promote)") -Build $label)
     }
 
     # Provenance: each digest is the one CI's own kaniko step printed.
