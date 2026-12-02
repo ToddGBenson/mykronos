@@ -66,8 +66,16 @@ def _run(tmp_path: Path, executor_rc: int) -> tuple[int, str, bool]:
     if sh is None:
         pytest.skip("no bash on this host")
     stub = tmp_path / "executor"
+    # [TheHub #62424] kaniko writes the digest it pushed to --digest-file, and
+    # the task prints it for the fast deploy; the stub writes one too.
     stub.write_text(
-        f'#!/bin/sh\necho "kaniko stub $*"\nexit {executor_rc}\n', encoding="utf-8"
+        f'#!/bin/sh\necho "kaniko stub $*"\n'
+        'while [ $# -gt 0 ]; do\n'
+        f'  if [ "$1" = --digest-file ]; then printf %s "sha256:{"c" * 64}" > "$2"; fi\n'
+        '  shift\n'
+        'done\n'
+        f'exit {executor_rc}\n',
+        encoding="utf-8",
     )
     stub.chmod(0o755)
     (tmp_path / "meta").mkdir()

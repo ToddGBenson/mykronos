@@ -1,0 +1,295 @@
+# TheHub #62424 (FD-4 of epic 61328). The 15-minute watch after a fast deploy
+# and the switch-back on a breach. The step is pure and the loop takes its
+# sampler and its sleep as script blocks, so every rule runs here without
+# Docker or a network. Run from the repository root:
+#   pwsh -NoProfile -c "Invoke-Pester deploy/mykronos/tests"
+
+BeforeAll {
+    . (Join-Path $PSScriptRoot '..\DeployWatch.ps1')
+
+    $script:Sha = 'fcdfff150ad0ad8dd16d43be60b70a04982fab3c'
+    $script:Prev = '11c9b4a4bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+
+    function New-Box {
+        param([string]$State = 'running', [string]$Health = 'healthy', [int]$Restarts = 0, [bool]$OOM = $false)
+        return [pscustomobject]@{ State = $State; Health = $Health; Restarts = $Restarts; OOM = $OOM }
+    }
+
+    function New-Sample {
+        # A healthy sample of the new stack; each test changes one thing.
+        param([hashtable]$Change = @{})
+        $s = [ordered]@{ Read = $true; Backend = (New-Box); Frontend = (New-Box); Sha = $script:Sha
+            HttpOk = $true; Requests = 8; Errors5xx = 0 }
+        foreach ($k in $Change.Keys) { $s[$k] = $Change[$k] }
+        return [pscustomobject]$s
+    }
+
+    function Invoke-Steps {
+        # Runs the samples through the step from a fresh state; returns the
+        # first verdict that is not `continue` (or the last one).
+        param([object[]]$Samples)
+        $state = New-DeployWatchState -First $Samples[0]
+        $step = $null
+        foreach ($s in $Samples) {
+            $step = Step-DeployWatch -State $state -Sample $s -Sha $script:Sha
+            $state = $step.State
+            if ($step.Verdict -ne 'continue') { break }
+        }
+        return $step
+    }
+}
+
+Describe 'Step-DeployWatch: what counts as a breach' {
+
+    It 'continues on a healthy sample' {
+        (Invoke-Steps @(New-Sample)).Verdict | Should -Be 'continue'
+    }
+
+    It 'breaches at once on <name>' -TestCases @(
+        @{ name = 'an unhealthy backend'; change = @{ Backend = (New-Box -Health 'unhealthy') }; reason = 'unhealthy' }
+        @{ name = 'an unhealthy frontend'; change = @{ Frontend = (New-Box -Health 'unhealthy') }; reason = 'unhealthy' }
+        @{ name = 'a backend restart'; change = @{ Backend = (New-Box -Restarts 1) }; reason = 'restarted' }
+        @{ name = 'an OOM kill'; change = @{ Frontend = (New-Box -OOM $true) }; reason = 'oom_killed' }
+    ) {
+        param($name, $change, $reason)
+        $step = Invoke-Steps @((New-Sample), (New-Sample -Change $change))
+        $step.Verdict | Should -Be 'breach'
+        $step.Reason | Should -Be $reason
+        $step.Detail | Should -Not -BeNullOrEmpty
+    }
+
+    It 'counts restarts from the first sample, not from zero' {
+        $first = New-Sample -Change @{ Backend = (New-Box -Restarts 2) }
+        (Invoke-Steps @($first, $first, $first)).Verdict | Should -Be 'continue'
+        (Invoke-Steps @($first, (New-Sample -Change @{ Backend = (New-Box -Restarts 3) }))).Reason | Should -Be 'restarted'
+    }
+
+    It 'lets one sample of a stopped container pass and breaches on the second' {
+        $down = New-Sample -Change @{ Backend = (New-Box -State 'exited' -Health 'none') }
+        (Invoke-Steps @((New-Sample), $down)).Verdict | Should -Be 'continue'
+        $step = Invoke-Steps @((New-Sample), $down, $down)
+        $step.Verdict | Should -Be 'breach'
+        $step.Reason | Should -Be 'container_down'
+    }
+
+    It 'treats a missing container as down' {
+        $gone = New-Sample -Change @{ Frontend = (New-Box -State 'missing' -Health 'none') }
+        (Invoke-Steps @((New-Sample), $gone, $gone)).Reason | Should -Be 'container_down'
+    }
+
+    It 'breaches on the third /healthz miss in a row, and an answer in between resets the count' {
+        $miss = New-Sample -Change @{ HttpOk = $false }
+        (Invoke-Steps @((New-Sample), $miss, $miss)).Verdict | Should -Be 'continue'
+        (Invoke-Steps @((New-Sample), $miss, $miss, $miss)).Reason | Should -Be 'healthz_unanswered'
+        (Invoke-Steps @((New-Sample), $miss, $miss, (New-Sample), $miss, $miss)).Verdict | Should -Be 'continue'
+    }
+
+    It 'judges the 5xx rate only over enough requests: <name>' -TestCases @(
+        @{ name = '4 of 20 is not enough errors'; requests = 20; errors = 4; verdict = 'continue' }
+        @{ name = '5 of 40 (12.5%) breaches'; requests = 40; errors = 5; verdict = 'breach' }
+        @{ name = '5 of 60 (8.3%) is under the rate'; requests = 60; errors = 5; verdict = 'continue' }
+        @{ name = '10 of 19 is too few requests to judge'; requests = 19; errors = 10; verdict = 'continue' }
+        @{ name = '20 of 20 breaches'; requests = 20; errors = 20; verdict = 'breach' }
+        @{ name = 'an unread log judges nothing'; requests = $null; errors = $null; verdict = 'continue' }
+    ) {
+        param($name, $requests, $errors, $verdict)
+        $step = Invoke-Steps @((New-Sample), (New-Sample -Change @{ Requests = $requests; Errors5xx = $errors }))
+        $step.Verdict | Should -Be $verdict
+        if ($verdict -eq 'breach') { $step.Reason | Should -Be 'error_rate' }
+    }
+
+    It 'breaches on the fourth unreadable sample in a row, not before' {
+        $blind = [pscustomobject]@{ Read = $false }
+        (Invoke-Steps @((New-Sample), $blind, $blind, $blind)).Verdict | Should -Be 'continue'
+        (Invoke-Steps @((New-Sample), $blind, $blind, $blind, $blind)).Reason | Should -Be 'unobservable'
+    }
+
+    It 'calls another sha running superseded, not a breach: it does not fight another deploy' {
+        $step = Invoke-Steps @((New-Sample), (New-Sample -Change @{ Sha = $script:Prev }))
+        $step.Verdict | Should -Be 'superseded'
+        $step.Reason | Should -Be 'superseded'
+    }
+
+    It 'does not call a short stamp of the same commit superseded' {
+        (Invoke-Steps @((New-Sample), (New-Sample -Change @{ Sha = $script:Sha.Substring(0, 12) }))).Verdict | Should -Be 'continue'
+    }
+}
+
+Describe 'Get-AccessLogCounts: the backend uvicorn access log' {
+
+    It 'counts requests and 5xx, leaves out the health paths and every other line' {
+        $lines = @(
+            'INFO:     127.0.0.1:49348 - "GET /healthz HTTP/1.1" 200 OK'
+            'INFO:     172.18.0.3:40000 - "GET /api/healthz HTTP/1.1" 500 Internal Server Error'
+            'INFO:     172.18.0.3:40000 - "GET /api/portfolio?x=1 HTTP/1.1" 200 OK'
+            'INFO:     192.168.65.1:5000 - "POST /api/ingest/scan HTTP/1.1" 500 Internal Server Error'
+            'INFO:     192.168.65.1:5000 - "POST /api/oracle/evaluate HTTP/1.1" 503 Service Unavailable'
+            'INFO:     172.18.0.3:40000 - "GET /api/findings HTTP/1.1" 404 Not Found'
+            'ERROR:    Exception in ASGI application'
+            'Traceback (most recent call last):'
+        )
+        $c = Get-AccessLogCounts -Lines $lines
+        $c.Requests | Should -Be 4
+        $c.Errors5xx | Should -Be 2
+    }
+
+    It 'is zero over no lines' {
+        $c = Get-AccessLogCounts -Lines @()
+        $c.Requests | Should -Be 0
+        $c.Errors5xx | Should -Be 0
+    }
+}
+
+Describe 'Invoke-DeployWatch: fifteen minutes, then held' {
+
+    It 'holds after 60 healthy samples 15 seconds apart' {
+        $script:Taken = 0
+        $script:Slept = @()
+        $w = Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 `
+            -Sampler { $script:Taken++; New-Sample } -Sleep { param($s) $script:Slept += $s }
+        $w.Verdict | Should -Be 'held'
+        $w.Samples | Should -Be 60
+        $script:Taken | Should -Be 61   # the baseline, then 60
+        $script:Slept.Count | Should -Be 60
+        ($script:Slept | Measure-Object -Sum).Sum | Should -Be 900
+    }
+
+    It 'stops at the first breach and samples no further' {
+        $script:Taken = 0
+        $w = Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 -Sleep { } -Sampler {
+            $script:Taken++
+            if ($script:Taken -ge 8) { New-Sample -Change @{ Backend = (New-Box -Health 'unhealthy') } } else { New-Sample }
+        }
+        $w.Verdict | Should -Be 'breach'
+        $w.Reason | Should -Be 'unhealthy'
+        $script:Taken | Should -Be 8
+    }
+
+    It 'does not call a watch held that ended blind' {
+        $script:Taken = 0
+        $w = Invoke-DeployWatch -Sha $script:Sha -Samples 5 -IntervalSeconds 15 -Sleep { } -Sampler {
+            $script:Taken++
+            if ($script:Taken -eq 6) { [pscustomobject]@{ Read = $false } } else { New-Sample }
+        }
+        $w.Verdict | Should -Be 'breach'
+        $w.Reason | Should -Be 'unobservable'
+    }
+
+    It 'reports superseded and stops' {
+        $w = Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 -Sleep { } -Sampler {
+            New-Sample -Change @{ Sha = $script:Prev } }
+        $w.Verdict | Should -Be 'superseded'
+    }
+
+    It 'tells the caller about progress without printing every sample' {
+        $script:Said = @()
+        Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 -Sleep { } -Sampler { New-Sample } `
+            -Report { param($line) $script:Said += $line } | Out-Null
+        $script:Said.Count | Should -BeLessOrEqual 8
+        ($script:Said -join "`n") | Should -Match '15 minutes'
+    }
+}
+
+Describe 'Get-DeployWatchSample: one reading of the host' {
+
+    It 'reads both containers, the stamp, /healthz and the access log' {
+        Mock docker {
+            $a = $args -join ' '
+            $global:LASTEXITCODE = 0
+            if ($a -like 'inspect -f *RestartCount*mykronos-backend') { return 'running|healthy|0|false' }
+            if ($a -like 'inspect -f *RestartCount*mykronos-frontend') { return 'running|starting|1|false' }
+            if ($a -like 'inspect -f *Config.Env*mykronos-backend') { return @('PATH=/x', "MYKRONOS_BUILD_SHA=$($script:Sha)") }
+            if ($a -like 'logs --since *mykronos-backend') {
+                return @('INFO:     1.2.3.4:5 - "GET /api/x HTTP/1.1" 502 Bad Gateway', 'INFO:     1.2.3.4:5 - "GET /api/y HTTP/1.1" 200 OK')
+            }
+            $global:LASTEXITCODE = 1
+        }
+        Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200 } }
+        $s = Get-DeployWatchSample -Since ([DateTime]::UtcNow.AddMinutes(-1))
+        $s.Read | Should -BeTrue
+        $s.Backend.State | Should -Be 'running'
+        $s.Backend.Health | Should -Be 'healthy'
+        $s.Frontend.Health | Should -Be 'starting'
+        $s.Frontend.Restarts | Should -Be 1
+        $s.Sha | Should -Be $script:Sha
+        $s.HttpOk | Should -BeTrue
+        $s.Requests | Should -Be 2
+        $s.Errors5xx | Should -Be 1
+        Should -Invoke Invoke-WebRequest -ParameterFilter { $Uri -eq 'http://127.0.0.1:8100/healthz' }
+    }
+
+    It 'is unreadable when docker answers for neither container' {
+        Mock docker { $global:LASTEXITCODE = 1 }
+        Mock Invoke-WebRequest { throw 'refused' }
+        $s = Get-DeployWatchSample -Since ([DateTime]::UtcNow)
+        $s.Read | Should -BeFalse
+    }
+
+    It 'calls one missing container missing, and a refused /healthz a miss' {
+        Mock docker {
+            $a = $args -join ' '
+            $global:LASTEXITCODE = 0
+            if ($a -like 'inspect -f *RestartCount*mykronos-backend') { return 'running|healthy|0|false' }
+            if ($a -like 'inspect -f *Config.Env*mykronos-backend') { return "MYKRONOS_BUILD_SHA=$($script:Sha)" }
+            if ($a -like 'logs *') { return @() }
+            $global:LASTEXITCODE = 1
+        }
+        Mock Invoke-WebRequest { throw 'No connection could be made' }
+        $s = Get-DeployWatchSample -Since ([DateTime]::UtcNow)
+        $s.Read | Should -BeTrue
+        $s.Frontend.State | Should -Be 'missing'
+        $s.HttpOk | Should -BeFalse
+    }
+}
+
+Describe 'Invoke-DeploySwitchBack: the way back is the images that ran before' {
+
+    BeforeEach {
+        $script:Calls = New-Object System.Collections.Generic.List[string]
+        $script:Current = $script:Sha
+        Mock Start-Sleep { }
+        Mock docker {
+            $a = $args -join ' '
+            $script:Calls.Add($a)
+            $global:LASTEXITCODE = 0
+            if ($a -like 'tag sha256:prev-back mykronos-backend:latest') { $script:Current = $script:Prev; return }
+            if ($a -like 'compose *') { return }
+            if ($a -like 'inspect -f *Health.Status*') { return 'healthy' }
+            if ($a -like 'inspect -f *State.Status*') { return 'running' }
+            if ($a -like 'inspect -f *Config.Env*mykronos-backend') { return "MYKRONOS_BUILD_SHA=$($script:Current)" }
+        }
+    }
+
+    It 're-tags the previous image ids as :latest, brings compose up and confirms the previous stamp' {
+        $r = Invoke-DeploySwitchBack -BackendImage 'sha256:prev-back' -FrontendImage 'sha256:prev-front' `
+            -PreviousSha $script:Prev -EnvFile 'C:\x\backend\.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeTrue
+        $script:Calls | Should -Contain 'tag sha256:prev-back mykronos-backend:latest'
+        $script:Calls | Should -Contain 'tag sha256:prev-front mykronos-frontend:latest'
+        $tagAt = $script:Calls.IndexOf('tag sha256:prev-front mykronos-frontend:latest')
+        $upAt = @(0..($script:Calls.Count - 1) | Where-Object { $script:Calls[$_] -like 'compose *up -d*' })[0]
+        $upAt | Should -BeGreaterThan $tagAt
+        $script:Calls | Where-Object { $_ -like 'pull *' } | Should -BeNullOrEmpty
+    }
+
+    It 'is not ok when the backend does not come back on the previous sha' {
+        Mock docker {
+            $a = $args -join ' '
+            $global:LASTEXITCODE = 0
+            if ($a -like 'inspect -f *Health.Status*') { return 'healthy' }
+            if ($a -like 'inspect -f *Config.Env*mykronos-backend') { return "MYKRONOS_BUILD_SHA=$($script:Sha)" }
+        }
+        $r = Invoke-DeploySwitchBack -BackendImage 'sha256:prev-back' -FrontendImage 'sha256:prev-front' `
+            -PreviousSha $script:Prev -EnvFile 'C:\x\backend\.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match 'reports'
+    }
+
+    It 'is not ok, and says so, when a re-tag fails' {
+        Mock docker { $global:LASTEXITCODE = 1 }
+        $r = Invoke-DeploySwitchBack -BackendImage 'sha256:gone' -FrontendImage 'sha256:prev-front' `
+            -PreviousSha $script:Prev -EnvFile 'C:\x\backend\.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match 'sha256:gone'
+    }
+}
