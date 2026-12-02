@@ -605,18 +605,35 @@ def annotate_reports(derivation: Derivation, directory: Path) -> dict[str, int]:
     Only `tool` is written. A service needs no mark - it is the default, and
     the default is the direction that cannot lose a finding.
 
-    An image the lane built (`builds()`) is reported under the name it was
-    pushed as, `<registry>/<name>:<sha>`, which no compose file says, so it is
-    matched by repository name with the registry and tag dropped.
+    Every report is matched by repository name, with the registry, tag and
+    digest dropped. An image the lane built (`builds()`) is reported under the
+    name it was pushed as, `<registry>/<name>:<sha>`, which no compose file
+    says. A pulled image is reported under whatever registry the lane resolved
+    `${REGISTRY}` to, which need not be what this derivation resolved it to:
+    the lane sets the LAN address to derive the scan list, and this step runs
+    without it, so `ci-tools` read `localhost:5000/...` here and
+    `192.168.65.254:5000/...` in its report, and its 84 findings were scored
+    (TheHub #62655).
+
+    The stricter answer wins, as in `builds()` and `as_dict()`: a repository
+    that anything runs as a service - pulled or built, under any registry or
+    tag - is never marked, so the looser match cannot cost a finding.
     """
-    tools = {
-        str(image["reference"])
-        for image in derivation.as_dict()["images"]
-        if image.get("role") == "tool"
-    }
-    built_tools = {
-        _repository_name(build.name) for build in derivation.builds() if build.role == "tool"
-    }
+    images = derivation.as_dict()["images"]
+    builds = derivation.builds()
+    services = {
+        _repository_name(str(image["reference"]))
+        for image in images
+        if image.get("role") != "tool"
+    } | {_repository_name(build.name) for build in builds if build.role != "tool"}
+    tools = (
+        {
+            _repository_name(str(image["reference"]))
+            for image in images
+            if image.get("role") == "tool"
+        }
+        | {_repository_name(build.name) for build in builds if build.role == "tool"}
+    ) - services
     counts = {"reports": 0, "tool_reports": 0}
     for path in sorted(directory.glob("*.sarif")):
         try:
@@ -632,9 +649,7 @@ def annotate_reports(derivation: Derivation, directory: Path) -> dict[str, int]:
             if not isinstance(properties, dict):
                 continue
             image_name = str(properties.get("imageName") or "").strip()
-            if image_name in tools or (
-                image_name and _repository_name(image_name) in built_tools
-            ):
+            if image_name and _repository_name(image_name) in tools:
                 properties["mykronosRole"] = "tool"
                 changed = True
         if changed:
