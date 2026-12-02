@@ -67,7 +67,11 @@ linux-3 carries `linux,small` (`WORKER_TAGS` in its host's `.env`). TheHub
 staging runs on that laptop, and `dast-staging` asks for `small` so its scan
 lands there and on no other worker; its target is staging as a linux-3 task
 reaches it, Vault's `thehub-staging-url-on-linux-3` (TheHub #62099). Never
-give another host `small`. Resource checks, `get`
+give another host `small`. linux-1 and linux-2 carry `linux,large`, and
+thehub's gating suites (unit's `pytest-on-linux`, container-tiers' `tiers`,
+pr-gates' and gate-smoke's `gates`) and their probes ask for `[linux, large]`
+so that they never land on linux-3 (TheHub #62434, #62442; pinned as
+`REMOTE_LARGE` in the test below). Resource checks, `get`
 and `put` steps and every untagged task keep running on the Windows
 workers, and Concourse streams inputs and outputs between workers.
 
