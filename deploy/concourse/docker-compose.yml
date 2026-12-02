@@ -696,7 +696,7 @@ services:
   # pipelines pin (`ci_tools` in thehub.yml and mykronos.yml); a test holds
   # all three to one value.
   ci-tools:
-    image: ${REGISTRY:-localhost:5000}/mykronos/ci-tools:1-p20261202@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ${REGISTRY:-localhost:5000}/mykronos/ci-tools:1-p20261202@sha256:67c01566b6a2838ae71e8df2cd89a43fb4fc9da23e263513dd8c64c525bd28a9
     x-mykronos-role: tool
     x-mykronos-build:
       context: ../images/ci-tools

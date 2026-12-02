@@ -215,7 +215,7 @@ anchors:
   ci_tools: &ci_tools
     type: registry-image
     source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261202, insecure: true }
-    version: { digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
+    version: { digest: "sha256:67c01566b6a2838ae71e8df2cd89a43fb4fc9da23e263513dd8c64c525bd28a9" }
 
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
   #
