@@ -80,6 +80,8 @@ METHOD_PERMISSIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "pull_request_files": (("pull_requests", "read"),),
     "compare": (("contents", "read"),),
     "list_commits": (("contents", "read"),),
+    # `GET /git/ref/heads/{branch}`: a branch's tip (TheHub #62675).
+    "get_branch_sha": (("contents", "read"),),
     "get_checks_summary": (("checks", "read"),),
     # The closing comment goes through the issues API, which accepts
     # `pull_requests: write` for a pull request.
