@@ -578,6 +578,104 @@ anchors:
             echo "::error:: ${reason}"
             printf '%s\n' "$reason" > infra/reason
 
+  # -- A newer merge supersedes an older sha's chain (TheHub #62433) ------
+  #
+  # Concourse already skips a QUEUED build of an older `source` version (no
+  # `version: every`). What it does not do is stop a build already running
+  # when develop moves on, so an older sha's unit, kaniko, trivy and tiers
+  # ran to the end and held their lanes in front of the newer head. Each
+  # chain job (unit, build, containers, container-tiers) runs this check as
+  # a top-level step RIGHT BEFORE its heavy step: still the head, carry on;
+  # not the head, stop there.
+  #
+  # Stopping writes infra/reason, so the job's hooks report `errored` to
+  # TheHub (with this reason first in log_tail, so it reads SUPERSEDED, not
+  # broken) and `cancelled` to GitHub. Never green: the older sha is left
+  # unjudged, risk_gate refuses it, and the newest head is what deploys.
+  # It runs before anything in the job reaches a verdict, which is the only
+  # place `infra` may be written (see install_uploader).
+  #
+  # It never interrupts a running step (PO, 2026-12-01: abort before the
+  # heavy steps, never kill a running pytest), and it does not guard unit's
+  # host fallback: that copy runs from the on_failure of a `try`, and a check
+  # failing inside it would start the very run it meant to stop. post-merge
+  # is not guarded: its watermark already grades only the tip.
+  #
+  # A head it cannot read (GitHub down, the key refused, no git) is NOT a
+  # supersede: the job runs exactly as before. Fail open, because the cost
+  # of a wrong stop is a lost verdict and the cost of a missed one is time.
+  # "Cannot read" includes a hang: apt-get, ls-remote and fetch each have
+  # their own deadline that ends in carry_on, well inside the step's 5m cap.
+  # The cap is a backstop only: a step that hits it ends failed with no
+  # infra/reason, which reads as a red on the newest head (#1244 review, B3).
+  #
+  # [skip ci]. The `source` resource has no disable_ci_skip, so Concourse
+  # never emits a commit whose message holds [skip ci] or [ci skip]. A head
+  # like that has no chain of its own, and stopping the commit under it
+  # would leave nothing newer to judge (#1244 review, B2). So a newer head
+  # stops this build only when the first-parent commits after it hold one
+  # the resource would build. If those commits cannot be fetched, carry on.
+  # SUPERSEDED_CALL_TIMEOUT is unset in the pipeline (45s); the tests
+  # shorten it.
+  superseded: &superseded
+    task: superseded
+    tags: [thehub]
+    container_limits: {cpu: 512}
+    timeout: 5m
+    image: python
+    params:
+      SOURCE_DEPLOY_KEY: ((source-deploy-key))
+      REPO_URI: git@github.com:ToddGBenson/TheHub.git
+      BRANCH: ((thehub-branch))
+    config:
+      platform: linux
+      inputs: [{ name: source }]
+      outputs: [{ name: infra }]
+      run:
+        path: bash
+        args:
+          - -c
+          - |
+            set -u
+            carry_on() { echo "superseded: could not read $1; carrying on as the head (TheHub #62433)."; exit 0; }
+            is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+            t=${SUPERSEDED_CALL_TIMEOUT:-45}
+            if ! command -v git >/dev/null 2>&1; then
+              # #59976: IPv4 for apt, as everywhere in this file.
+              echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 2>/dev/null || true
+              { timeout -k 5 60 apt-get update -qq && timeout -k 5 90 apt-get install -y -qq git openssh-client; } >/dev/null 2>&1 || carry_on "git (apt failed or timed out)"
+            fi
+            own=$(git -C source rev-parse HEAD 2>/dev/null) || carry_on "this build's commit"
+            is_sha "$own" || carry_on "this build's commit (not a sha)"
+            # The `pick` / `secrets` pattern: the read-only deploy key, GitHub's
+            # published host key, BatchMode so a prompt is an exit code.
+            install -d -m 700 /tmp/ssh
+            ( umask 077; printf '%s\n' "$SOURCE_DEPLOY_KEY" > /tmp/ssh/id )
+            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > /tmp/ssh/known_hosts
+            trap 'rm -rf /tmp/ssh' EXIT
+            ssh_cmd="ssh -i /tmp/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o UserKnownHostsFile=/tmp/ssh/known_hosts -o StrictHostKeyChecking=yes"
+            # Output to a file, not $(...): a killed git can leave ssh holding a pipe open.
+            GIT_SSH_COMMAND="$ssh_cmd" timeout -k 5 "$t" git ls-remote "$REPO_URI" "refs/heads/${BRANCH}" > /tmp/refs 2>&1 \
+              || carry_on "the head of ${BRANCH} ($(tail -n1 /tmp/refs | head -c 200))"
+            head=$(awk -v ref="refs/heads/${BRANCH}" '$2 == ref {print $1}' /tmp/refs)
+            is_sha "$head" || carry_on "the head of ${BRANCH} (no such ref)"
+            if [ "$head" = "$own" ]; then
+              echo "superseded: ${own:0:12} is still the head of ${BRANCH}; carrying on."
+              exit 0
+            fi
+            GIT_SSH_COMMAND="$ssh_cmd" timeout -k 5 "$t" git -C source fetch -q "$REPO_URI" "refs/heads/${BRANCH}" > /tmp/fetched 2>&1 \
+              || carry_on "the commits after ${own:0:12} ($(tail -n1 /tmp/fetched | head -c 200))"
+            newer=$(git -C source rev-list --first-parent --invert-grep --grep='\[ci skip\]' --grep='\[skip ci\]' "${own}..FETCH_HEAD" 2>/dev/null) \
+              || carry_on "the commits after ${own:0:12}"
+            if [ -z "$newer" ]; then
+              echo "superseded: every commit after ${own:0:12} on ${BRANCH} is [skip ci], so Concourse builds none of them; carrying on."
+              exit 0
+            fi
+            reason="SUPERSEDED, NOT A VERDICT: ${BRANCH} moved from ${own:0:12} to ${head:0:12} while this build waited, so it stopped before its heavy step and judged nothing. The newer head runs its own chain; risk_gate judges that one (TheHub #62433)."
+            echo "::error:: ${reason}"
+            printf '%s\n' "$reason" > infra/reason
+            exit 75
+
   # The first `linux` step of each remote job: a no-op that only asks for a
   # remote worker, in a short wrapper (5m: the first run on a worker also
   # streams the task image to it). Without it a job whose remote host is off
@@ -3842,6 +3940,8 @@ jobs:
                   exit 1
                 fi
                 echo "The git-backed guards ran on this host's checkout, and none skipped for want of git."
+      # [TheHub #62433] Still the head of the branch? See `superseded`.
+      - *superseded
       - try:
           do:
             # The probe alone, with no linux_absent: no linux worker is not
@@ -4893,6 +4993,8 @@ jobs:
                 git -C source rev-parse HEAD | tr -d '\n' > meta/sha
                 echo "Building $(cat meta/sha)"
 
+      # [TheHub #62433] Still the head of the branch? See `superseded`.
+      - *superseded
       - task: kaniko
         tags: [thehub]
         container_limits: {cpu: 512}
@@ -5880,6 +5982,8 @@ jobs:
                 # nothing and containers 189 (2026-10-15) asked for localhost.
                 python -m mykronos.estate_images --root source --output estate/images.txt --set "REGISTRY=${REGISTRY}"
 
+      # [TheHub #62433] Still the head of the branch? See `superseded`.
+      - *superseded
       - task: scan-image
         tags: [thehub]
         container_limits: {cpu: 512}
@@ -6158,6 +6262,8 @@ jobs:
         file: commit/sha
         format: trim
         reveal: true
+      # [TheHub #62433] Still the head of the branch? See `superseded`.
+      - *superseded
       - <<: *fetch_image
         params:
           REPOSITORY: ((registry))/thehub
