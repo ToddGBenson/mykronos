@@ -165,7 +165,7 @@ def deploy(
     breach_at: int = 0, fail_health: bool = False, healthz_down: bool = False,
     no_way_back: bool = False, access_lines: list[str] | None = None,
     sleep_throws: bool = False, frontend_lags: bool = False,
-    registry: str | None = "localhost:5000",
+    frontend_stays_new: bool = False, registry: str | None = "localhost:5000",
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -175,6 +175,8 @@ def deploy(
     `healthz_down` makes the host's GET /healthz fail while the new sha runs.
     `sleep_throws` makes the watch itself throw a few samples in.
     `frontend_lags` keeps the frontend container on the previous image.
+    `frontend_stays_new` keeps the frontend on the NEW image once the swap
+    ran: a switch-back that brings the backend back alone.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
@@ -213,6 +215,7 @@ $global:Access = @(Get-Content -Raw '{access_path}' | ConvertFrom-Json)
 $global:Current = '{RUNNING}'
 $global:Next = '{RUNNING}'
 $global:Samples = 0
+$global:Composes = 0
 function Invoke-RestMethod {{
   param([string]$Uri, [string]$Method, $Headers, $Body, $ContentType, $TimeoutSec)
   if ($Uri -like '*/api/releases') {{
@@ -250,6 +253,7 @@ function docker {{
   }}
   if ($a -like 'inspect -f {{{{.Image}}}} mykronos-frontend') {{
     if ({ps_bool[no_way_back]}) {{ $global:LASTEXITCODE = 1; return }}
+    if ({ps_bool[frontend_stays_new]} -and $global:Composes -ge 1) {{ return '{FRONT}' }}
     return '{PREV_FRONT}'
   }}
   if ($a -like 'image inspect *') {{
@@ -260,7 +264,9 @@ function docker {{
     elseif ($args[1] -eq '{PREV_BACK}') {{ $global:Next = '{RUNNING}' }}
     return
   }}
-  if ($a -like 'compose *up -d*') {{ $global:Current = $global:Next; $global:Samples = 0; return }}
+  if ($a -like 'compose *up -d*') {{
+    $global:Current = $global:Next; $global:Samples = 0; $global:Composes++; return
+  }}
   if ($a -like 'inspect -f *RestartCount*') {{
     $health = 'healthy'
     if ($global:Current -eq '{SHA}') {{
@@ -276,6 +282,10 @@ function docker {{
   if ($a -like '*State.Status*') {{ return 'running' }}
   if ({ps_bool[frontend_lags]} -and $a -like 'inspect *Config.Env* mykronos-frontend') {{
     return 'MYKRONOS_BUILD_SHA={RUNNING}'
+  }}
+  if ({ps_bool[frontend_stays_new]} -and $global:Composes -ge 1 -and
+      $a -like 'inspect *Config.Env* mykronos-frontend') {{
+    return 'MYKRONOS_BUILD_SHA={SHA}'
   }}
   if ($a -like 'inspect *Config.Env*') {{ return "MYKRONOS_BUILD_SHA=$global:Current" }}
   if ($a -like 'logs *') {{ return $global:Access }}
@@ -515,6 +525,23 @@ class TestABreachSwitchesBack:
         assert [e["reason"] for e in switch] == ["stamp"]
         assert "frontend" in switch[0]["detail"]
         assert not [c for c in r["docker"] if "RestartCount" in c]
+
+    def test_a_frontend_left_on_the_new_image_is_a_failed_switch_back(
+        self, tmp_path: Path,
+    ) -> None:
+        """Review B3: the way back confirms both containers, as the way in
+        does. A backend back on the previous sha beside a frontend still on
+        the new one is not SWITCHED BACK."""
+        r = deploy(tmp_path, world(), breach_at=5, frontend_stays_new=True)
+
+        assert r["code"] == 3, r["output"]
+        out = r["output"]
+        assert "SWITCH-BACK FAILED" in out
+        assert "SWITCHED BACK" not in out
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert [(e["reason"], e["ok"]) for e in switch] == [("unhealthy", False)]
+        assert "mykronos-frontend" in switch[0]["result"]
+        assert r["notes"] == []
 
     def test_an_error_after_the_swap_switches_back(self, tmp_path: Path) -> None:
         """A throw is not a watch that held: it switches back like a breach."""

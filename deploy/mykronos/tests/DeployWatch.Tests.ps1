@@ -245,31 +245,119 @@ Describe 'Get-DeployWatchSample: one reading of the host' {
 Describe 'Invoke-DeploySwitchBack: the way back is the images that ran before' {
 
     BeforeEach {
+        # A host: what each :latest points at, what each container runs (by
+        # image id), and the stamp each image carries. compose up runs
+        # :latest, except for a container the test keeps where it is.
+        $script:PrevBack = 'sha256:' + ('1' * 64)
+        $script:PrevFront = 'sha256:' + ('2' * 64)
+        $script:NewBack = 'sha256:' + ('b' * 64)
+        $script:NewFront = 'sha256:' + ('f' * 64)
         $script:Calls = New-Object System.Collections.Generic.List[string]
-        $script:Current = $script:Sha
+        $script:Latest = @{ 'mykronos-backend' = $script:NewBack; 'mykronos-frontend' = $script:NewFront }
+        $script:Running = @{ 'mykronos-backend' = $script:NewBack; 'mykronos-frontend' = $script:NewFront }
+        $script:StampOf = @{ $script:PrevBack = $script:Prev; $script:PrevFront = $script:Prev
+            $script:NewBack = $script:Sha; $script:NewFront = $script:Sha }
+        $script:Stuck = @()
         Mock Start-Sleep { }
         Mock docker {
             $a = $args -join ' '
             $script:Calls.Add($a)
             $global:LASTEXITCODE = 0
-            if ($a -like 'tag sha256:prev-back mykronos-backend:latest') { $script:Current = $script:Prev; return }
-            if ($a -like 'compose *') { return }
+            if ($a -match '^tag (\S+) (mykronos-(backend|frontend)):latest$') { $script:Latest[$Matches[2]] = $Matches[1]; return }
+            if ($a -like 'compose *') {
+                foreach ($n in @('mykronos-backend', 'mykronos-frontend')) {
+                    if ($script:Stuck -notcontains $n) { $script:Running[$n] = $script:Latest[$n] }
+                }
+                return
+            }
             if ($a -like 'inspect -f *Health.Status*') { return 'healthy' }
             if ($a -like 'inspect -f *State.Status*') { return 'running' }
-            if ($a -like 'inspect -f *Config.Env*mykronos-backend') { return "MYKRONOS_BUILD_SHA=$($script:Current)" }
+            if ($a -match '^inspect -f \{\{\.Image\}\} (mykronos-\w+)$') { return $script:Running[$Matches[1]] }
+            if ($a -match '^inspect -f .*Config\.Env.* (mykronos-\w+)$') {
+                return "MYKRONOS_BUILD_SHA=$($script:StampOf[$script:Running[$Matches[1]]])"
+            }
         }
     }
 
     It 're-tags the previous image ids as :latest, brings compose up and confirms the previous stamp' {
-        $r = Invoke-DeploySwitchBack -BackendImage 'sha256:prev-back' -FrontendImage 'sha256:prev-front' `
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
             -PreviousSha $script:Prev -EnvFile 'C:\x\backend\.env' -ComposeDir $TestDrive
         $r.Ok | Should -BeTrue
-        $script:Calls | Should -Contain 'tag sha256:prev-back mykronos-backend:latest'
-        $script:Calls | Should -Contain 'tag sha256:prev-front mykronos-frontend:latest'
-        $tagAt = $script:Calls.IndexOf('tag sha256:prev-front mykronos-frontend:latest')
+        $script:Calls | Should -Contain "tag $($script:PrevBack) mykronos-backend:latest"
+        $script:Calls | Should -Contain "tag $($script:PrevFront) mykronos-frontend:latest"
+        $tagAt = $script:Calls.IndexOf("tag $($script:PrevFront) mykronos-frontend:latest")
         $upAt = @(0..($script:Calls.Count - 1) | Where-Object { $script:Calls[$_] -like 'compose *up -d*' })[0]
         $upAt | Should -BeGreaterThan $tagAt
         $script:Calls | Where-Object { $_ -like 'pull *' } | Should -BeNullOrEmpty
+    }
+
+    It 'confirms BOTH containers after the switch-back: each image id and each stamp (review B3)' {
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'C:\x\backend\.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeTrue
+        $upAt = @(0..($script:Calls.Count - 1) | Where-Object { $script:Calls[$_] -like 'compose *up -d*' })[0]
+        $after = @($script:Calls | Select-Object -Skip ($upAt + 1))
+        foreach ($n in @('mykronos-backend', 'mykronos-frontend')) {
+            $after | Should -Contain "inspect -f {{.Image}} $n"
+            @($after | Where-Object { $_ -like "inspect -f *Config.Env* $n" }).Count | Should -BeGreaterThan 0
+        }
+    }
+
+    It 'is not ok when the frontend stays on the new sha: a half switch-back is a failed one (review B3)' {
+        $script:Stuck = @('mykronos-frontend')
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'C:\x\backend\.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match 'mykronos-frontend'
+        $r.Detail | Should -Match $script:Sha
+    }
+
+    It 'is not ok when the frontend runs another image, even one stamped with the previous sha (review B3)' {
+        $script:Other = 'sha256:' + ('3' * 64)
+        Mock docker {
+            $a = $args -join ' '
+            $global:LASTEXITCODE = 0
+            if ($a -like 'inspect -f *Health.Status*') { return 'healthy' }
+            if ($a -eq 'inspect -f {{.Image}} mykronos-backend') { return $script:PrevBack }
+            if ($a -eq 'inspect -f {{.Image}} mykronos-frontend') { return $script:Other }
+            if ($a -like 'inspect -f *Config.Env* mykronos-*') { return "MYKRONOS_BUILD_SHA=$($script:Prev)" }
+        }
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'C:\x\backend\.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match 'mykronos-frontend'
+        $r.Detail | Should -Match ([regex]::Escape($script:Other))
+        $r.Detail | Should -Match ([regex]::Escape($script:PrevFront))
+    }
+
+    It 'is not ok when a container image id cannot be read after the switch-back (review B3)' {
+        Mock docker {
+            $a = $args -join ' '
+            $global:LASTEXITCODE = 0
+            if ($a -like 'inspect -f *Health.Status*') { return 'healthy' }
+            if ($a -eq 'inspect -f {{.Image}} mykronos-backend') { return $script:PrevBack }
+            if ($a -eq 'inspect -f {{.Image}} mykronos-frontend') { $global:LASTEXITCODE = 1; return }
+            if ($a -like 'inspect -f *Config.Env* mykronos-*') { return "MYKRONOS_BUILD_SHA=$($script:Prev)" }
+        }
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'C:\x\backend\.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match 'mykronos-frontend'
+    }
+
+    It 'the reviewer''s stub: backend back on the previous sha, frontend still on the new one, is not ok (review B3)' {
+        Mock docker {
+            $line = ($args -join ' ')
+            $global:LASTEXITCODE = 0
+            if ($line -like 'inspect -f {{.State.Health.Status}}*') { return 'healthy' }
+            if ($line -like 'inspect -f {{range .Config.Env}}*mykronos-backend') { return "MYKRONOS_BUILD_SHA=$($script:Prev)" }
+            if ($line -like 'inspect -f {{range .Config.Env}}*mykronos-frontend') { return "MYKRONOS_BUILD_SHA=$($script:Sha)" }
+            return $null
+        }
+        $r = Invoke-DeploySwitchBack -BackendImage ('sha256:' + '1' * 64) -FrontendImage ('sha256:' + '2' * 64) `
+            -PreviousSha $script:Prev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Not -Match '^running'
     }
 
     It 'is not ok when the backend does not come back on the previous sha' {
