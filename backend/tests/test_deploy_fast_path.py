@@ -149,6 +149,7 @@ def deploy(
     answers: list[Any] | None = None, tag: str = SHA, pulled_stamp: str = SHA,
     breach_at: int = 0, fail_health: bool = False, healthz_down: bool = False,
     no_way_back: bool = False, access_lines: list[str] | None = None,
+    sleep_throws: bool = False,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -156,6 +157,7 @@ def deploy(
     `breach_at` makes the watch's Nth sample of the NEW backend unhealthy.
     `fail_health` keeps the new backend unhealthy from the start.
     `healthz_down` makes the host's GET /healthz fail while the new sha runs.
+    `sleep_throws` makes the watch itself throw a few samples in.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
@@ -252,7 +254,11 @@ function docker {{
   if ($a -like 'exec *') {{ return 'briefing' }}
 }}
 function git {{ $global:LASTEXITCODE = 1 }}
-function Start-Sleep {{ }}
+function Start-Sleep {{
+  if ({ps_bool[sleep_throws]} -and $global:Current -eq '{SHA}' -and $global:Samples -ge 4) {{
+    throw 'simulated: the watch itself failed'
+  }}
+}}
 try {{
   & '{mk / "deploy.ps1"}' -Tag {tag} -Registry localhost:5000 {flags}{args} *>&1 |
     ForEach-Object {{ "$_" }}
@@ -457,6 +463,17 @@ class TestABreachSwitchesBack:
         assert [e["reason"] for e in r["ledger"] if e.get("event") == "switch_back"] == ["smoke"]
         assert not [c for c in r["docker"] if "RestartCount" in c]
         assert r["running_after"] == RUNNING
+
+    def test_an_error_after_the_swap_switches_back(self, tmp_path: Path) -> None:
+        """A throw is not a watch that held: it switches back like a breach."""
+        r = deploy(tmp_path, world(), sleep_throws=True)
+
+        assert r["code"] == 3, r["output"]
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert [(e["reason"], e["ok"]) for e in switch] == [("error", True)]
+        assert "simulated" in switch[0]["detail"]
+        assert r["running_after"] == RUNNING
+        assert r["notes"] == []
 
     def test_a_5xx_burst_in_the_watch_switches_back(self, tmp_path: Path) -> None:
         line = 'INFO:     1.2.3.4:5 - "GET /api/{} HTTP/1.1" {}'

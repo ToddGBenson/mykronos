@@ -227,6 +227,11 @@ function Get-DeployScriptArgumentList {
         rollback) adds deploy.ps1's -Restore: it ships the sha the failed
         deploy replaced without asking the ratchet, which may be down with
         the backend that failed (D-183, operator decision 2026-11-15).
+
+        -Fast (TheHub #62424, the forward deploy only) adds deploy.ps1's
+        -Fast: it deploys the digests promote's stored verdict names, with
+        no wait for the gate, and watches 15 minutes with a switch-back. It
+        needs the full sha the verdict names and never rides on a -Restore.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
@@ -234,14 +239,19 @@ function Get-DeployScriptArgumentList {
         [Parameter(Mandatory = $true)][string]$Registry,
         [string[]]$Extra = @(),
         [switch]$RequireFullSha,
-        [switch]$Restore
+        [switch]$Restore,
+        [switch]$Fast
     )
-    if ($RequireFullSha -and $Tag -cnotmatch '^[0-9a-f]{40}$') {
+    if ($Fast -and $Restore) {
+        throw "deploy.ps1 -Fast does not combine with -Restore: the way back never waits on a verdict"
+    }
+    if (($RequireFullSha -or $Fast) -and $Tag -cnotmatch '^[0-9a-f]{40}$') {
         throw "deploy.ps1 needs the full 40-character lowercase commit sha, got '$Tag'"
     }
     if ($Tag -cnotmatch '^[0-9a-f]{7,40}$') { throw "not a commit sha: '$Tag'" }
     $restoreArg = @()
     if ($Restore) { $restoreArg = @('-Restore') }
+    if ($Fast) { $restoreArg = @('-Fast') }
     return @('-NoProfile', '-NonInteractive', '-File', ('"{0}"' -f $ScriptPath),
         '-Tag', $Tag, '-Registry', $Registry) + $restoreArg + @($Extra)
 }

@@ -10,21 +10,21 @@ BeforeAll {
     $script:Sha = 'fcdfff150ad0ad8dd16d43be60b70a04982fab3c'
     $script:Prev = '11c9b4a4bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
 
-    function New-Box {
+    function Get-FakeBox {
         param([string]$State = 'running', [string]$Health = 'healthy', [int]$Restarts = 0, [bool]$OOM = $false)
         return [pscustomobject]@{ State = $State; Health = $Health; Restarts = $Restarts; OOM = $OOM }
     }
 
-    function New-Sample {
+    function Get-FakeSample {
         # A healthy sample of the new stack; each test changes one thing.
         param([hashtable]$Change = @{})
-        $s = [ordered]@{ Read = $true; Backend = (New-Box); Frontend = (New-Box); Sha = $script:Sha
+        $s = [ordered]@{ Read = $true; Backend = (Get-FakeBox); Frontend = (Get-FakeBox); Sha = $script:Sha
             HttpOk = $true; Requests = 8; Errors5xx = 0 }
         foreach ($k in $Change.Keys) { $s[$k] = $Change[$k] }
         return [pscustomobject]$s
     }
 
-    function Invoke-Steps {
+    function Invoke-StepSequence {
         # Runs the samples through the step from a fresh state; returns the
         # first verdict that is not `continue` (or the last one).
         param([object[]]$Samples)
@@ -42,10 +42,10 @@ BeforeAll {
 Describe 'Step-DeployWatch: what counts as a breach' {
 
     It 'continues on a healthy sample' {
-        (Invoke-Steps @(New-Sample)).Verdict | Should -Be 'continue'
+        (Invoke-StepSequence @(Get-FakeSample)).Verdict | Should -Be 'continue'
     }
 
-    # Test cases are built at discovery, before BeforeAll defines New-Box, so
+    # Test cases are built at discovery, before BeforeAll defines Get-FakeBox, so
     # they carry the box's arguments and the test builds it.
     It 'breaches at once on <name>' -TestCases @(
         @{ name = 'an unhealthy backend'; part = 'Backend'; box = @{ Health = 'unhealthy' }; reason = 'unhealthy' }
@@ -53,37 +53,36 @@ Describe 'Step-DeployWatch: what counts as a breach' {
         @{ name = 'a backend restart'; part = 'Backend'; box = @{ Restarts = 1 }; reason = 'restarted' }
         @{ name = 'an OOM kill'; part = 'Frontend'; box = @{ OOM = $true }; reason = 'oom_killed' }
     ) {
-        param($name, $part, $box, $reason)
-        $step = Invoke-Steps @((New-Sample), (New-Sample -Change @{ $part = (New-Box @box) }))
+        $step = Invoke-StepSequence @((Get-FakeSample), (Get-FakeSample -Change @{ $part = (Get-FakeBox @box) }))
         $step.Verdict | Should -Be 'breach'
         $step.Reason | Should -Be $reason
         $step.Detail | Should -Not -BeNullOrEmpty
     }
 
     It 'counts restarts from the first sample, not from zero' {
-        $first = New-Sample -Change @{ Backend = (New-Box -Restarts 2) }
-        (Invoke-Steps @($first, $first, $first)).Verdict | Should -Be 'continue'
-        (Invoke-Steps @($first, (New-Sample -Change @{ Backend = (New-Box -Restarts 3) }))).Reason | Should -Be 'restarted'
+        $first = Get-FakeSample -Change @{ Backend = (Get-FakeBox -Restarts 2) }
+        (Invoke-StepSequence @($first, $first, $first)).Verdict | Should -Be 'continue'
+        (Invoke-StepSequence @($first, (Get-FakeSample -Change @{ Backend = (Get-FakeBox -Restarts 3) }))).Reason | Should -Be 'restarted'
     }
 
     It 'lets one sample of a stopped container pass and breaches on the second' {
-        $down = New-Sample -Change @{ Backend = (New-Box -State 'exited' -Health 'none') }
-        (Invoke-Steps @((New-Sample), $down)).Verdict | Should -Be 'continue'
-        $step = Invoke-Steps @((New-Sample), $down, $down)
+        $down = Get-FakeSample -Change @{ Backend = (Get-FakeBox -State 'exited' -Health 'none') }
+        (Invoke-StepSequence @((Get-FakeSample), $down)).Verdict | Should -Be 'continue'
+        $step = Invoke-StepSequence @((Get-FakeSample), $down, $down)
         $step.Verdict | Should -Be 'breach'
         $step.Reason | Should -Be 'container_down'
     }
 
     It 'treats a missing container as down' {
-        $gone = New-Sample -Change @{ Frontend = (New-Box -State 'missing' -Health 'none') }
-        (Invoke-Steps @((New-Sample), $gone, $gone)).Reason | Should -Be 'container_down'
+        $gone = Get-FakeSample -Change @{ Frontend = (Get-FakeBox -State 'missing' -Health 'none') }
+        (Invoke-StepSequence @((Get-FakeSample), $gone, $gone)).Reason | Should -Be 'container_down'
     }
 
     It 'breaches on the third /healthz miss in a row, and an answer in between resets the count' {
-        $miss = New-Sample -Change @{ HttpOk = $false }
-        (Invoke-Steps @((New-Sample), $miss, $miss)).Verdict | Should -Be 'continue'
-        (Invoke-Steps @((New-Sample), $miss, $miss, $miss)).Reason | Should -Be 'healthz_unanswered'
-        (Invoke-Steps @((New-Sample), $miss, $miss, (New-Sample), $miss, $miss)).Verdict | Should -Be 'continue'
+        $miss = Get-FakeSample -Change @{ HttpOk = $false }
+        (Invoke-StepSequence @((Get-FakeSample), $miss, $miss)).Verdict | Should -Be 'continue'
+        (Invoke-StepSequence @((Get-FakeSample), $miss, $miss, $miss)).Reason | Should -Be 'healthz_unanswered'
+        (Invoke-StepSequence @((Get-FakeSample), $miss, $miss, (Get-FakeSample), $miss, $miss)).Verdict | Should -Be 'continue'
     }
 
     It 'judges the 5xx rate only over enough requests: <name>' -TestCases @(
@@ -94,26 +93,25 @@ Describe 'Step-DeployWatch: what counts as a breach' {
         @{ name = '20 of 20 breaches'; requests = 20; errors = 20; verdict = 'breach' }
         @{ name = 'an unread log judges nothing'; requests = $null; errors = $null; verdict = 'continue' }
     ) {
-        param($name, $requests, $errors, $verdict)
-        $step = Invoke-Steps @((New-Sample), (New-Sample -Change @{ Requests = $requests; Errors5xx = $errors }))
+        $step = Invoke-StepSequence @((Get-FakeSample), (Get-FakeSample -Change @{ Requests = $requests; Errors5xx = $errors }))
         $step.Verdict | Should -Be $verdict
         if ($verdict -eq 'breach') { $step.Reason | Should -Be 'error_rate' }
     }
 
     It 'breaches on the fourth unreadable sample in a row, not before' {
         $blind = [pscustomobject]@{ Read = $false }
-        (Invoke-Steps @((New-Sample), $blind, $blind, $blind)).Verdict | Should -Be 'continue'
-        (Invoke-Steps @((New-Sample), $blind, $blind, $blind, $blind)).Reason | Should -Be 'unobservable'
+        (Invoke-StepSequence @((Get-FakeSample), $blind, $blind, $blind)).Verdict | Should -Be 'continue'
+        (Invoke-StepSequence @((Get-FakeSample), $blind, $blind, $blind, $blind)).Reason | Should -Be 'unobservable'
     }
 
     It 'calls another sha running superseded, not a breach: it does not fight another deploy' {
-        $step = Invoke-Steps @((New-Sample), (New-Sample -Change @{ Sha = $script:Prev }))
+        $step = Invoke-StepSequence @((Get-FakeSample), (Get-FakeSample -Change @{ Sha = $script:Prev }))
         $step.Verdict | Should -Be 'superseded'
         $step.Reason | Should -Be 'superseded'
     }
 
     It 'does not call a short stamp of the same commit superseded' {
-        (Invoke-Steps @((New-Sample), (New-Sample -Change @{ Sha = $script:Sha.Substring(0, 12) }))).Verdict | Should -Be 'continue'
+        (Invoke-StepSequence @((Get-FakeSample), (Get-FakeSample -Change @{ Sha = $script:Sha.Substring(0, 12) }))).Verdict | Should -Be 'continue'
     }
 }
 
@@ -148,7 +146,7 @@ Describe 'Invoke-DeployWatch: fifteen minutes, then held' {
         $script:Taken = 0
         $script:Slept = @()
         $w = Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 `
-            -Sampler { $script:Taken++; New-Sample } -Sleep { param($s) $script:Slept += $s }
+            -Sampler { $script:Taken++; Get-FakeSample } -Sleep { param($s) $script:Slept += $s }
         $w.Verdict | Should -Be 'held'
         $w.Samples | Should -Be 60
         $script:Taken | Should -Be 61   # the baseline, then 60
@@ -160,7 +158,7 @@ Describe 'Invoke-DeployWatch: fifteen minutes, then held' {
         $script:Taken = 0
         $w = Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 -Sleep { } -Sampler {
             $script:Taken++
-            if ($script:Taken -ge 8) { New-Sample -Change @{ Backend = (New-Box -Health 'unhealthy') } } else { New-Sample }
+            if ($script:Taken -ge 8) { Get-FakeSample -Change @{ Backend = (Get-FakeBox -Health 'unhealthy') } } else { Get-FakeSample }
         }
         $w.Verdict | Should -Be 'breach'
         $w.Reason | Should -Be 'unhealthy'
@@ -171,7 +169,7 @@ Describe 'Invoke-DeployWatch: fifteen minutes, then held' {
         $script:Taken = 0
         $w = Invoke-DeployWatch -Sha $script:Sha -Samples 5 -IntervalSeconds 15 -Sleep { } -Sampler {
             $script:Taken++
-            if ($script:Taken -eq 6) { [pscustomobject]@{ Read = $false } } else { New-Sample }
+            if ($script:Taken -eq 6) { [pscustomobject]@{ Read = $false } } else { Get-FakeSample }
         }
         $w.Verdict | Should -Be 'breach'
         $w.Reason | Should -Be 'unobservable'
@@ -179,13 +177,13 @@ Describe 'Invoke-DeployWatch: fifteen minutes, then held' {
 
     It 'reports superseded and stops' {
         $w = Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 -Sleep { } -Sampler {
-            New-Sample -Change @{ Sha = $script:Prev } }
+            Get-FakeSample -Change @{ Sha = $script:Prev } }
         $w.Verdict | Should -Be 'superseded'
     }
 
     It 'tells the caller about progress without printing every sample' {
         $script:Said = @()
-        Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 -Sleep { } -Sampler { New-Sample } `
+        Invoke-DeployWatch -Sha $script:Sha -Samples 60 -IntervalSeconds 15 -Sleep { } -Sampler { Get-FakeSample } `
             -Report { param($line) $script:Said += $line } | Out-Null
         $script:Said.Count | Should -BeLessOrEqual 8
         ($script:Said -join "`n") | Should -Match '15 minutes'

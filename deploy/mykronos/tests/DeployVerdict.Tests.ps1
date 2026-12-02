@@ -16,7 +16,7 @@ BeforeAll {
     $script:Now = 1796176340.0
     $script:Rule = '=' * 50
 
-    function New-Plan {
+    function Get-FakePlan {
         # Concourse's /plan shape: task steps carry an id and task.name;
         # hooks nest the same shape (ensure, on_success).
         param([string[]]$Steps, [string]$Prefix = 'p')
@@ -30,7 +30,7 @@ BeforeAll {
         return [pscustomobject]@{ schema = 'exec.v2'; plan = [pscustomobject]@{ id = "$Prefix-root"; do = @($nodes + $nested) } }
     }
 
-    function New-Events {
+    function Get-FakeEventStream {
         # A finished build's event stream: `data:` lines, one log event per
         # payload, ending in `event: end`. Each entry is @(origin, text).
         param([object[]]$Logs = @())
@@ -51,7 +51,7 @@ BeforeAll {
         return ($lines -join "`n")
     }
 
-    function New-Block {
+    function Get-FakeBlock {
         param([hashtable]$Change = @{}, [string[]]$Drop = @())
         $b = [ordered]@{ schema = 1; repo = 'ToddGBenson/mykronos'; sha = $script:Sha
             backend = $script:Back; frontend = $script:Front; verdict = 'green' }
@@ -60,7 +60,7 @@ BeforeAll {
         return "$($script:Rule)`nDEPLOY VERDICT: $(ConvertTo-Json -InputObject $b -Compress)`n$($script:Rule)`n"
     }
 
-    function New-Build {
+    function Get-FakeBuild {
         param([int]$Id, [string]$Job, [string]$Status = 'succeeded', $Ended = ($script:Now - 600))
         return [pscustomobject]@{ id = $Id; name = "$Id"; job_name = $Job; status = $Status; end_time = $Ended }
     }
@@ -71,18 +71,18 @@ BeforeAll {
         # digests it names. Each test changes one thing from here.
         $w = @{
             Builds = @(
-                (New-Build 10 'publish-backend'), (New-Build 11 'publish-frontend'),
-                (New-Build 20 'oracle-gate'), (New-Build 30 'promote')
+                (Get-FakeBuild -Id 10 -Job 'publish-backend'), (Get-FakeBuild -Id 11 -Job 'publish-frontend'),
+                (Get-FakeBuild -Id 20 -Job 'oracle-gate'), (Get-FakeBuild -Id 30 -Job 'promote')
             )
             Plans  = @{
-                10 = (New-Plan @('resolve-sha', 'kaniko') 'pb')
-                11 = (New-Plan @('resolve-sha', 'kaniko') 'pf')
-                30 = (New-Plan @('resolve-sha', 'promote-tags', 'deploy-verdict') 'pr')
+                10 = (Get-FakePlan @('resolve-sha', 'kaniko') 'pb')
+                11 = (Get-FakePlan @('resolve-sha', 'kaniko') 'pf')
+                30 = (Get-FakePlan @('resolve-sha', 'promote-tags', 'deploy-verdict') 'pr')
             }
             Events = @{
-                10 = (New-Events @(, @('pb-kaniko', "INFO building`npushed 192.168.0.14:5000/mykronos-backend:$($script:Sha) at $($script:Back)`n")))
-                11 = (New-Events @(, @('pf-kaniko', "pushed 192.168.0.14:5000/mykronos-frontend:$($script:Sha) at $($script:Front)`n")))
-                30 = (New-Events @(@('pr-promote-tags', "Promoting`n"), @('pr-deploy-verdict', (New-Block))))
+                10 = (Get-FakeEventStream @(, @('pb-kaniko', "INFO building`npushed 192.168.0.14:5000/mykronos-backend:$($script:Sha) at $($script:Back)`n")))
+                11 = (Get-FakeEventStream @(, @('pf-kaniko', "pushed 192.168.0.14:5000/mykronos-frontend:$($script:Sha) at $($script:Front)`n")))
+                30 = (Get-FakeEventStream @(@('pr-promote-tags', "Promoting`n"), @('pr-deploy-verdict', (Get-FakeBlock))))
             }
         }
         return $w
@@ -136,7 +136,7 @@ Describe 'Get-DeployVerdictClassification: no verdict yet, or none at all' {
 
     It 'is pending while the newest promote is still running' {
         $w = Get-World
-        $w.Builds += (New-Build 31 'promote' 'started' $null)
+        $w.Builds += (Get-FakeBuild -Id 31 -Job 'promote' -Status 'started' -Ended $null)
         $v = Invoke-Classify $w
         $v.State | Should -Be 'pending'
         $v.Kind | Should -Be 'running'
@@ -144,7 +144,7 @@ Describe 'Get-DeployVerdictClassification: no verdict yet, or none at all' {
 
     It 'is unjudged/not-promoted when the newest promote failed, even after an older green one' {
         $w = Get-World
-        $w.Builds += (New-Build 31 'promote' 'failed')
+        $w.Builds += (Get-FakeBuild -Id 31 -Job 'promote' -Status 'failed')
         $v = Invoke-Classify $w
         $v.State | Should -Be 'unjudged'
         $v.Kind | Should -Be 'not-promoted'
@@ -153,13 +153,13 @@ Describe 'Get-DeployVerdictClassification: no verdict yet, or none at all' {
 
     It 'is unasked/unreadable for a build status it does not recognise' {
         $w = Get-World
-        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'promote' }) + @(New-Build 30 'promote' 'weird')
+        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'promote' }) + @(Get-FakeBuild -Id 30 -Job 'promote' -Status 'weird')
         (Invoke-Classify $w).State | Should -Be 'unasked'
     }
 
     It 'is unjudged/missing when promote has no deploy-verdict step (a pipeline from before #62424)' {
         $w = Get-World
-        $w.Plans[30] = New-Plan @('resolve-sha', 'promote-tags') 'pr'
+        $w.Plans[30] = Get-FakePlan @('resolve-sha', 'promote-tags') 'pr'
         $v = Invoke-Classify $w
         $v.Kind | Should -Be 'missing'
         $v.Detail | Should -Match 'no `deploy-verdict` step'
@@ -167,7 +167,7 @@ Describe 'Get-DeployVerdictClassification: no verdict yet, or none at all' {
 
     It 'is unjudged/missing when the log was reaped' {
         $w = Get-World
-        $w.Events[30] = New-Events @()
+        $w.Events[30] = Get-FakeEventStream @()
         $v = Invoke-Classify $w
         $v.Kind | Should -Be 'missing'
         $v.Detail | Should -Match 'no log events'
@@ -175,7 +175,7 @@ Describe 'Get-DeployVerdictClassification: no verdict yet, or none at all' {
 
     It 'is unjudged/missing for two blocks: two claims are no claim' {
         $w = Get-World
-        $w.Events[30] = New-Events @(@('pr-deploy-verdict', (New-Block)), @('pr-deploy-verdict', (New-Block)))
+        $w.Events[30] = Get-FakeEventStream @(@('pr-deploy-verdict', (Get-FakeBlock)), @('pr-deploy-verdict', (Get-FakeBlock)))
         $v = Invoke-Classify $w
         $v.Kind | Should -Be 'missing'
         $v.Detail | Should -Match '2 DEPLOY VERDICT blocks'
@@ -186,7 +186,7 @@ Describe 'Get-DeployVerdictClassification: a block that is not this verdict' {
 
     It 'ignores a block printed by any other step, however well formed' {
         $w = Get-World
-        $w.Events[30] = New-Events @(, @('pr-promote-tags', (New-Block)))
+        $w.Events[30] = Get-FakeEventStream @(, @('pr-promote-tags', (Get-FakeBlock)))
         $v = Invoke-Classify $w
         $v.State | Should -Be 'unjudged'
         $v.Kind | Should -Be 'missing'
@@ -202,9 +202,8 @@ Describe 'Get-DeployVerdictClassification: a block that is not this verdict' {
         @{ name = 'another schema'; change = @{ schema = 2 }; drop = @(); why = 'schema' }
         @{ name = 'no frontend'; change = @{}; drop = @('frontend'); why = 'not a sha256 digest' }
     ) {
-        param($name, $change, $drop, $why)
         $w = Get-World
-        $w.Events[30] = New-Events @(, @('pr-deploy-verdict', (New-Block -Change $change -Drop $drop)))
+        $w.Events[30] = Get-FakeEventStream @(, @('pr-deploy-verdict', (Get-FakeBlock -Change $change -Drop $drop)))
         $v = Invoke-Classify $w
         $v.State | Should -Be 'unjudged'
         $v.Kind | Should -Be 'inconsistent'
@@ -213,13 +212,13 @@ Describe 'Get-DeployVerdictClassification: a block that is not this verdict' {
 
     It 'is inconsistent when the block is not JSON' {
         $w = Get-World
-        $w.Events[30] = New-Events @(, @('pr-deploy-verdict', "$($script:Rule)`nDEPLOY VERDICT: {not json`n$($script:Rule)`n"))
+        $w.Events[30] = Get-FakeEventStream @(, @('pr-deploy-verdict', "$($script:Rule)`nDEPLOY VERDICT: {not json`n$($script:Rule)`n"))
         (Invoke-Classify $w).Kind | Should -Be 'inconsistent'
     }
 
     It 'is stale when promote ended more than the max age ago' {
         $w = Get-World
-        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'promote' }) + @(New-Build 30 'promote' 'succeeded' ($script:Now - 8 * 86400))
+        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'promote' }) + @(Get-FakeBuild -Id 30 -Job 'promote' -Status 'succeeded' -Ended ($script:Now - 8 * 86400))
         $v = Invoke-Classify $w
         $v.State | Should -Be 'unjudged'
         $v.Kind | Should -Be 'stale'
@@ -227,7 +226,7 @@ Describe 'Get-DeployVerdictClassification: a block that is not this verdict' {
 
     It 'is inconsistent when a succeeded promote has no end time' {
         $w = Get-World
-        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'promote' }) + @(New-Build 30 'promote' 'succeeded' $null)
+        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'promote' }) + @(Get-FakeBuild -Id 30 -Job 'promote' -Status 'succeeded' -Ended $null)
         (Invoke-Classify $w).Kind | Should -Be 'inconsistent'
     }
 }
@@ -236,7 +235,7 @@ Describe 'Get-DeployVerdictClassification: provenance (an image CI did not push 
 
     It 'is not-built-by-ci when publish-backend pushed another digest (a hand push under the tag)' {
         $w = Get-World
-        $w.Events[30] = New-Events @(, @('pr-deploy-verdict', (New-Block -Change @{ backend = $script:Hand })))
+        $w.Events[30] = Get-FakeEventStream @(, @('pr-deploy-verdict', (Get-FakeBlock -Change @{ backend = $script:Hand })))
         $v = Invoke-Classify $w
         $v.State | Should -Be 'unjudged'
         $v.Kind | Should -Be 'not-built-by-ci'
@@ -246,7 +245,7 @@ Describe 'Get-DeployVerdictClassification: provenance (an image CI did not push 
 
     It 'is not-built-by-ci when publish-frontend printed no pushed line (a build from before #62424)' {
         $w = Get-World
-        $w.Events[11] = New-Events @(, @('pf-kaniko', "INFO built`n"))
+        $w.Events[11] = Get-FakeEventStream @(, @('pf-kaniko', "INFO built`n"))
         $v = Invoke-Classify $w
         $v.Kind | Should -Be 'not-built-by-ci'
         $v.Detail | Should -Match 'publish-frontend #11'
@@ -255,39 +254,39 @@ Describe 'Get-DeployVerdictClassification: provenance (an image CI did not push 
     It 'is not-built-by-ci when the kaniko step printed two pushed lines' {
         $w = Get-World
         $line = "pushed r/mykronos-backend:$($script:Sha) at $($script:Back)`n"
-        $w.Events[10] = New-Events @(@('pb-kaniko', $line), @('pb-kaniko', $line))
+        $w.Events[10] = Get-FakeEventStream @(@('pb-kaniko', $line), @('pb-kaniko', $line))
         (Invoke-Classify $w).Kind | Should -Be 'not-built-by-ci'
     }
 
     It 'is not-built-by-ci when the pushed line came from another step' {
         $w = Get-World
-        $w.Events[10] = New-Events @(, @('pb-resolve-sha', "pushed r/mykronos-backend:$($script:Sha) at $($script:Back)`n"))
+        $w.Events[10] = Get-FakeEventStream @(, @('pb-resolve-sha', "pushed r/mykronos-backend:$($script:Sha) at $($script:Back)`n"))
         (Invoke-Classify $w).Kind | Should -Be 'not-built-by-ci'
     }
 
     It 'is not-built-by-ci when the pushed line names another commit' {
         $w = Get-World
-        $w.Events[10] = New-Events @(, @('pb-kaniko', "pushed r/mykronos-backend:$($script:Other) at $($script:Back)`n"))
+        $w.Events[10] = Get-FakeEventStream @(, @('pb-kaniko', "pushed r/mykronos-backend:$($script:Other) at $($script:Back)`n"))
         (Invoke-Classify $w).Kind | Should -Be 'not-built-by-ci'
     }
 
     It 'is not-built-by-ci when no publish-backend build succeeded' {
         $w = Get-World
-        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'publish-backend' }) + @(New-Build 10 'publish-backend' 'failed')
+        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'publish-backend' }) + @(Get-FakeBuild -Id 10 -Job 'publish-backend' -Status 'failed')
         (Invoke-Classify $w).Kind | Should -Be 'not-built-by-ci'
     }
 
     It 'reads the NEWEST succeeded publish build: a re-run that pushed another digest is not-built-by-ci' {
         $w = Get-World
-        $w.Builds += (New-Build 12 'publish-backend')
-        $w.Plans[12] = New-Plan @('resolve-sha', 'kaniko') 'pb2'
-        $w.Events[12] = New-Events @(, @('pb2-kaniko', "pushed r/mykronos-backend:$($script:Sha) at $($script:Hand)`n"))
+        $w.Builds += (Get-FakeBuild -Id 12 -Job 'publish-backend')
+        $w.Plans[12] = Get-FakePlan @('resolve-sha', 'kaniko') 'pb2'
+        $w.Events[12] = Get-FakeEventStream @(, @('pb2-kaniko', "pushed r/mykronos-backend:$($script:Sha) at $($script:Hand)`n"))
         (Invoke-Classify $w).Kind | Should -Be 'not-built-by-ci'
     }
 
     It 'is pending while a publish build for the sha is running again' {
         $w = Get-World
-        $w.Builds += (New-Build 13 'publish-frontend' 'started' $null)
+        $w.Builds += (Get-FakeBuild -Id 13 -Job 'publish-frontend' -Status 'started' -Ended $null)
         $v = Invoke-Classify $w
         $v.State | Should -Be 'pending'
         $v.Detail | Should -Match 'publish-frontend'

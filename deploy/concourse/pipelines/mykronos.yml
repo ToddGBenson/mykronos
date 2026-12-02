@@ -3493,6 +3493,66 @@ jobs:
                   /ko-app/crane tag --insecure "${REGISTRY}/${image}:${SHA}" latest
                 done
 
+      # [TheHub #62424] THE STORED DEPLOY VERDICT (FD-4 of epic 61328). promote
+      # runs only after oracle-gate passed, so this step's one block is the
+      # verdict deploy.ps1 -Fast deploys on instead of waiting for the gate. It
+      # names the digest the registry holds for each image's :<sha> tag, and
+      # DeployVerdict.ps1 deploys it only when it is the digest publish-backend
+      # and publish-frontend's kaniko steps printed: the LAN registry takes
+      # anonymous pushes, and a hand push under the tag has a digest no kaniko
+      # step printed. It reads no source, so nothing the commit wrote can print
+      # the block, and as a verdict it is never retried. No digest, no block:
+      # the build fails and deploy.ps1 -Fast reads `missing`.
+      - task: deploy-verdict
+        timeout: 5m
+        config:
+          platform: linux
+          image_resource:
+            type: registry-image
+            source:
+              repository: gcr.io/go-containerregistry/crane
+              tag: debug
+          inputs: [{ name: meta }]
+          params:
+            REGISTRY: ((registry))
+          run:
+            path: /busybox/sh
+            args:
+              - -ec
+              - |
+                SHA=
+                read -r SHA < meta/sha || true
+                case "$SHA" in
+                  "" | *[!0-9a-f]*) SHA_OK= ;;
+                  *) SHA_OK=yes ;;
+                esac
+                if [ -z "$SHA_OK" ] || [ "${#SHA}" -ne 40 ]; then
+                  echo "deploy-verdict: meta/sha holds '${SHA}', not a 40-character commit; no verdict is printed (TheHub #62424)" >&2
+                  exit 1
+                fi
+                BACKEND=$(/ko-app/crane digest --insecure "${REGISTRY}/mykronos-backend:${SHA}") || {
+                  echo "deploy-verdict: crane could not resolve ${REGISTRY}/mykronos-backend:${SHA}; no verdict is printed (TheHub #62424)" >&2
+                  exit 1
+                }
+                FRONTEND=$(/ko-app/crane digest --insecure "${REGISTRY}/mykronos-frontend:${SHA}") || {
+                  echo "deploy-verdict: crane could not resolve ${REGISTRY}/mykronos-frontend:${SHA}; no verdict is printed (TheHub #62424)" >&2
+                  exit 1
+                }
+                for DIGEST in "$BACKEND" "$FRONTEND"; do
+                  HEX=${DIGEST#sha256:}
+                  case "$HEX" in
+                    "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+                  esac
+                  if [ "${#HEX}" -ne 64 ]; then
+                    echo "deploy-verdict: the registry answered '${DIGEST}' for ${SHA}, not sha256:<64 hex>; no verdict is printed (TheHub #62424)" >&2
+                    exit 1
+                  fi
+                done
+                RULE="=================================================="
+                echo "$RULE"
+                echo "DEPLOY VERDICT: {\"schema\":1,\"repo\":\"ToddGBenson/mykronos\",\"sha\":\"${SHA}\",\"backend\":\"${BACKEND}\",\"frontend\":\"${FRONTEND}\",\"verdict\":\"green\"}"
+                echo "$RULE"
+
   # -- Stage 4: build (spec 15 §3) ----------------------------------------
 
   - name: build
@@ -3664,7 +3724,29 @@ jobs:
                 # container cannot read the tag it was started from, which is
                 # why eight days of undeployed commits looked identical to a
                 # current deployment from inside the platform.
-                /kaniko/executor                   --context source                   --dockerfile source/backend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-backend:${SHA}"                   --insecure --skip-tls-verify                   --single-snapshot
+                /kaniko/executor                   --context source                   --dockerfile source/backend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-backend:${SHA}"                   --digest-file meta/digest                   --insecure --skip-tls-verify                   --single-snapshot
+                # [TheHub #62424] The digest this build pushed, printed as the one
+                # line deploy.ps1 -Fast reads from this step (DeployVerdict.ps1):
+                # `pushed <registry>/mykronos-backend:<sha> at sha256:<64 hex>`.
+                # promote's deploy-verdict names a digest, and it is deployed only
+                # when it is this one. Shell builtins only from here on: a
+                # multi-stage build takes /busybox, `cat` with it (TheHub #62515).
+                # Kaniko writes the file without a newline, so read's status is
+                # no test: the value is. A value that is not a digest fails here.
+                DIGEST=
+                read -r DIGEST < meta/digest || true
+                HEX=${DIGEST#sha256:}
+                case "$HEX" in
+                  "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+                esac
+                case "${#HEX}" in
+                  64) ;;
+                  *)
+                    echo "kaniko: ${REGISTRY}/mykronos-backend:${SHA} was built but meta/digest holds '${DIGEST}', not sha256:<64 hex>, so no deploy verdict can name the image (TheHub #62424)" >&2
+                    exit 1
+                    ;;
+                esac
+                echo "pushed ${REGISTRY}/mykronos-backend:${SHA} at ${DIGEST}"
 
   - name: publish-frontend
     public: true
@@ -3786,7 +3868,7 @@ jobs:
                 # correctness. Serial groups cannot help here: they are per pipeline,
                 # and the other jobs on that worker were thehub.yml's.
                 rc=0
-                /kaniko/executor                   --context source/frontend                   --dockerfile source/frontend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-frontend:${SHA}"                   --insecure --skip-tls-verify                   --single-snapshot                   --compressed-caching=false || rc=$?
+                /kaniko/executor                   --context source/frontend                   --dockerfile source/frontend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-frontend:${SHA}"                   --digest-file meta/digest                   --insecure --skip-tls-verify                   --single-snapshot                   --compressed-caching=false || rc=$?
                 # [TheHub #61246] Killed for memory is not a build failure. kaniko
                 # SIGKILLed (137) built and pushed nothing about this commit: say so
                 # and leave built/verdict unwritten, so the load_var step after this
@@ -3798,6 +3880,22 @@ jobs:
                   exit 0
                 fi
                 [ "$rc" -eq 0 ] || exit "$rc"
+                # [TheHub #62424] The digest this build pushed, as publish-backend
+                # prints it and for the same reader; builtins only (TheHub #62515).
+                DIGEST=
+                read -r DIGEST < meta/digest || true
+                HEX=${DIGEST#sha256:}
+                case "$HEX" in
+                  "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+                esac
+                case "${#HEX}" in
+                  64) ;;
+                  *)
+                    echo "kaniko: ${REGISTRY}/mykronos-frontend:${SHA} was built but meta/digest holds '${DIGEST}', not sha256:<64 hex>, so no deploy verdict can name the image (TheHub #62424)" >&2
+                    exit 1
+                    ;;
+                esac
+                echo "pushed ${REGISTRY}/mykronos-frontend:${SHA} at ${DIGEST}"
                 echo 0 > built/verdict
       # [TheHub #61246] ERRORED, not FAILED, when kaniko above was killed for
       # memory and built nothing: the task then writes no built/verdict, so
