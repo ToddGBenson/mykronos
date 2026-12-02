@@ -1258,6 +1258,11 @@ try {
         if ($fastRunning -cne $Tag) {
             Invoke-FastSwitchBack -Reason "stamp" -Detail "the backend reports '$fastRunning', not $Tag"
         }
+        # Both containers: a frontend left on the old image is a half swap.
+        $frontendStamp = Get-ContainerStamp -Name "mykronos-frontend"
+        if ($frontendStamp -cne $Tag) {
+            Invoke-FastSwitchBack -Reason "stamp" -Detail "the frontend reports '$frontendStamp', not $Tag"
+        }
         $smoke = Test-DeploySmoke
         if (-not $smoke.Ok) { Invoke-FastSwitchBack -Reason "smoke" -Detail $smoke.Detail }
         $liveAt = Get-Date

@@ -296,9 +296,15 @@ function Test-DeploySmoke {
 }
 
 function Get-BackendStamp {
+    return (Get-ContainerStamp -Name 'mykronos-backend')
+}
+
+function Get-ContainerStamp {
+    # The MYKRONOS_BUILD_SHA a container's image carries, or $null.
+    param([Parameter(Mandatory = $true)][string]$Name)
     $found = $null
     try {
-        $lines = docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mykronos-backend 2>$null
+        $lines = docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $Name 2>$null
         if ($LASTEXITCODE -eq 0) {
             foreach ($l in @($lines)) { if ("$l" -match '^MYKRONOS_BUILD_SHA=(.*)$') { $found = $Matches[1].Trim() } }
         }
