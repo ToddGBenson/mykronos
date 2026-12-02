@@ -77,6 +77,24 @@
     -GateWaitMinutes (45 by default), and then refuses as NOT JUDGED, naming
     the nearest ancestor the gate did score.
 
+    THE FAST PATH (-Fast, TheHub #62424, FD-4 of epic 61328). The wait above
+    is for a verdict Concourse already computes after staging. With -Fast this
+    script reads it instead of waiting: promote's `deploy-verdict` step, which
+    runs only after oracle-gate passed, prints one DEPLOY VERDICT block naming
+    the backend and frontend digests, and DeployVerdict.ps1 accepts it only
+    when each digest is the one publish-backend or publish-frontend's kaniko
+    step printed for the commit. A missing verdict, one for another digest, or
+    a Concourse that cannot be read refuses before anything moves
+    (`digest_unverified`). The ratchet is still asked, once, without waiting
+    (D-183 unchanged). Then: the images are pulled BY DIGEST and their stamps
+    checked; the running images' ids are kept as the way back; compose up;
+    health; the stamp; a smoke of /healthz; and a 15-minute watch
+    (DeployWatch.ps1). A failure or breach anywhere after the swap switches
+    back to the previous images and exits non-zero, with an `event=switch_back`
+    line in the ledger. The Hub recorder and the release notes (TheHub
+    #61703) run only after the watch held. Without -Fast nothing here
+    changes: that is the way back.
+
     SCOPE. D-125 retired the GHCR `:latest`, which is what this script pulls by
     default. A SECOND promote exists in the Concourse `mykronos.yml` pipeline
     and still retags `:latest` on the LAN registry (192.168.0.14:5000). If you
@@ -137,6 +155,17 @@
 .PARAMETER ForceReason
     Why this refused or unjudged sha ships anyway. Recorded, not just printed.
 
+.PARAMETER Fast
+    Deploy the digests promote's stored verdict names, without waiting for
+    the gate, then watch 15 minutes and switch back on a breach (TheHub
+    #62424; see THE FAST PATH above). Opt-in. Needs the full 40-character
+    -Tag, and pulls from the LAN registry the pipeline pushes to
+    (localhost:5000 unless -Registry says otherwise); refuses with
+    -Restore, and refuses when the running
+    containers' images cannot be read (`no_way_back`), so a first deploy on
+    an empty host takes the path without -Fast. Watch-AutoDeploy.ps1 passes
+    it on its forward deploy.
+
 .PARAMETER MigrateFrom
     Copy an existing lake and operational database into the volume before
     starting. Do this once, on the first cutover from host processes: without
@@ -191,10 +220,15 @@ param(
     # ratchet; only that sha, read from the ledger. See .PARAMETER Restore.
     [switch]$Restore,
     [string]$MigrateFrom,
-    [switch]$NoStart
+    [switch]$NoStart,
+    # Deploy the digests the stored verdict names, no wait, a 15-minute watch
+    # and a switch-back (TheHub #62424). See .PARAMETER Fast.
+    [switch]$Fast
 )
 
 $ErrorActionPreference = "Stop"
+# [TheHub #62424] From here to compose up is what -Fast's DEPLOY-TIMING line reports.
+$calledAt = Get-Date
 $here = $PSScriptRoot
 # The repository the ratchet judges $Tag in (D-183). Not a parameter: this
 # script deploys MyKronos and nothing else, and for this platform's own
@@ -325,6 +359,17 @@ function Invoke-ReleaseNotes {
     } catch {
         Write-Host "Release notes were not written: $($_.Exception.Message). The deploy is fine." -ForegroundColor Yellow
     }
+}
+
+function Complete-ConfirmedDeploy {
+    # [TheHub #62424] What a fast deploy does once its 15-minute watch held:
+    # the Hub recorder, then the release notes (TheHub #61703), in the order
+    # the confirmed branch without -Fast runs them. Never before the watch: a
+    # deploy that is switched back shipped nothing. Never on a restore either:
+    # -Fast refuses -Restore before anything moves.
+    param([string]$Sha, [string]$PreviousSha)
+    Invoke-DeployRecorder -Sha $Sha -PreviousSha $PreviousSha
+    Invoke-ReleaseNotes -Sha $Sha -PreviousSha $PreviousSha -Answer $answer
 }
 
 # ---------------------------------------------------------------------------
@@ -672,6 +717,18 @@ if ($ForceReason -and $ForceReason.Trim().Length -lt 10) {
 if ($Restore -and $Force) {
     Stop-BeforeMove -Kind "usage" -Message "-Restore and -Force do not combine. A restore ships only the sha the last deploy replaced, without -Force; anything else is a normal deploy."
 }
+# [TheHub #62424] The fast path judges one commit's digests; a restore never
+# waits on a verdict, and a prefix can name two commits.
+if ($Fast -and $Restore) {
+    Stop-BeforeMove -Kind "usage" -Message "-Fast and -Restore do not combine. A restore ships the sha the ledger recorded, without a verdict; -Fast is for a forward deploy."
+}
+if ($Fast -and $Tag -cnotmatch '^[0-9a-f]{40}$') {
+    Stop-BeforeMove -Kind "usage" -Message "-Fast needs the full 40-character lowercase commit sha the stored verdict names, not '$Tag'."
+}
+# The verdict names the digests the pipeline pushed to the LAN registry; GHCR's
+# images are other builds with other digests. Pulled by digest, the registry
+# decides availability, not content.
+if ($Fast -and -not $PSBoundParameters.ContainsKey("Registry")) { $Registry = "localhost:5000" }
 if ($ForceReason -and -not $Force) {
     Write-Host "-ForceReason was given without -Force; it will only be recorded if the gate actually refuses." -ForegroundColor DarkGray
 }
@@ -697,6 +754,46 @@ if ($previousSha -notmatch '^[0-9a-f]{7,40}$') { $previousSha = $null }
 # Repeated as the very last line of the run. The banner below scrolls away
 # behind a pull, a health wait and a briefing; this does not.
 $riskSummary = ""
+
+# [TheHub #62424] THE STORED VERDICT, read before the ratchet and before
+# anything moves. Only `clean` proceeds: a missing verdict, one that names
+# another digest, one Concourse is still computing, or a Concourse that
+# cannot be read all refuse here, and nothing waits. Then the way back: the
+# image ids the running containers use, kept for the switch-back. Without
+# them, or without the running stamp to confirm a switch-back by, a fast
+# deploy could not undo itself, so it does not start.
+$fastVerdict = $null
+$switchBack = $null
+if ($Fast) {
+    . (Join-Path $here "DeployVerdict.ps1")
+    . (Join-Path $here "DeployWatch.ps1")
+    $fastVerdict = Get-DeployVerdict -Sha $Tag
+    if ($fastVerdict.State -ne "clean") {
+        Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "digest_unverified"; path = "fast";
+            verdict_state = $fastVerdict.State; verdict_kind = $fastVerdict.Kind; reason = $fastVerdict.Detail;
+            deployed = $previousSha } | Out-Null
+        Stop-BeforeMove -Kind "digest_unverified" -Message ((@(
+                    "NO STORED VERDICT - $($fastVerdict.State)/$($fastVerdict.Kind) for $Tag.",
+                    $fastVerdict.Detail,
+                    "",
+                    "-Fast deploys only the digests promote's deploy-verdict step named and CI's kaniko steps pushed.",
+                    "Nothing has been pulled. Wait for promote (pending), or deploy without -Fast to wait for the gate."
+                )) -join [Environment]::NewLine)
+    }
+    Write-Host "Deploy verdict: green for $Tag from $($fastVerdict.Build): backend $($fastVerdict.Backend), frontend $($fastVerdict.Frontend)." -ForegroundColor DarkGray
+    $switchBack = Get-SwitchBackImage
+    if (-not $switchBack -or -not $previousSha) {
+        $why = $(if (-not $switchBack) { "the running containers' image ids could not be read" } else { "the running backend reports no build sha to confirm a switch-back by" })
+        Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "no_way_back"; path = "fast";
+            reason = $why; deployed = $previousSha } | Out-Null
+        Stop-BeforeMove -Kind "no_way_back" -Message ("-Fast keeps the running images as its way back, and $why. " +
+            "Nothing has been pulled. Deploy without -Fast (a first deploy on an empty host), or fix the stack first.")
+    }
+    if ($PSBoundParameters.ContainsKey("GateWaitMinutes") -and $GateWaitMinutes -gt 0) {
+        Write-Host "-GateWaitMinutes $GateWaitMinutes is not a wait with -Fast: the verdict was stored after staging, and the ratchet is asked once." -ForegroundColor DarkGray
+    }
+    $GateWaitMinutes = 0
+}
 
 if ($Restore) {
     # D-183, operator decision 2026-11-15: "Allow restore of the prior sha".
@@ -934,12 +1031,59 @@ if (-not $Restore) {
     } else {
         $deployingMac = Get-LedgerMac -Key $riskToken -Text (Get-DeployingMacText -DeployTag $Tag -Previous ([string]$previousSha) -Nonce $deployingNonce)
     }
-    $recorded = Write-RiskLedger @{ event = "deploying"; tag = $Tag; previous = $previousSha;
+    $deployingEntry = @{ event = "deploying"; tag = $Tag; previous = $previousSha;
         nonce = $deployingNonce; mac = $deployingMac }
+    if ($Fast) {
+        # [TheHub #62424] What the fast path ships and what it would switch
+        # back to. Not under the MAC: -Restore reads tag and previous only.
+        $deployingEntry["path"] = "fast"
+        $deployingEntry["backend_digest"] = $fastVerdict.Backend
+        $deployingEntry["frontend_digest"] = $fastVerdict.Frontend
+        $deployingEntry["verdict_build"] = $fastVerdict.Build
+        $deployingEntry["switch_back_backend"] = $switchBack.Backend
+        $deployingEntry["switch_back_frontend"] = $switchBack.Frontend
+    }
+    $recorded = Write-RiskLedger $deployingEntry
     if (-not $recorded) {
         Stop-BeforeMove -Kind "deploy_unrecorded" -Message "The deploy could not record what it replaces, so it could not be restored if it fails. Fix $riskLedger and re-run."
     }
 }
+
+if ($Fast) {
+    # [TheHub #62424] By digest: content-addressed, so what is pulled is what
+    # CI pushed and the verdict named, whatever the tag points at now. Both
+    # are pulled and their stamps checked before anything is re-tagged, so a
+    # failure leaves even the local pointers where they were.
+    $fastImages = [ordered]@{ "mykronos-backend" = $fastVerdict.Backend; "mykronos-frontend" = $fastVerdict.Frontend }
+    Write-Host "Pulling the images the verdict names from $Registry by digest..." -ForegroundColor Cyan
+    foreach ($name in $fastImages.Keys) {
+        docker pull "$Registry/$name@$($fastImages[$name])"
+        if ($LASTEXITCODE -ne 0) {
+            Stop-BeforeMove -Kind "pull_failed" -Message ("Could not pull $Registry/$name@$($fastImages[$name]). " +
+                "The verdict names the digest the pipeline pushed to the LAN registry; is -Registry localhost:5000?")
+        }
+    }
+    foreach ($name in $fastImages.Keys) {
+        $stamp = $null
+        $envLines = docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$Registry/$name@$($fastImages[$name])" 2>$null
+        foreach ($line in @($envLines)) { if ("$line" -match '^MYKRONOS_BUILD_SHA=(.*)$') { $stamp = $Matches[1].Trim() } }
+        if ($stamp -cne $Tag) {
+            Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "image_mismatch"; path = "fast";
+                image = "$name@$($fastImages[$name])"; stamp = $stamp; deployed = $previousSha } | Out-Null
+            Stop-BeforeMove -Kind "image_mismatch" -Message ("$name@$($fastImages[$name]) carries MYKRONOS_BUILD_SHA " +
+                "'$stamp', not $Tag. Nothing running was changed.")
+        }
+    }
+    foreach ($name in $fastImages.Keys) {
+        $ref = "$Registry/$name@$($fastImages[$name])"
+        # The way back, by id, so nothing prunes it while the watch runs.
+        $previousImage = $(if ($name -eq "mykronos-backend") { $switchBack.Backend } else { $switchBack.Frontend })
+        docker tag $previousImage "$name`:switch-back"
+        # compose runs `:latest`; the watcher's rollback supply looks for the sha's tag.
+        docker tag $ref "$name`:latest"
+        docker tag $ref "$Registry/$name`:$Tag"
+    }
+} else {
 
 Write-Host "Pulling images from $Registry at tag $Tag..." -ForegroundColor Cyan
 # [TheHub #61644] Both are pulled before either is retagged, so a failed pull
@@ -975,6 +1119,8 @@ foreach ($name in @("mykronos-backend", "mykronos-frontend")) {
     # this works without touching the compose file or the env file.
     docker tag "$Registry/$name`:$Tag" "$name`:latest"
 }
+
+}  # end of: the pull by tag, without -Fast
 
 # The App private key stays on the host and is bind-mounted read-only. Spec 12
 # section 2 keeps it out of repositories and out of image layers, and an image
@@ -1097,6 +1243,96 @@ if ($slackResolved.Count -eq $slackFromVault.Count) {
     Write-Host "Slack: $missing not readable from Vault; backend/.env decides, and is normally empty." -ForegroundColor Yellow
     Write-Host "  Is Vault sealed? ..\concourse\vault-unseal.ps1" -ForegroundColor DarkGray
 }
+
+# [TheHub #62424] THE FAST SWAP. Its own block, ending in `return`, so the path
+# without -Fast below reads exactly as it did. Everything from compose up on
+# either holds for the 15-minute watch or switches back to the images that ran
+# before (their ids, read before the pull) and exits non-zero. The Slack names
+# stay in this process's environment until the end, so a switch-back's compose
+# up hands the restored backend the same notifier.
+if ($Fast) {
+Push-Location $here
+try {
+    $script:fastSettled = $false
+    function Invoke-FastSwitchBack {
+        param([string]$Reason, [string]$Detail)
+        $script:fastSettled = $true
+        Write-Host "BREACH ($Reason): $Detail" -ForegroundColor Red
+        Write-Host "Switching back to $(Format-Short $previousSha), the images that ran before..." -ForegroundColor Yellow
+        $back = Invoke-DeploySwitchBack -BackendImage $switchBack.Backend -FrontendImage $switchBack.Frontend `
+            -PreviousSha $previousSha -EnvFile $backendEnv -ComposeDir $here
+        Write-RiskLedger @{ event = "switch_back"; tag = $Tag; path = "fast"; reason = $Reason; detail = $Detail;
+            restored = $previousSha; ok = $back.Ok; result = $back.Detail } | Out-Null
+        Write-RiskSummaryLine
+        if ($back.Ok) {
+            throw ("SWITCHED BACK to $(Format-Short $previousSha) after $Reason ($Detail). $Tag is not running; " +
+                "$($back.Detail). The deploy-risk-log.jsonl line says why.")
+        }
+        throw ("SWITCH-BACK FAILED after $Reason ($Detail): $($back.Detail). Restore by hand: " +
+            ".\deploy.ps1 -Tag $previousSha -Registry $Registry -Restore")
+    }
+
+    $swapAt = Get-Date
+    $toSwap = [int][math]::Floor(($swapAt - $calledAt).TotalSeconds)
+    Write-Host "DEPLOY-TIMING to_swap_s=$toSwap (from the call to compose up; nothing waited for the gate)" -ForegroundColor Cyan
+    # Anything that goes wrong from compose up to the end of the watch, a
+    # throw included, switches back: an error is not a watch that held.
+    try {
+        docker compose --env-file $backendEnv up -d
+        if ($LASTEXITCODE -ne 0) { Invoke-FastSwitchBack -Reason "compose" -Detail "docker compose up exited $LASTEXITCODE" }
+
+        Write-Host "`nWaiting for both containers to report healthy..." -ForegroundColor Cyan
+        $health = Wait-DeployHealthy
+        Write-Host "  $($health.Detail)"
+        if (-not $health.Ok) { Invoke-FastSwitchBack -Reason "health" -Detail $health.Detail }
+        $fastRunning = Get-RunningBuildSha
+        if ($fastRunning -cne $Tag) {
+            Invoke-FastSwitchBack -Reason "stamp" -Detail "the backend reports '$fastRunning', not $Tag"
+        }
+        # Both containers: a frontend left on the old image is a half swap.
+        $frontendStamp = Get-ContainerStamp -Name "mykronos-frontend"
+        if ($frontendStamp -cne $Tag) {
+            Invoke-FastSwitchBack -Reason "stamp" -Detail "the frontend reports '$frontendStamp', not $Tag"
+        }
+        $smoke = Test-DeploySmoke
+        if (-not $smoke.Ok) { Invoke-FastSwitchBack -Reason "smoke" -Detail $smoke.Detail }
+        $liveAt = Get-Date
+        $live = [int][math]::Floor(($liveAt - $swapAt).TotalSeconds)
+        Write-Host "DEPLOY-TIMING live_s=$live (compose up to healthy, stamped and smoked)" -ForegroundColor Cyan
+        Write-Host "Confirmed by stamp and smoke: the backend is running $Tag ($($smoke.Detail))." -ForegroundColor Green
+
+        $watch = Invoke-DeployWatch -Sha $Tag -Since $liveAt
+        if ($watch.Verdict -eq "superseded") {
+            $script:fastSettled = $true
+            Write-RiskLedger @{ event = "superseded"; tag = $Tag; path = "fast"; detail = $watch.Detail } | Out-Null
+            throw "WATCH SUPERSEDED: $($watch.Detail). Another deploy replaced $Tag during its watch; nothing was switched back or recorded."
+        }
+        if ($watch.Verdict -ne "held") { Invoke-FastSwitchBack -Reason $watch.Reason -Detail $watch.Detail }
+    } catch {
+        if ($script:fastSettled) { throw }
+        Invoke-FastSwitchBack -Reason "error" -Detail $_.Exception.Message
+    }
+
+    Write-RiskLedger @{ event = "confirmed"; tag = $Tag; path = "fast"; previous = $previousSha;
+        samples = $watch.Samples; to_swap_s = $toSwap; live_s = $live } | Out-Null
+    Write-Host "WATCH HELD: $Tag ran for the watch with no breach ($($watch.Detail))." -ForegroundColor Green
+    Complete-ConfirmedDeploy -Sha $Tag -PreviousSha $previousSha
+    Write-Host "Deployed $Tag by digest. http://127.0.0.1:3100 and http://127.0.0.1:8100" -ForegroundColor Green
+
+    # The briefing, as below, and never fatal.
+    Write-Host ""
+    docker exec mykronos-backend mykronos briefing
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "The briefing did not run. The deploy itself is fine; run 'docker exec mykronos-backend mykronos briefing' to see why." -ForegroundColor Yellow
+    }
+    Write-Host ""
+    Write-RiskSummaryLine
+} finally {
+    foreach ($name in $slackResolved) { Remove-Item -Path "env:$name" -ErrorAction SilentlyContinue }
+    Pop-Location
+}
+return
+}  # end of: the fast swap
 
 Push-Location $here
 try {

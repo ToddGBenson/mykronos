@@ -186,16 +186,28 @@ class TestTheRoutes:
 
 class TestDeployAsksOnlyAfterAConfirmedDeploy:
     def test_one_call_on_the_confirmed_branch_and_never_on_a_restore(self) -> None:
+        """One call per path. TheHub #62424 added -Fast, whose confirmed
+        branch is the 15-minute watch holding: it asks from
+        Complete-ConfirmedDeploy, and -Fast refuses -Restore before anything
+        moves. test_deploy_fast_path.py runs that path end to end."""
         from pathlib import Path
 
         text = (Path(__file__).resolve().parents[2] / "deploy" / "mykronos" / "deploy.ps1"
                 ).read_text(encoding="utf-8")
         calls = [line.strip() for line in text.splitlines()
                  if "Invoke-ReleaseNotes " in line and "function" not in line]
-        assert calls == [
-            "if (-not $Restore) { Invoke-ReleaseNotes -Sha $running -PreviousSha $previousSha "
-            "-Answer $answer }"
-        ]
+        fast = "Invoke-ReleaseNotes -Sha $Sha -PreviousSha $PreviousSha -Answer $answer"
+        waiting = ("if (-not $Restore) { Invoke-ReleaseNotes -Sha $running "
+                   "-PreviousSha $previousSha -Answer $answer }")
+        assert calls == [fast, waiting]
         confirmed = text.index('Write-Host "Confirmed: the backend is running $Tag."')
         mismatch = text.index('Write-Host "MISMATCH: asked for $Tag')
-        assert confirmed < text.index(calls[0]) < mismatch
+        assert confirmed < text.index(waiting) < mismatch
+
+        helper = text.index("function Complete-ConfirmedDeploy {")
+        assert helper < text.index(fast) < text.index("\n}", helper)
+        completes = [line.strip() for line in text.splitlines()
+                     if "Complete-ConfirmedDeploy " in line and "function" not in line]
+        assert completes == ["Complete-ConfirmedDeploy -Sha $Tag -PreviousSha $previousSha"]
+        assert text.index('Write-Host "WATCH HELD: ') < text.index(completes[0])
+        assert "if ($Fast -and $Restore) {" in text

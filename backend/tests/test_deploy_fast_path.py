@@ -1,0 +1,568 @@
+"""deploy.ps1 -Fast: a stored verdict for the digest, no wait, a 15-minute
+watch and an automatic switch-back (TheHub #62424, FD-4 of epic 61328).
+
+Acceptance criteria this file carries:
+
+1. With a stored green verdict the swap starts at once: nothing waits for the
+   risk gate, the images are pulled by the digests the verdict names, and the
+   run prints how long it took to reach the swap.
+2. A missing verdict, or one for another digest, refuses with production
+   unchanged: no pull, no re-tag, no compose, and the ratchet is not asked.
+3. A breach during the watch switches back to the images that ran before.
+
+The whole of `deploy.ps1` runs here, as test_deploy_ratchet_ps1.py runs it:
+copied into a scratch tree with `docker`, `Invoke-RestMethod`,
+`Invoke-WebRequest` and `Start-Sleep` shadowed. Concourse is the one seam that
+is a file: the tree's `ConcourseRead.ps1` is replaced by a stand-in that
+serves a fixture world, so the real reader (`DeployVerdict.ps1`) classifies
+it. The `docker` stand-in keeps the state a real host would: which image
+`:latest` points at, what `compose up` therefore runs, and every call made.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = ROOT / "deploy" / "mykronos"
+SHA = "fcdfff150ad0ad8dd16d43be60b70a04982fab3c"
+RUNNING = "0e9a8886" + "0" * 32
+BACK = "sha256:" + "b" * 64
+FRONT = "sha256:" + "f" * 64
+HAND = "sha256:" + "e" * 64
+PREV_BACK = "sha256:" + "1" * 64
+PREV_FRONT = "sha256:" + "2" * 64
+RULE = "=" * 50
+API = "/api/v1/teams/main/pipelines/mykronos/resources/source/versions"
+
+pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not on PATH")
+
+
+def ratchet(allow: bool, *codes: str) -> dict[str, Any]:
+    return {
+        "repo_full_name": "ToddGBenson/mykronos", "commit_sha": SHA, "deployed_sha": RUNNING,
+        "verdict": "allow" if allow else "refuse", "allow": allow,
+        "reasons": [{"code": c, "message": f"because {c}"} for c in codes],
+        "candidate_score": 40.0, "baseline_score": 41.0, "tolerance": 0.5, "accepted_creep": 0,
+        "no_go_threshold": 70.0, "policy_version": "1.19", "direction": "forward",
+        "range_commits": [SHA], "introduced": {}, "fixed": {}, "introduced_blocking_ids": [],
+        "candidate_decision": {"decision_id": "dec-1"}, "latch": {"latched": False},
+    }
+
+
+ALLOW = ratchet(True, "not_raised")
+
+
+def events(*logs: tuple[str, str]) -> str:
+    lines = ['data: {"data":{"status":"started","time":1},"event":"status","version":"1.0"}']
+    for origin, text in logs:
+        ev = {"data": {"time": 1, "origin": {"id": origin, "source": "stdout"}, "payload": text},
+              "event": "log", "version": "5.1"}
+        lines += ["event: event", "data: " + json.dumps(ev), ""]
+    return "\n".join(lines + ["event: end", "data: ", ""])
+
+
+def plan(prefix: str, *steps: str) -> dict[str, Any]:
+    return {"schema": "exec.v2", "plan": {"id": f"{prefix}-root", "do": [
+        {"id": f"{prefix}-{s}", "task": {"name": s}} for s in steps]}}
+
+
+def block(**change: Any) -> str:
+    b: dict[str, Any] = {"schema": 1, "repo": "ToddGBenson/mykronos", "sha": SHA,
+                         "backend": BACK, "frontend": FRONT, "verdict": "green"}
+    b.update(change)
+    return f"{RULE}\nDEPLOY VERDICT: {json.dumps(b, separators=(',', ':'))}\n{RULE}\n"
+
+
+def world(
+    *, promote: bool = True, backend_pushed: str = BACK, verdict_block: str | None = None,
+    down: bool = False, judged_ago: float = 120, oracle_after: str | None = None,
+    promote_rerun: bool = False,
+) -> dict[str, Any]:
+    """What Concourse would answer about SHA: the two publish builds whose
+    kaniko steps pushed the digests, the oracle-gate build that judged the
+    commit `judged_ago` seconds ago, and the green promote that followed it.
+
+    `oracle_after` adds a newer oracle-gate build, with that status, after
+    promote. `promote_rerun` re-runs promote a minute ago, on the same
+    judgement."""
+    now = time.time()
+
+    def build(
+        id_: int, name: str, job: str, ended: float, status: str = "succeeded",
+    ) -> dict[str, Any]:
+        return {"id": id_, "name": name, "job_name": job, "status": status, "end_time": ended}
+
+    judged = now - judged_ago
+    builds = [
+        build(10, "312", "publish-backend", judged - 1680),
+        build(11, "315", "publish-frontend", judged - 1580),
+        build(20, "297", "oracle-gate", judged),
+    ]
+    if promote:
+        builds.append(build(30, "228", "promote", judged + 60))
+    if oracle_after is not None:
+        builds.append(build(40, "298", "oracle-gate", now - 30, status=oracle_after))
+    if promote_rerun:
+        builds.append(build(50, "229", "promote", now - 60))
+    the_block = verdict_block if verdict_block is not None else block()
+    pushed = "pushed 192.168.0.14:5000/mykronos-{} at {}\n"
+    return {
+        "down": down,
+        "json": {
+            f"{API}?filter=ref:{SHA}": [{"id": 7, "version": {"ref": SHA}}],
+            f"{API}/7/input_to": builds,
+            "/api/v1/builds/10/plan": plan("pb", "resolve-sha", "kaniko"),
+            "/api/v1/builds/11/plan": plan("pf", "resolve-sha", "kaniko"),
+            "/api/v1/builds/30/plan": plan("pr", "resolve-sha", "promote-tags", "deploy-verdict"),
+            "/api/v1/builds/50/plan": plan("pr2", "resolve-sha", "promote-tags", "deploy-verdict"),
+        },
+        "events": {
+            "/api/v1/builds/10/events": events(
+                ("pb-kaniko", pushed.format(f"backend:{SHA}", backend_pushed))),
+            "/api/v1/builds/11/events": events(
+                ("pf-kaniko", pushed.format(f"frontend:{SHA}", FRONT))),
+            "/api/v1/builds/30/events": events(
+                ("pr-promote-tags", "Promoting\n"), ("pr-deploy-verdict", the_block)),
+            "/api/v1/builds/50/events": events(
+                ("pr2-promote-tags", "Promoting\n"), ("pr2-deploy-verdict", the_block)),
+        },
+    }
+
+
+STUB_CONCOURSE = r"""
+# Test stand-in for ConcourseRead.ps1: serves the fixture world, records reads.
+$script:ConcourseReadBase = 'http://127.0.0.1:8080'
+$script:StubWorld = Get-Content -Raw -LiteralPath '{world}' | ConvertFrom-Json
+$script:StubDown = 'No connection could be made because the target machine actively refused it.'
+function Read-ConcourseJson {
+    param([string]$Path, [int]$TimeoutSec = 30)
+    Add-Content -LiteralPath '{reads}' -Value $Path
+    if ($script:StubWorld.down) { throw $script:StubDown }
+    $hit = $script:StubWorld.json.PSObject.Properties[$Path]
+    if (-not $hit) { throw "404 Not Found: $Path" }
+    return $hit.Value
+}
+function Read-ConcourseEvents {
+    param([string]$Path, [int]$TimeoutSec = 30)
+    Add-Content -LiteralPath '{reads}' -Value $Path
+    if ($script:StubWorld.down) { throw $script:StubDown }
+    $hit = $script:StubWorld.events.PSObject.Properties[$Path]
+    if (-not $hit) { throw "404 Not Found: $Path" }
+    return [string]$hit.Value
+}
+"""
+
+
+def deploy(
+    tmp_path: Path, w: dict[str, Any], *extra: str, fast: bool = True, start: bool = True,
+    answers: list[Any] | None = None, tag: str = SHA, pulled_stamp: str = SHA,
+    breach_at: int = 0, fail_health: bool = False, healthz_down: bool = False,
+    no_way_back: bool = False, access_lines: list[str] | None = None,
+    sleep_throws: bool = False, frontend_lags: bool = False,
+    frontend_stays_new: bool = False, registry: str | None = "localhost:5000",
+) -> dict[str, Any]:
+    """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
+    docker calls, the Concourse reads and the ratchet URLs asked.
+
+    `breach_at` makes the watch's Nth sample of the NEW backend unhealthy.
+    `fail_health` keeps the new backend unhealthy from the start.
+    `healthz_down` makes the host's GET /healthz fail while the new sha runs.
+    `sleep_throws` makes the watch itself throw a few samples in.
+    `frontend_lags` keeps the frontend container on the previous image.
+    `frontend_stays_new` keeps the frontend on the NEW image once the swap
+    ran: a switch-back that brings the backend back alone.
+    """
+    tree = tmp_path / "tree"
+    mk = tree / "deploy" / "mykronos"
+    mk.mkdir(parents=True, exist_ok=True)
+    (tree / "backend").mkdir(exist_ok=True)
+    for name in ("deploy.ps1", "DeployLock.ps1", "DeployVerdict.ps1", "DeployWatch.ps1"):
+        shutil.copy(HERE / name, mk / name)
+    world_path = tmp_path / "world.json"
+    world_path.write_text(json.dumps(w), encoding="utf-8")
+    reads = tmp_path / "reads.txt"
+    reads.unlink(missing_ok=True)
+    (mk / "ConcourseRead.ps1").write_text(
+        STUB_CONCOURSE.replace("{world}", str(world_path)).replace("{reads}", str(reads)),
+        encoding="utf-8",
+    )
+    (tree / "backend" / ".env").write_text("MYKRONOS_VIEWER_TOKEN=t\n", encoding="utf-8")
+    answers_path = tmp_path / "answers.json"
+    answers_path.write_text(json.dumps(answers or [ALLOW]), encoding="utf-8")
+    access_path = tmp_path / "access.json"
+    access_path.write_text(json.dumps(access_lines or []), encoding="utf-8")
+    calls = tmp_path / "docker-calls.txt"
+    calls.unlink(missing_ok=True)
+    asked = tmp_path / "asked.txt"
+    asked.unlink(missing_ok=True)
+    notes = tmp_path / "release-notes.txt"
+    notes.unlink(missing_ok=True)
+    args = " ".join(f"'{a}'" if " " in a else a for a in extra)
+    flags = ("-Fast " if fast else "") + ("" if start else "-NoStart ")
+    flags += f"-Registry {registry} " if registry else ""
+    ps_bool = {True: "$true", False: "$false"}
+    program = f"""
+$env:MYKRONOS_DEPLOY_LOCK_DIR = '{tmp_path / "deploy.lock"}'
+$global:Answers = @(Get-Content -Raw '{answers_path}' | ConvertFrom-Json)
+$global:Asked = 0
+$global:Access = @(Get-Content -Raw '{access_path}' | ConvertFrom-Json)
+$global:Current = '{RUNNING}'
+$global:Next = '{RUNNING}'
+$global:Samples = 0
+$global:Composes = 0
+function Invoke-RestMethod {{
+  param([string]$Uri, [string]$Method, $Headers, $Body, $ContentType, $TimeoutSec)
+  if ($Uri -like '*/api/releases') {{
+    # #1236's Invoke-ReleaseNotes, once merged, posts here instead of the stub below.
+    $made = $Body | ConvertFrom-Json
+    Add-Content -Path '{notes}' -Value "$($made.sha) $($made.previous_sha)"
+    return [pscustomobject]@{{ pull_requests = @() }}
+  }}
+  if ($Uri -notlike '*deploy-gate*') {{ return [pscustomobject]@{{ found = $false }} }}
+  Add-Content -Path '{asked}' -Value $Uri
+  $i = [Math]::Min($global:Asked, $global:Answers.Count - 1)
+  $global:Asked++
+  return $global:Answers[$i]
+}}
+function Invoke-WebRequest {{
+  param([string]$Uri, [switch]$UseBasicParsing, $TimeoutSec, $Method, $Headers)
+  if ({ps_bool[healthz_down]} -and $global:Current -eq '{SHA}') {{
+    throw 'The operation has timed out.'
+  }}
+  return [pscustomobject]@{{ StatusCode = 200 }}
+}}
+function Invoke-ReleaseNotes {{
+  # Stands in for #1236's function until it merges: the fast path calls it
+  # when it exists, and deploy.ps1's own definition then shadows this one.
+  param([string]$Sha, [string]$PreviousSha, $Answer)
+  Add-Content -Path '{notes}' -Value "$Sha $PreviousSha"
+}}
+function docker {{
+  $a = $args -join ' '
+  Add-Content -Path '{calls}' -Value $a
+  $global:LASTEXITCODE = 0
+  if ($a -like 'inspect -f {{{{.Image}}}} mykronos-backend') {{
+    if ({ps_bool[no_way_back]}) {{ $global:LASTEXITCODE = 1; return }}
+    return '{PREV_BACK}'
+  }}
+  if ($a -like 'inspect -f {{{{.Image}}}} mykronos-frontend') {{
+    if ({ps_bool[no_way_back]}) {{ $global:LASTEXITCODE = 1; return }}
+    if ({ps_bool[frontend_stays_new]} -and $global:Composes -ge 1) {{ return '{FRONT}' }}
+    return '{PREV_FRONT}'
+  }}
+  if ($a -like 'image inspect *') {{
+    return @('PATH=/usr/bin', 'MYKRONOS_BUILD_SHA={pulled_stamp}')
+  }}
+  if ($a -like 'tag * mykronos-backend:latest') {{
+    if ($args[1] -like '*@sha256:*') {{ $global:Next = '{tag}' }}
+    elseif ($args[1] -eq '{PREV_BACK}') {{ $global:Next = '{RUNNING}' }}
+    return
+  }}
+  if ($a -like 'compose *up -d*') {{
+    $global:Current = $global:Next; $global:Samples = 0; $global:Composes++; return
+  }}
+  if ($a -like 'inspect -f *RestartCount*') {{
+    $health = 'healthy'
+    if ($global:Current -eq '{SHA}') {{
+      $global:Samples++
+      if ({breach_at} -gt 0 -and $global:Samples -ge {breach_at}) {{ $health = 'unhealthy' }}
+    }}
+    return "running|$health|0|false"
+  }}
+  if ($a -like '*Health.Status*') {{
+    if ({ps_bool[fail_health]} -and $global:Current -eq '{SHA}') {{ return 'unhealthy' }}
+    return 'healthy'
+  }}
+  if ($a -like '*State.Status*') {{ return 'running' }}
+  if ({ps_bool[frontend_lags]} -and $a -like 'inspect *Config.Env* mykronos-frontend') {{
+    return 'MYKRONOS_BUILD_SHA={RUNNING}'
+  }}
+  if ({ps_bool[frontend_stays_new]} -and $global:Composes -ge 1 -and
+      $a -like 'inspect *Config.Env* mykronos-frontend') {{
+    return 'MYKRONOS_BUILD_SHA={SHA}'
+  }}
+  if ($a -like 'inspect *Config.Env*') {{ return "MYKRONOS_BUILD_SHA=$global:Current" }}
+  if ($a -like 'logs *') {{ return $global:Access }}
+  if ($a -like 'exec *') {{ return 'briefing' }}
+}}
+function git {{ $global:LASTEXITCODE = 1 }}
+function Start-Sleep {{
+  if ({ps_bool[sleep_throws]} -and $global:Current -eq '{SHA}' -and $global:Samples -ge 4) {{
+    throw 'simulated: the watch itself failed'
+  }}
+}}
+try {{
+  & '{mk / "deploy.ps1"}' -Tag {tag} {flags}{args} *>&1 |
+    ForEach-Object {{ "$_" }}
+  "EXIT-STAMP $global:Current"
+  exit 0
+}} catch {{
+  "THROWN: $($_.Exception.Message)"
+  "EXIT-STAMP $global:Current"
+  exit 3
+}}
+"""
+    out = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", program],
+        capture_output=True, text=True, encoding="utf-8", timeout=240,
+    )
+    ledger_path = mk / "deploy-risk-log.jsonl"
+    ledger_text = ledger_path.read_text(encoding="utf-8") if ledger_path.is_file() else ""
+    ledger = [json.loads(line) for line in ledger_text.splitlines() if line.strip()]
+
+    def lines(p: Path) -> list[str]:
+        return p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+
+    output = out.stdout + out.stderr
+    stamp = [ln.split(" ", 1)[1] for ln in output.splitlines() if ln.startswith("EXIT-STAMP ")]
+    return {
+        "code": out.returncode, "output": output, "ledger": ledger, "docker": lines(calls),
+        "reads": lines(reads), "asked": lines(asked), "notes": lines(notes),
+        "running_after": stamp[-1] if stamp else None,
+    }
+
+
+def moved(docker_calls: list[str]) -> list[str]:
+    """The calls that change the host: a pull, a re-tag, compose, a start."""
+    return [c for c in docker_calls if c.split(" ", 1)[0] in {"pull", "tag", "compose", "start"}]
+
+
+class TestTheWaitingPathIsUnchanged:
+    def test_without_fast_nothing_reads_concourse_and_pulls_by_tag(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), fast=False, start=False)
+
+        assert r["code"] == 0, r["output"]
+        assert r["reads"] == []
+        assert f"pull localhost:5000/mykronos-backend:{SHA}" in r["docker"]
+        assert not any("@sha256:" in c for c in r["docker"])
+
+
+class TestAMissingOrOtherVerdictChangesNothing:
+    """Acceptance criterion 2."""
+
+    @pytest.mark.parametrize(
+        ("w", "kind"),
+        [
+            (world(promote=False), "missing"),
+            (world(backend_pushed=HAND), "not-built-by-ci"),
+            (world(verdict_block=block(backend=HAND)), "not-built-by-ci"),
+            (world(verdict_block=block(sha="11c9b4a4" + "b" * 32)), "inconsistent"),
+            (world(verdict_block="no block at all\n"), "missing"),
+            (world(down=True), "unreadable"),
+            # Review B2: the age and the green are the judgement's, not promote's.
+            (world(oracle_after="failed"), "not-judged"),
+            (world(judged_ago=25 * 3600, promote_rerun=True), "stale"),
+        ],
+        ids=["no-promote", "publish-pushed-another-digest", "verdict-names-another-digest",
+             "verdict-for-another-commit", "no-block", "concourse-down",
+             "judgement-went-red-after-promote", "promote-rerun-on-a-day-old-judgement"],
+    )
+    def test_it_refuses_before_anything_moves(
+        self, tmp_path: Path, w: dict[str, Any], kind: str,
+    ) -> None:
+        r = deploy(tmp_path, w)
+
+        assert r["code"] == 3, r["output"]
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=digest_unverified" in r["output"]
+        assert kind in r["output"]
+        assert moved(r["docker"]) == [], r["docker"]
+        assert r["asked"] == [], "the ratchet is not asked about a digest nothing vouched for"
+        assert r["running_after"] == RUNNING
+        refused = [e for e in r["ledger"] if e.get("event") == "refused"]
+        assert [(e["kind"], e["verdict_kind"]) for e in refused] == [("digest_unverified", kind)]
+        assert not [e for e in r["ledger"] if e.get("event") == "deploying"]
+
+    def test_a_short_tag_is_refused_with_fast(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), tag=SHA[:12])
+
+        assert r["code"] == 3, r["output"]
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=usage" in r["output"]
+        assert "40-character" in r["output"]
+        assert r["reads"] == [] and moved(r["docker"]) == []
+
+    def test_fast_and_restore_do_not_combine(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), "-Restore")
+
+        assert r["code"] == 3, r["output"]
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=usage" in r["output"]
+        assert moved(r["docker"]) == []
+
+    def test_no_way_back_refuses_before_the_pull(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), no_way_back=True)
+
+        assert r["code"] == 3, r["output"]
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=no_way_back" in r["output"]
+        assert moved(r["docker"]) == []
+        assert r["running_after"] == RUNNING
+
+    def test_a_pulled_image_that_is_not_the_commit_is_never_tagged(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), pulled_stamp="11c9b4a4" + "b" * 32)
+
+        assert r["code"] == 3, r["output"]
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=image_mismatch" in r["output"]
+        assert [c.split(" ", 1)[0] for c in moved(r["docker"])] == ["pull", "pull"]
+        assert r["running_after"] == RUNNING
+
+    def test_the_ratchet_still_decides_and_is_not_waited_for(self, tmp_path: Path) -> None:
+        """D-183 stands: a refusal stops it, and -GateWaitMinutes is not a wait here."""
+        no_decision = ratchet(False, "no_decision")
+        r = deploy(tmp_path, world(), "-GateWaitMinutes", "45", answers=[no_decision, ALLOW])
+
+        assert r["code"] == 3, r["output"]
+        assert len(r["asked"]) == 1, r["asked"]
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=risk_not_judged" in r["output"]
+        assert moved(r["docker"]) == []
+
+
+class TestAGreenVerdictSwapsAtOnceAndWatches:
+    """Acceptance criterion 1, and the watch that follows it."""
+
+    def test_it_pulls_the_digests_swaps_and_holds_the_watch(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world())
+
+        assert r["code"] == 0, r["output"]
+        out = r["output"]
+        assert f"pull localhost:5000/mykronos-backend@{BACK}" in r["docker"]
+        assert f"pull localhost:5000/mykronos-frontend@{FRONT}" in r["docker"]
+        assert not any(c.startswith("pull ") and "@sha256:" not in c for c in r["docker"])
+        pulled = f"localhost:5000/mykronos-backend@{BACK}"
+        assert f"tag {pulled} mykronos-backend:latest" in r["docker"]
+        # The watcher's rollback-supply check finds the running sha's images by tag.
+        assert f"tag {pulled} localhost:5000/mykronos-backend:{SHA}" in r["docker"]
+        assert f"tag {PREV_BACK} mykronos-backend:switch-back" in r["docker"]
+        assert len([c for c in r["docker"] if c.startswith("compose")]) == 1
+        assert len(r["asked"]) == 1
+        assert "Deploy verdict: green" in out
+        assert "DEPLOY-TIMING to_swap_s=" in out
+        to_swap = int(out.split("DEPLOY-TIMING to_swap_s=", 1)[1].split()[0])
+        assert 0 <= to_swap < 120
+        assert "WATCH HELD" in out
+        assert r["running_after"] == SHA
+        assert r["notes"] == [f"{SHA} {RUNNING}"], "the release notes run on the success path"
+        assert out.index("WATCH HELD") < out.index("No MYKRONOS_DEPLOY_RECORDER")
+        deploying = [e for e in r["ledger"] if e.get("event") == "deploying"]
+        assert len(deploying) == 1
+        assert deploying[0]["path"] == "fast"
+        assert (deploying[0]["backend_digest"], deploying[0]["frontend_digest"]) == (BACK, FRONT)
+        assert [e["event"] for e in r["ledger"]][-1] == "confirmed"
+
+    def test_it_watches_sixty_samples(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world())
+
+        samples = [c for c in r["docker"] if "RestartCount" in c and c.endswith("mykronos-backend")]
+        assert len(samples) == 61, len(samples)   # the baseline, then 60, 15 s apart
+
+    def test_without_a_registry_it_pulls_from_the_one_the_verdict_names(
+        self, tmp_path: Path,
+    ) -> None:
+        """The digests are the LAN registry's; GHCR's builds have others."""
+        r = deploy(tmp_path, world(), start=False, registry=None)
+
+        assert r["code"] == 0, r["output"]
+        assert f"pull localhost:5000/mykronos-backend@{BACK}" in r["docker"]
+        assert not any("ghcr.io" in c for c in r["docker"])
+
+    def test_no_start_pulls_by_digest_and_changes_nothing_running(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), start=False)
+
+        assert r["code"] == 0, r["output"]
+        assert f"pull localhost:5000/mykronos-backend@{BACK}" in r["docker"]
+        assert not [c for c in r["docker"] if c.startswith("compose")]
+        assert r["running_after"] == RUNNING
+
+
+class TestABreachSwitchesBack:
+    """Acceptance criterion 3."""
+
+    def test_a_breach_in_the_watch_puts_the_previous_images_back(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), breach_at=5)
+
+        assert r["code"] == 3, r["output"]
+        out = r["output"]
+        assert "SWITCHED BACK" in out
+        assert "unhealthy" in out
+        back = r["docker"].index(f"tag {PREV_BACK} mykronos-backend:latest")
+        assert r["docker"].index(f"tag {PREV_FRONT} mykronos-frontend:latest") > 0
+        composes = [i for i, c in enumerate(r["docker"]) if c.startswith("compose")]
+        assert len(composes) == 2 and composes[0] < back < composes[1]
+        assert r["running_after"] == RUNNING
+        assert r["notes"] == [], "no release notes for a deploy that was switched back"
+        assert "No MYKRONOS_DEPLOY_RECORDER" not in out
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert len(switch) == 1
+        assert switch[0]["reason"] == "unhealthy"
+        assert switch[0]["restored"] == RUNNING and switch[0]["ok"] is True
+        assert not [c for c in r["docker"] if c.startswith("pull") and "@" not in c]
+
+    def test_a_backend_that_never_becomes_healthy_switches_back(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), fail_health=True)
+
+        assert r["code"] == 3, r["output"]
+        assert "SWITCHED BACK" in r["output"]
+        assert [e["reason"] for e in r["ledger"] if e.get("event") == "switch_back"] == ["health"]
+        assert r["running_after"] == RUNNING
+
+    def test_a_failed_smoke_switches_back_before_the_watch(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), healthz_down=True)
+
+        assert r["code"] == 3, r["output"]
+        assert [e["reason"] for e in r["ledger"] if e.get("event") == "switch_back"] == ["smoke"]
+        assert not [c for c in r["docker"] if "RestartCount" in c]
+        assert r["running_after"] == RUNNING
+
+    def test_a_frontend_still_on_the_old_image_switches_back(self, tmp_path: Path) -> None:
+        """Both containers must run the commit: a half swap is not a deploy."""
+        r = deploy(tmp_path, world(), frontend_lags=True)
+
+        assert r["code"] == 3, r["output"]
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert [e["reason"] for e in switch] == ["stamp"]
+        assert "frontend" in switch[0]["detail"]
+        assert not [c for c in r["docker"] if "RestartCount" in c]
+
+    def test_a_frontend_left_on_the_new_image_is_a_failed_switch_back(
+        self, tmp_path: Path,
+    ) -> None:
+        """Review B3: the way back confirms both containers, as the way in
+        does. A backend back on the previous sha beside a frontend still on
+        the new one is not SWITCHED BACK."""
+        r = deploy(tmp_path, world(), breach_at=5, frontend_stays_new=True)
+
+        assert r["code"] == 3, r["output"]
+        out = r["output"]
+        assert "SWITCH-BACK FAILED" in out
+        assert "SWITCHED BACK" not in out
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert [(e["reason"], e["ok"]) for e in switch] == [("unhealthy", False)]
+        assert "mykronos-frontend" in switch[0]["result"]
+        assert r["notes"] == []
+
+    def test_an_error_after_the_swap_switches_back(self, tmp_path: Path) -> None:
+        """A throw is not a watch that held: it switches back like a breach."""
+        r = deploy(tmp_path, world(), sleep_throws=True)
+
+        assert r["code"] == 3, r["output"]
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert [(e["reason"], e["ok"]) for e in switch] == [("error", True)]
+        assert "simulated" in switch[0]["detail"]
+        assert r["running_after"] == RUNNING
+        assert r["notes"] == []
+
+    def test_a_5xx_burst_in_the_watch_switches_back(self, tmp_path: Path) -> None:
+        line = 'INFO:     1.2.3.4:5 - "GET /api/{} HTTP/1.1" {}'
+        lines = [line.format(f"x{i}", "500 Internal Server Error") for i in range(6)]
+        lines += [line.format(f"y{i}", "200 OK") for i in range(20)]
+        r = deploy(tmp_path, world(), access_lines=lines)
+
+        assert r["code"] == 3, r["output"]
+        reasons = [e["reason"] for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert reasons == ["error_rate"]
+        assert r["running_after"] == RUNNING

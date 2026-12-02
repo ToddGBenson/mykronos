@@ -33,11 +33,15 @@
         the whole attempt, and records the sha in attempts.json as
         'started' BEFORE anything runs, so a watcher that dies mid-deploy
         has spent the attempt and the next tick does not stack a second run;
-      - runs `deploy.ps1 -Tag <full sha> -Registry localhost:5000` in a
+      - runs `deploy.ps1 -Tag <full sha> -Registry localhost:5000 -Fast` in a
         child pwsh -NonInteractive (a prompt fails instead of hanging), its
-        output to deploy-<sha12>-<stamp>.log. deploy.ps1 asks the risk gate,
-        pulls, brings compose up, waits for health and, when it confirms the
-        sha, runs the Hub deploy recorder named in backend/.env;
+        output to deploy-<sha12>-<stamp>.log. deploy.ps1 -Fast (TheHub
+        #62424) reads the verdict promote stored for the sha's digests and
+        refuses without one, asks the risk gate once without waiting, pulls
+        by digest, brings compose up, waits for health, smokes /healthz,
+        watches 15 minutes and switches back to the previous images on a
+        breach; only a watch that held runs the Hub deploy recorder named in
+        backend/.env. -NoFast runs deploy.ps1 without -Fast, as before;
       - judges it afterwards with Get-AutoDeployOutcome (pure, tested):
           success               healthy on the new sha, exit 0
           success_with_warning  healthy on the new sha, non-zero exit: no
@@ -73,6 +77,13 @@
     the rollback path runs for real (story acceptance criterion 3). Never
     set by the scheduled task.
 
+.PARAMETER NoFast
+    TheHub #62424's way back: run deploy.ps1 without -Fast (a tag pull, the
+    ratchet with its wait, the three-minute health wait and no watch). A
+    switch-back inside deploy.ps1 -Fast leaves the old stack healthy, which
+    this watcher reads as `failed` with nothing more to roll back; if the
+    switch-back itself fails, the -Restore rollback below still runs.
+
 .NOTES
     Exit codes, so LastTaskResult means something:
       0   deployed and confirmed (DryRun: would deploy)
@@ -97,7 +108,9 @@ param(
     [ValidateRange(10, 600)][int]$DeployTimeoutMin = 90,
     [ValidateRange(2, 1000)][int]$StuckTicks = 6,
     [string]$TheHubLockDir = '',
-    [switch]$SimulateFailedHealth
+    [switch]$SimulateFailedHealth,
+    # [TheHub #62424] The waiting path back: deploy.ps1 without -Fast.
+    [switch]$NoFast
 )
 
 $ErrorActionPreference = 'Stop'
@@ -194,9 +207,10 @@ function Invoke-DeployScript {
     # prompts, the child fails instead of waiting for a keyboard nobody is at.
     # -RequireFullSha on the forward deploy: the decision's full 40-char sha,
     # never a prefix (61644). A rollback passes the running images' tag.
-    param([string]$Tag, [string]$LogPath, [string[]]$Extra = @(), [switch]$RequireFullSha, [switch]$Restore)
+    # -Fast on the forward deploy only (TheHub #62424).
+    param([string]$Tag, [string]$LogPath, [string[]]$Extra = @(), [switch]$RequireFullSha, [switch]$Restore, [switch]$Fast)
     $argList = Get-DeployScriptArgumentList -ScriptPath $deployScript -Tag $Tag -Registry $Registry `
-        -Extra $Extra -RequireFullSha:$RequireFullSha -Restore:$Restore
+        -Extra $Extra -RequireFullSha:$RequireFullSha -Restore:$Restore -Fast:$Fast
     $errPath = [IO.Path]::ChangeExtension($LogPath, '.err.log')
     $proc = Start-Process -FilePath $pwshPath -ArgumentList $argList -WorkingDirectory $here `
         -NoNewWindow -PassThru -RedirectStandardOutput $LogPath -RedirectStandardError $errPath
@@ -319,7 +333,7 @@ try {
     $deployLog = Join-Path $StateDir "deploy-$s12-$stamp.log"
     Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'deploy_start'; mode = $Mode; sha = $sha
         previous = $previous; previous_tag = $previousTag; log = $deployLog }
-    Write-Host "DEPLOY $s12 (previous $(Get-Short $previous), rollback tag $previousTag): deploy.ps1 -Tag $sha -Registry $Registry; output $deployLog"
+    Write-Host "DEPLOY $s12 (previous $(Get-Short $previous), rollback tag $previousTag): deploy.ps1 -Tag $sha -Registry $Registry$(if (-not $NoFast) { ' -Fast' }); output $deployLog"
 
     # The remote-tracking ref only; the working tree does not move. deploy.ps1
     # reads commits in this checkout (the nearest-scored walk, the Hub
@@ -328,7 +342,7 @@ try {
     & git -C $repoRoot fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' 2>$null
     if ($LASTEXITCODE -ne 0) { Write-Host "WARN git fetch origin main exit $LASTEXITCODE; deploying anyway" -ForegroundColor Yellow }
 
-    $code = Invoke-DeployScript -Tag $sha -LogPath $deployLog -RequireFullSha
+    $code = Invoke-DeployScript -Tag $sha -LogPath $deployLog -RequireFullSha -Fast:(-not $NoFast)
     $deployEnd = [DateTime]::UtcNow
     $after = Get-StackState
     if ($SimulateFailedHealth) { Write-Host 'SimulateFailedHealth: treating the post-deploy check as failed.' -ForegroundColor Yellow }

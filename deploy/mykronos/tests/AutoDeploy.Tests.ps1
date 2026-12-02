@@ -643,3 +643,43 @@ Describe 'the deploy lock' {
         Exit-MykronosDeployLock $parent
     }
 }
+
+Describe 'the forward deploy takes the fast path (TheHub #62424)' {
+    BeforeAll {
+        $script:DeployPs1Fast = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\deploy.ps1') -Raw
+        $script:WatchPs1 = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Watch-AutoDeploy.ps1') -Raw
+    }
+    It 'adds -Fast to a forward deploy when asked, beside the registry the verdict was printed for' {
+        $a = Get-DeployScriptArgumentList -ScriptPath 'deploy.ps1' -Tag $script:H -Registry 'localhost:5000' -RequireFullSha -Fast
+        $a | Should -Contain '-Fast'
+        $a[[array]::IndexOf($a, '-Registry') + 1] | Should -Be 'localhost:5000'
+        $a[[array]::IndexOf($a, '-Tag') + 1] | Should -BeExactly $script:H
+    }
+    It 'never adds -Fast unless asked' {
+        Get-DeployScriptArgumentList -ScriptPath 'deploy.ps1' -Tag $script:H -Registry 'r' -RequireFullSha | Should -Not -Contain '-Fast'
+    }
+    It 'refuses -Fast with -Restore: the way back never waits on a verdict' {
+        { Get-DeployScriptArgumentList -ScriptPath 'deploy.ps1' -Tag $script:Prev -Registry 'r' -Restore -Fast } |
+            Should -Throw '*-Restore*'
+    }
+    It 'refuses -Fast without the full sha the verdict names' {
+        { Get-DeployScriptArgumentList -ScriptPath 'deploy.ps1' -Tag $script:H.Substring(0, 12) -Registry 'r' -Fast } |
+            Should -Throw '*40-character*'
+    }
+    It 'the watcher passes -Fast on its forward deploy only, and -NoFast takes the waiting path back' {
+        $script:WatchPs1 | Should -Match '\[switch\]\$NoFast'
+        $script:WatchPs1 | Should -Match 'Invoke-DeployScript -Tag \$sha -LogPath \$deployLog -RequireFullSha -Fast:\(-not \$NoFast\)'
+        $script:WatchPs1 | Should -Match "Invoke-DeployScript -Tag \`$previousTag -LogPath \`$rollbackLog -Extra @\('-GateWaitMinutes', '0'\) -Restore\r?\n"
+        $script:WatchPs1 | Should -Match 'param\(\[string\]\$Tag, \[string\]\$LogPath, \[string\[\]\]\$Extra = @\(\), \[switch\]\$RequireFullSha, \[switch\]\$Restore, \[switch\]\$Fast\)'
+    }
+    It 'reads back every kind the fast path refuses with, as a pre-move refusal' {
+        foreach ($k in @('digest_unverified', 'no_way_back', 'image_mismatch')) {
+            $script:DeployPs1Fast | Should -Match ('Stop-BeforeMove -Kind "' + $k + '"')
+            Get-PreMoveRefusal -Code 1 -Lines @("DEPLOY-PRE-MOVE-REFUSAL kind=$k (nothing was pulled or changed)") | Should -Be $k
+        }
+    }
+    It 'deploy.ps1 takes -Fast as an opt-in switch, so a call without it is today''s path' {
+        $script:DeployPs1Fast | Should -Match '\[switch\]\$Fast'
+        $script:DeployPs1Fast | Should -Not -Match '\[switch\]\$Fast\s*=\s*\$true'
+    }
+}

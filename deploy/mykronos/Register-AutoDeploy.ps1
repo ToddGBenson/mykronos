@@ -19,10 +19,18 @@
 
     Re-running it replaces the task, so switching mode is the same command.
 
+    THE WAY BACK FROM -Fast (TheHub #62424). The watcher deploys with
+    deploy.ps1 -Fast unless it is given -NoFast; to go back to the tag pull
+    and the gate wait, re-register with it:
+
+        .\deploy\mykronos\Register-AutoDeploy.ps1 -Live -NoFast
+
+    and re-register without it to return to -Fast.
+
     WHAT IT REGISTERS
       Name       MyKronos Auto Deploy
       Every      10 minutes, indefinitely, starting a minute from now
-      Runs       pwsh -NoProfile -NonInteractive -File Watch-AutoDeploy.ps1 -Mode <DryRun|Live>
+      Runs       pwsh -NoProfile -NonInteractive -File Watch-AutoDeploy.ps1 -Mode <DryRun|Live> [-NoFast]
       As         you, S4U (runs whether or not you are logged on, stores no
                  password), limited rights: nothing here needs elevation.
                  -UsePassword stores your password instead, if S4U cannot
@@ -43,7 +51,9 @@ param(
     [Parameter(ParameterSetName = 'Live', Mandatory = $true)][switch]$Live,
     [string]$TaskName = 'MyKronos Auto Deploy',
     [ValidateRange(5, 120)][int]$IntervalMin = 10,
-    [switch]$UsePassword
+    [switch]$UsePassword,
+    # [TheHub #62424] The watcher deploys without -Fast (see THE WAY BACK).
+    [switch]$NoFast
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,6 +70,8 @@ if (-not (Test-Path -LiteralPath $tokenFile)) {
 
 $mode = $(if ($Live) { 'Live' } else { 'DryRun' })
 $argLine = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Mode {1}' -f $watcher, $mode
+if ($NoFast) { $argLine += ' -NoFast' }
+$fastNote = $(if ($NoFast) { 'deploy.ps1 without -Fast (-NoFast: the tag pull and the gate wait)' } else { 'deploy.ps1 -Fast (the stored verdict, a 15-minute watch, the switch-back)' })
 $action = New-ScheduledTaskAction -Execute $pwsh -Argument $argLine -WorkingDirectory $PSScriptRoot
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $IntervalMin)
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
@@ -71,6 +83,7 @@ $stateDir = Join-Path $env:LOCALAPPDATA 'mykronos\auto-deploy'
 Write-Host "Task   : $TaskName"
 Write-Host "Every  : $IntervalMin minutes (IgnoreNew, 4 h limit)"
 Write-Host "Runs   : $pwsh $argLine"
+Write-Host "Deploys: $fastNote"
 Write-Host "As     : $user ($logon, limited)"
 if ($Live) {
     Write-Host 'Mode   : LIVE - a promoted main head is deployed by the next tick that passes every rule' -ForegroundColor Yellow
@@ -96,7 +109,7 @@ if ($PSCmdlet.ShouldProcess($TaskName, "register every $IntervalMin minutes, mod
         Action      = $action
         Trigger     = $trigger
         Settings    = $settings
-        Description = "MyKronos deploys itself after Concourse promote (TheHub #61610). Mode $mode. Stop: Disable-ScheduledTask -TaskName '$TaskName'."
+        Description = "MyKronos deploys itself after Concourse promote (TheHub #61610). Mode $mode$(if ($NoFast) { ', -NoFast' }). Stop: Disable-ScheduledTask -TaskName '$TaskName'."
     }
     if ($UsePassword) {
         $taskArgs['User'] = $user
@@ -113,6 +126,8 @@ Write-Host ''
 Write-Host 'Read it:'
 Write-Host "  (Get-ScheduledTaskInfo -TaskName '$TaskName').LastTaskResult    # 0 deploy/would, 3 skip, 1 failed, 75 lock, 124 still running"
 Write-Host "  Get-Content '$stateDir\decisions.jsonl' -Tail 20 | ForEach-Object { `$_ | ConvertFrom-Json } | Format-Table at,mode,action,reason,sha"
+Write-Host 'Deploy without -Fast (the way back, TheHub #62424):'
+Write-Host '  .\deploy\mykronos\Register-AutoDeploy.ps1 -Live -NoFast'
 Write-Host 'Stop it:'
 Write-Host "  Disable-ScheduledTask -TaskName '$TaskName'"
 Write-Host "  Unregister-ScheduledTask -TaskName '$TaskName' -Confirm:`$false"
