@@ -149,7 +149,7 @@ def deploy(
     answers: list[Any] | None = None, tag: str = SHA, pulled_stamp: str = SHA,
     breach_at: int = 0, fail_health: bool = False, healthz_down: bool = False,
     no_way_back: bool = False, access_lines: list[str] | None = None,
-    sleep_throws: bool = False,
+    sleep_throws: bool = False, frontend_lags: bool = False,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -158,6 +158,7 @@ def deploy(
     `fail_health` keeps the new backend unhealthy from the start.
     `healthz_down` makes the host's GET /healthz fail while the new sha runs.
     `sleep_throws` makes the watch itself throw a few samples in.
+    `frontend_lags` keeps the frontend container on the previous image.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
@@ -249,6 +250,9 @@ function docker {{
     return 'healthy'
   }}
   if ($a -like '*State.Status*') {{ return 'running' }}
+  if ({ps_bool[frontend_lags]} -and $a -like 'inspect *Config.Env* mykronos-frontend') {{
+    return 'MYKRONOS_BUILD_SHA={RUNNING}'
+  }}
   if ($a -like 'inspect *Config.Env*') {{ return "MYKRONOS_BUILD_SHA=$global:Current" }}
   if ($a -like 'logs *') {{ return $global:Access }}
   if ($a -like 'exec *') {{ return 'briefing' }}
@@ -463,6 +467,16 @@ class TestABreachSwitchesBack:
         assert [e["reason"] for e in r["ledger"] if e.get("event") == "switch_back"] == ["smoke"]
         assert not [c for c in r["docker"] if "RestartCount" in c]
         assert r["running_after"] == RUNNING
+
+    def test_a_frontend_still_on_the_old_image_switches_back(self, tmp_path: Path) -> None:
+        """Both containers must run the commit: a half swap is not a deploy."""
+        r = deploy(tmp_path, world(), frontend_lags=True)
+
+        assert r["code"] == 3, r["output"]
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert [e["reason"] for e in switch] == ["stamp"]
+        assert "frontend" in switch[0]["detail"]
+        assert not [c for c in r["docker"] if "RestartCount" in c]
 
     def test_an_error_after_the_swap_switches_back(self, tmp_path: Path) -> None:
         """A throw is not a watch that held: it switches back like a breach."""
