@@ -17,8 +17,13 @@
     The store is that build's log, read anonymously (ConcourseRead.ps1).
 
     WHAT IS ACCEPTED, and only this is `clean`:
-      - the NEWEST promote build that took the commit succeeded, ended within
-        24 hours, and its plan has a step named deploy-verdict;
+      - the NEWEST promote build that took the commit succeeded, and its
+        plan has a step named deploy-verdict;
+      - the NEWEST oracle-gate build that took the commit (the judgement)
+        succeeded, ended within 24 hours, and came before that promote. The
+        age is the judgement's, not promote's: a promote re-run asks no
+        oracle, so it does not renew a day-old verdict, and an oracle-gate
+        that fails after promote withdraws it;
       - the log events whose origin is that step's plan id hold exactly one
         DEPLOY VERDICT block (a block any other step printed is not read);
       - the block names this repository, this commit, two sha256 digests and
@@ -31,8 +36,9 @@
     not-built-by-ci, even after promote is re-run. A build's own RUN output
     printing a second `pushed` line makes two, which is not one.
 
-    STATES. clean, pending (promote or a publish build is still running),
-    unjudged (missing, not-promoted, inconsistent, stale, not-built-by-ci)
+    STATES. clean, pending (promote, oracle-gate or a publish build is still
+    running), unjudged (missing, not-promoted, not-judged, inconsistent,
+    stale, not-built-by-ci)
     and unasked (Concourse could not be read, or the sha is not a full one).
     The caller deploys on clean alone.
 
@@ -48,6 +54,7 @@
 $script:DeployVerdictPipeline = 'mykronos'
 $script:DeployVerdictRepo = 'ToddGBenson/mykronos'
 $script:DeployVerdictJob = 'promote'
+$script:DeployVerdictJudgeJob = 'oracle-gate'
 $script:DeployVerdictStep = 'deploy-verdict'
 $script:DeployVerdictPublishJobs = 'publish-backend,publish-frontend'
 $script:DeployVerdictPushStep = 'kaniko'
@@ -233,10 +240,44 @@ function Get-DeployVerdictClassification {
     if ($null -eq $ended -or [double]$ended -le 0) {
         return (New-DeployVerdictResult -State 'unjudged' -Kind 'inconsistent' -Detail "$label succeeded with no end time" -Build $label)
     }
-    $age = $NowEpoch - [double]$ended
+
+    # The judgement (review B2 on #1248): the age and the green are
+    # oracle-gate's, not promote's. promote re-runs without asking the oracle,
+    # so its own clock would let a re-run reset the 24 hours. The newest
+    # oracle-gate build for the commit must have passed, ended within the max
+    # age, and come before the promote that printed the block.
+    $judges = @($all | Where-Object { [string]$_.job_name -ceq $script:DeployVerdictJudgeJob } |
+        Sort-Object -Property $byId -Descending)
+    if ($judges.Count -eq 0) {
+        return (New-DeployVerdictResult -State 'unjudged' -Kind 'missing' -Detail ("no oracle-gate build has judged $short; " +
+            "a verdict stands on that judgement") -Build $label)
+    }
+    $j = $judges[0]
+    $judge = "oracle-gate #$($j.name)"
+    $jStatus = [string]$j.status
+    if ($jStatus -in @('started', 'pending')) {
+        return (New-DeployVerdictResult -State 'pending' -Kind 'running' -Detail "$judge is judging $short again" -Build $label)
+    }
+    if ($jStatus -in @('failed', 'errored', 'aborted')) {
+        return (New-DeployVerdictResult -State 'unjudged' -Kind 'not-judged' -Detail ("$judge $jStatus for ${short}: the newest " +
+            "judgement did not pass, so $label's verdict is not deployed") -Build $label)
+    }
+    if ($jStatus -cne 'succeeded') {
+        return (New-DeployVerdictResult -State 'unasked' -Kind 'unreadable' -Detail "$judge has status '$jStatus', which this reader does not know" -Build $label)
+    }
+    if ([long]$j.id -gt [long]$p.id) {
+        return (New-DeployVerdictResult -State 'unjudged' -Kind 'stale' -Detail ("$judge judged $short again after $label printed " +
+            "its verdict; a verdict follows the newest judgement (run promote again)") -Build $label)
+    }
+    $judgedAt = $j.end_time
+    if ($null -eq $judgedAt -or [double]$judgedAt -le 0) {
+        return (New-DeployVerdictResult -State 'unjudged' -Kind 'inconsistent' -Detail "$judge succeeded with no end time" -Build $label)
+    }
+    $age = $NowEpoch - [double]$judgedAt
     if ($age -gt $MaxAgeSeconds) {
-        return (New-DeployVerdictResult -State 'unjudged' -Kind 'stale' -Detail ("$label ended $([int]($age / 3600)) hour(s) ago; a verdict " +
-            "older than $([int]($MaxAgeSeconds / 3600)) hours is not deployed (re-run promote)") -Build $label)
+        return (New-DeployVerdictResult -State 'unjudged' -Kind 'stale' -Detail ("$judge judged $short $([int]($age / 3600)) hour(s) " +
+            "ago; a judgement older than $([int]($MaxAgeSeconds / 3600)) hours is not deployed, and re-running promote " +
+            "does not renew it (re-judge: re-run oracle-gate, then promote)") -Build $label)
     }
 
     # Provenance: each digest is the one CI's own kaniko step printed.

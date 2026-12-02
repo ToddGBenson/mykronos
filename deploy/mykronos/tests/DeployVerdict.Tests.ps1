@@ -229,9 +229,9 @@ Describe 'Get-DeployVerdictClassification: a block that is not this verdict' {
         (Invoke-Classify $w).Kind | Should -Be 'inconsistent'
     }
 
-    It 'is stale when promote ended more than the max age ago' {
+    It 'is stale when the judgement (oracle-gate) and the promote after it ended more than the max age ago' {
         $w = Get-World
-        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'promote' }) + @(Get-FakeBuild -Id 30 -Job 'promote' -Status 'succeeded' -Ended ($script:Now - 8 * 86400))
+        Set-WorldAge -World $w -Seconds (8 * 86400)
         $v = Invoke-Classify $w
         $v.State | Should -Be 'unjudged'
         $v.Kind | Should -Be 'stale'
