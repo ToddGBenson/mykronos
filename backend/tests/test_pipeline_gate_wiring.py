@@ -677,8 +677,11 @@ def test_gate_smoke_runs_the_pr_gates_task_nightly_on_a_clock() -> None:
     assert "GATE SMOKE" in script
 
 
-def _verdict_report(log_lines: list[str], exit_code: str | None) -> str:
-    """Run the real smoke-verdict script and return what hub_report would send."""
+def _verdict_report(
+    log_lines: list[str], exit_code: str | None, infra: str | None = None,
+) -> str:
+    """Run the real smoke-verdict script and return what hub_report would send.
+    `infra` is the reason linux_absent or linux-verdict left, if any."""
     import shutil
     import subprocess
     import tempfile
@@ -695,6 +698,9 @@ def _verdict_report(log_lines: list[str], exit_code: str | None) -> str:
         (hub_log / "output.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
         if exit_code is not None:
             (hub_log / "exit_code").write_text(exit_code + "\n", encoding="utf-8")
+        if infra is not None:
+            (Path(work) / "infra").mkdir()
+            (Path(work) / "infra" / "reason").write_text(infra + "\n", encoding="utf-8")
         script = Path(work) / "step.sh"
         body = verdict["config"]["run"]["args"][-1]
         script.write_text(body + "\n", encoding="utf-8", newline="\n")
@@ -716,6 +722,34 @@ def test_the_gate_smoke_verdict_survives_hub_reports_sixty_line_tail() -> None:
 
     crashed = _verdict_report(noise, "127")
     assert "THE GATE ITSELF FAILED" in crashed.splitlines()[-1]
+
+
+_ABSENT = ("INFRASTRUCTURE, NOT A VERDICT: no linux worker finished gates within its "
+           "wrapping timeout (the remote host was off, asleep or unreachable, or the "
+           "step was interrupted), so nothing was judged.")
+
+
+@pytest.mark.parametrize(("log", "exit_code"), [
+    ([f"gates output line {n}" for n in range(200)], None),  # cut off mid-run (#62588)
+    ([], None),  # no linux worker took it: no output at all
+    (["::error::pip-audit: a vulnerable dependency"], "1"),  # a verdict linux-verdict refused
+])
+def test_an_unjudged_gate_smoke_says_no_verdict_not_a_finding(
+    log: list[str], exit_code: str | None,
+) -> None:
+    """TheHub #62719 (review of mykronos #1251, C): with `infra/reason` the
+    Hub row is `errored` (hub_report), so its last line must not say "a real
+    finding on the branch head", nor blame the gate. It says nothing was
+    judged, and why."""
+    document = yaml.safe_load(THEHUB.read_text(encoding="utf-8"))
+    smoke = next(j for j in document["jobs"] if j["name"] == "gate-smoke")
+    verdict = next(s for s in smoke["on_failure"]["do"] if s.get("task") == "smoke-verdict")
+    # An input Concourse does not mount is never read, whatever the script says.
+    assert {"name": "infra", "optional": True} in verdict["config"]["inputs"]
+
+    last = _verdict_report(log, exit_code, infra=_ABSENT).splitlines()[-1]
+    assert last.startswith("GATE SMOKE: NO VERDICT. INFRASTRUCTURE, NOT A VERDICT:"), last
+    assert "real finding" not in last and "THE GATE ITSELF FAILED" not in last, last
 
 
 def test_gate_smoke_reports_its_stage_on_all_four_terminal_states() -> None:
