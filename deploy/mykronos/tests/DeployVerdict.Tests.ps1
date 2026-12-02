@@ -293,6 +293,94 @@ Describe 'The verdict age as shipped: 24 hours (PO ruling 2026-12-02, review B1)
     }
 }
 
+Describe 'Get-DeployVerdictClassification: the verdict stands on the judgement, oracle-gate (review B2)' {
+
+    It 'a promote re-run does not reset the clock: judged 25 hours ago, promote re-run a minute ago, is stale' {
+        $w = Get-World
+        Set-WorldAge -World $w -Seconds (25 * 3600)
+        $w.Builds += (Get-FakeBuild -Id 50 -Job 'promote' -Ended ($script:Now - 60))
+        $w.Plans[50] = Get-FakePlan @('resolve-sha', 'promote-tags', 'deploy-verdict') 'pr2'
+        $w.Events[50] = Get-FakeEventStream @(, @('pr2-deploy-verdict', (Get-FakeBlock)))
+        $v = Invoke-Classify $w
+        $v.State | Should -Be 'unjudged'
+        $v.Kind | Should -Be 'stale'
+        $v.Detail | Should -Match 'oracle-gate #20'
+        $v.Detail | Should -Match 're-judge'
+        $v.Detail | Should -Match 're-run oracle-gate'
+        $v.Detail | Should -Not -Match 're-run promote\)'
+    }
+
+    It 'is unjudged/not-judged when the newest oracle-gate for the sha failed after promote' {
+        $w = Get-World
+        $w.Builds += (Get-FakeBuild -Id 40 -Job 'oracle-gate' -Status 'failed' -Ended ($script:Now - 60))
+        $v = Invoke-Classify $w
+        $v.State | Should -Be 'unjudged'
+        $v.Kind | Should -Be 'not-judged'
+        $v.Detail | Should -Match 'oracle-gate #40 failed'
+        $v.Backend | Should -BeNullOrEmpty
+    }
+
+    It 'is unjudged/not-judged for an errored newest oracle-gate as well' {
+        $w = Get-World
+        $w.Builds += (Get-FakeBuild -Id 40 -Job 'oracle-gate' -Status 'errored' -Ended ($script:Now - 60))
+        (Invoke-Classify $w).Kind | Should -Be 'not-judged'
+    }
+
+    It 'is pending while oracle-gate judges the sha again' {
+        $w = Get-World
+        $w.Builds += (Get-FakeBuild -Id 40 -Job 'oracle-gate' -Status 'started' -Ended $null)
+        $v = Invoke-Classify $w
+        $v.State | Should -Be 'pending'
+        $v.Detail | Should -Match 'oracle-gate #40'
+    }
+
+    It 'is unjudged/missing when no oracle-gate build judged the sha' {
+        $w = Get-World
+        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'oracle-gate' })
+        $v = Invoke-Classify $w
+        $v.State | Should -Be 'unjudged'
+        $v.Kind | Should -Be 'missing'
+        $v.Detail | Should -Match 'no oracle-gate build'
+    }
+
+    It 'refuses a verdict printed before the newest judgement: oracle-gate judged the sha again after promote' {
+        $w = Get-World
+        $w.Builds += (Get-FakeBuild -Id 40 -Job 'oracle-gate' -Ended ($script:Now - 60))
+        $v = Invoke-Classify $w
+        $v.State | Should -Be 'unjudged'
+        $v.Kind | Should -Be 'stale'
+        $v.Detail | Should -Match 'oracle-gate #40'
+        $v.Detail | Should -Match 'promote #30'
+    }
+
+    It 'is inconsistent when the newest oracle-gate succeeded with no end time' {
+        $w = Get-World
+        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'oracle-gate' }) + @(Get-FakeBuild -Id 20 -Job 'oracle-gate' -Ended $null)
+        (Invoke-Classify $w).Kind | Should -Be 'inconsistent'
+    }
+
+    It 'is unasked/unreadable for an oracle-gate status it does not recognise' {
+        $w = Get-World
+        $w.Builds = @($w.Builds | Where-Object { $_.job_name -ne 'oracle-gate' }) + @(Get-FakeBuild -Id 20 -Job 'oracle-gate' -Status 'weird')
+        (Invoke-Classify $w).State | Should -Be 'unasked'
+    }
+
+    It 'reads the oracle-gate builds input_to already returned: no further read' {
+        $script:W = Get-World
+        Mock Read-ConcourseJson {
+            param($Path)
+            if ($Path -like '*/versions?filter=ref:*') { return @([pscustomobject]@{ id = 7; version = @{ ref = $script:Sha } }) }
+            if ($Path -like '*/versions/7/input_to') { return @($script:W.Builds) }
+            if ($Path -match '/builds/(\d+)/plan$') { return $script:W.Plans[[int]$Matches[1]] }
+            throw "unexpected $Path"
+        }
+        Mock Read-ConcourseEvents { param($Path) if ($Path -match '/builds/(\d+)/events$') { return $script:W.Events[[int]$Matches[1]] } }
+        (Get-DeployVerdict -Sha $script:Sha -NowEpoch $script:Now).State | Should -Be 'clean'
+        Should -Invoke Read-ConcourseJson -Times 0 -Exactly -ParameterFilter { $Path -like '*/builds/20/*' }
+        Should -Invoke Read-ConcourseEvents -Times 0 -Exactly -ParameterFilter { $Path -like '*/builds/20/*' }
+    }
+}
+
 Describe 'Get-DeployVerdictClassification: provenance (an image CI did not push is never clean)' {
 
     It 'is not-built-by-ci when publish-backend pushed another digest (a hand push under the tag)' {

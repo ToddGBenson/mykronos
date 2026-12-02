@@ -83,21 +83,34 @@ def block(**change: Any) -> str:
 
 def world(
     *, promote: bool = True, backend_pushed: str = BACK, verdict_block: str | None = None,
-    down: bool = False,
+    down: bool = False, judged_ago: float = 120, oracle_after: str | None = None,
+    promote_rerun: bool = False,
 ) -> dict[str, Any]:
-    """What Concourse would answer about SHA: a green promote and the two
-    publish builds whose kaniko steps pushed the digests it names."""
+    """What Concourse would answer about SHA: the two publish builds whose
+    kaniko steps pushed the digests, the oracle-gate build that judged the
+    commit `judged_ago` seconds ago, and the green promote that followed it.
+
+    `oracle_after` adds a newer oracle-gate build, with that status, after
+    promote. `promote_rerun` re-runs promote a minute ago, on the same
+    judgement."""
     now = time.time()
 
-    def build(id_: int, name: str, job: str, ended: float) -> dict[str, Any]:
-        return {"id": id_, "name": name, "job_name": job, "status": "succeeded", "end_time": ended}
+    def build(id_: int, name: str, job: str, ended: float, status: str = "succeeded") -> dict[str, Any]:
+        return {"id": id_, "name": name, "job_name": job, "status": status, "end_time": ended}
 
+    judged = now - judged_ago
     builds = [
-        build(10, "312", "publish-backend", now - 1800),
-        build(11, "315", "publish-frontend", now - 1700),
+        build(10, "312", "publish-backend", judged - 1680),
+        build(11, "315", "publish-frontend", judged - 1580),
+        build(20, "297", "oracle-gate", judged),
     ]
     if promote:
-        builds.append(build(30, "228", "promote", now - 60))
+        builds.append(build(30, "228", "promote", judged + 60))
+    if oracle_after is not None:
+        builds.append(build(40, "298", "oracle-gate", now - 30, status=oracle_after))
+    if promote_rerun:
+        builds.append(build(50, "229", "promote", now - 60))
+    the_block = verdict_block if verdict_block is not None else block()
     pushed = "pushed 192.168.0.14:5000/mykronos-{} at {}\n"
     return {
         "down": down,
@@ -107,6 +120,7 @@ def world(
             "/api/v1/builds/10/plan": plan("pb", "resolve-sha", "kaniko"),
             "/api/v1/builds/11/plan": plan("pf", "resolve-sha", "kaniko"),
             "/api/v1/builds/30/plan": plan("pr", "resolve-sha", "promote-tags", "deploy-verdict"),
+            "/api/v1/builds/50/plan": plan("pr2", "resolve-sha", "promote-tags", "deploy-verdict"),
         },
         "events": {
             "/api/v1/builds/10/events": events(
@@ -114,8 +128,9 @@ def world(
             "/api/v1/builds/11/events": events(
                 ("pf-kaniko", pushed.format(f"frontend:{SHA}", FRONT))),
             "/api/v1/builds/30/events": events(
-                ("pr-promote-tags", "Promoting\n"),
-                ("pr-deploy-verdict", verdict_block if verdict_block is not None else block())),
+                ("pr-promote-tags", "Promoting\n"), ("pr-deploy-verdict", the_block)),
+            "/api/v1/builds/50/events": events(
+                ("pr2-promote-tags", "Promoting\n"), ("pr2-deploy-verdict", the_block)),
         },
     }
 
@@ -330,9 +345,13 @@ class TestAMissingOrOtherVerdictChangesNothing:
             (world(verdict_block=block(sha="11c9b4a4" + "b" * 32)), "inconsistent"),
             (world(verdict_block="no block at all\n"), "missing"),
             (world(down=True), "unreadable"),
+            # Review B2: the age and the green are the judgement's, not promote's.
+            (world(oracle_after="failed"), "not-judged"),
+            (world(judged_ago=25 * 3600, promote_rerun=True), "stale"),
         ],
         ids=["no-promote", "publish-pushed-another-digest", "verdict-names-another-digest",
-             "verdict-for-another-commit", "no-block", "concourse-down"],
+             "verdict-for-another-commit", "no-block", "concourse-down",
+             "judgement-went-red-after-promote", "promote-rerun-on-a-day-old-judgement"],
     )
     def test_it_refuses_before_anything_moves(
         self, tmp_path: Path, w: dict[str, Any], kind: str,
