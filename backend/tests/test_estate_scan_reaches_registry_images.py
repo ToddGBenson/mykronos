@@ -32,8 +32,10 @@ def _containers_tasks() -> dict:
 def test_estate_image_derivation_is_given_the_registry():
     params = _containers_tasks()["derive-estate-images"]["params"]
     assert params["REGISTRY"] == "((registry))"
-    # The merge keeps the shared env, rather than replacing it.
-    assert "MYKRONOS_URL" in params or len(params) > 1
+    # TheHub #62655: it runs on ci-tools, which carries mykronos.estate_images,
+    # so it installs no uploader and holds no ingestion token; REGISTRY is all
+    # it is given.
+    assert set(params) == {"REGISTRY"}
 
 
 def test_registry_hosted_estate_images_are_scanned_insecure():

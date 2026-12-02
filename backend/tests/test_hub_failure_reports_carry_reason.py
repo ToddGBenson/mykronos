@@ -199,9 +199,9 @@ def _run(tmp_path: Path, hook: dict) -> list[dict]:
     if not bash:
         pytest.skip("bash is required to execute the report hook")
     script = hook["config"]["run"]["args"][-1]
-    apt_conf = "/etc/apt/apt.conf.d/99force-ipv4"
-    assert apt_conf in script
-    script = script.replace(apt_conf, (tmp_path / "apt.conf").as_posix())
+    # TheHub #62655: the hook runs on ci-tools and installs nothing, so there
+    # is no apt drop-in left to redirect.
+    assert "apt-get" not in script
     capture = tmp_path / "posted.jsonl"
     params = {k: str(v) for k, v in (hook.get("params") or {}).items()}
     params.update(HUB_URL="http://hub.test", HUB_DEPLOY_TOKEN="t")

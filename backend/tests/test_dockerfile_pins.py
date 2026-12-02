@@ -29,6 +29,9 @@ from tests.test_dockerfile_syntax import DOCKERFILES, REPO_ROOT, logical_instruc
 BUILD_ARG_FROMS = {
     "deploy/images/apk-upgrade/Dockerfile": "BASE_IMAGE",
     "deploy/images/apt-upgrade/Dockerfile": "BASE_IMAGE",
+    # TheHub #62655: its recipe's base is digest-pinned in the concourse
+    # compose file, and the pipelines pin the built image by digest.
+    "deploy/images/ci-tools/Dockerfile": "BASE_IMAGE",
 }
 
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}\b")

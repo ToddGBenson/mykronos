@@ -365,6 +365,27 @@ resources:
         - deploy/concourse/vars/
 
 anchors:
+  # -- The verdict path's tools image (TheHub #62655) -------------------
+  #
+  # git, curl, jq, openssh-client and python, baked once: deploy/images/
+  # ci-tools/Dockerfile. Every task below that used to apt-get them at run
+  # time (report-to-hub, resolve-sha, superseded, pick, derive-estate-images)
+  # names this instead. Measured 2026-12-01: report-to-hub 0:24-2:09 on unit
+  # and pr-gates, nearly all of it apt; resolve-sha's apt hit the cap three
+  # times and stopped a production deploy. The judging tasks still install
+  # the toolchain they judge with; that is a separate story.
+  #
+  # An `image_resource`, not a `get:`, so a job-level hook that runs before
+  # any `get:` still has it. Pinned by digest: the tag only says which
+  # recipe date it is. The same tag and digest are in mykronos.yml and on
+  # the `ci-tools` entry in deploy/concourse/docker-compose.yml, which is how
+  # image-refresh and the containers lane reach it; a test holds the three
+  # to one value, and refuses the all-zero placeholder.
+  ci_tools: &ci_tools
+    type: registry-image
+    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261202, insecure: true }
+    version: { digest: "sha256:67c01566b6a2838ae71e8df2cd89a43fb4fc9da23e263513dd8c64c525bd28a9" }
+
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
   #
   # `apt-get install curl jq git` fails in task containers with "network is
@@ -398,8 +419,9 @@ anchors:
   #
   # Third IPv6-preference fault on this host, after `localhost` resolving to a
   # squatted `::1` (#57609, #59968). The recorded eventual shape is baking
-  # curl/jq/git into the task images so that no lane runs apt at all; that is
-  # a separate change and explicitly not this one.
+  # curl/jq/git into the task images so that no lane runs apt at all. TheHub
+  # #62655 did that for the plumbing (`ci_tools` below), including
+  # `hub_report`; the judging tasks still run apt and still need the line.
   #
   # Deliberately NOT added to `dast-demo` and `dast-prod`. Both mention
   # apt-get in a comment ("...which would mean apt-get, which needs the
@@ -604,7 +626,7 @@ anchors:
   # A head it cannot read (GitHub down, the key refused, no git) is NOT a
   # supersede: the job runs exactly as before. Fail open, because the cost
   # of a wrong stop is a lost verdict and the cost of a missed one is time.
-  # "Cannot read" includes a hang: apt-get, ls-remote and fetch each have
+  # "Cannot read" includes a hang: ls-remote and fetch each have
   # their own deadline that ends in carry_on, well inside the step's 5m cap.
   # The cap is a backstop only: a step that hits it ends failed with no
   # infra/reason, which reads as a red on the newest head (#1244 review, B3).
@@ -622,13 +644,14 @@ anchors:
     tags: [thehub]
     container_limits: {cpu: 512}
     timeout: 5m
-    image: python
     params:
       SOURCE_DEPLOY_KEY: ((source-deploy-key))
       REPO_URI: git@github.com:ToddGBenson/TheHub.git
       BRANCH: ((thehub-branch))
     config:
       platform: linux
+      # [TheHub #62655] git and ssh are baked in, so no apt here any more.
+      image_resource: *ci_tools
       inputs: [{ name: source }]
       outputs: [{ name: infra }]
       run:
@@ -640,11 +663,7 @@ anchors:
             carry_on() { echo "superseded: could not read $1; carrying on as the head (TheHub #62433)."; exit 0; }
             is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
             t=${SUPERSEDED_CALL_TIMEOUT:-45}
-            if ! command -v git >/dev/null 2>&1; then
-              # #59976: IPv4 for apt, as everywhere in this file.
-              echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 2>/dev/null || true
-              { timeout -k 5 60 apt-get update -qq && timeout -k 5 90 apt-get install -y -qq git openssh-client; } >/dev/null 2>&1 || carry_on "git (apt failed or timed out)"
-            fi
+            command -v git >/dev/null 2>&1 || carry_on "git (not on this image)"
             own=$(git -C source rev-parse HEAD 2>/dev/null) || carry_on "this build's commit"
             is_sha "$own" || carry_on "this build's commit (not a sha)"
             # The `pick` / `secrets` pattern: the read-only deploy key, GitHub's
@@ -1486,9 +1505,8 @@ anchors:
       # python image to run a task on, and one that dies before `get: source`
       # has no source to mount. A hook that cannot start reports nothing, which
       # is the exact failure this task was moved to hooks to fix.
-      image_resource:
-        type: registry-image
-        source: { repository: python, tag: "3.14-slim" }
+      # [TheHub #62655] The tools image: git, curl and jq are already in it.
+      image_resource: *ci_tools
       # [#60492] BOTH OPTIONAL. `source` is TheHub, which 87 of this anchor's 88
       # call sites get. `pipelines` is mykronos, which `set-pipeline` gets and
       # which was NOT DECLARED HERE -- so the container never mounted it and
@@ -1525,11 +1543,6 @@ anchors:
               echo "TheHub reporting is not configured; skipping."
               exit 0
             fi
-            # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-            # route is dead, so this must land before apt opens a socket. See the
-            # note at the top of `anchors:`.
-            echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-            apt-get update -qq && apt-get install -y -qq curl jq git >/dev/null 2>&1
 
             # [#61007] AN OUTAGE IS NOT A FAILED GATE. containers #209 reported
             # `trivy=failed` because a 21-second GitHub outage stopped the
@@ -3054,11 +3067,20 @@ jobs:
     # placement it normally runs on the worker the suite is not using. See
     # "The remote lanes" above `unit`.
     serial_groups: [linux-pr]
+    # [TheHub #62655, AC6] Every Hub report here is in a `try:`, as
+    # post-merge's are (#61938, #62349). Build 3193 on #863: `gates` passed
+    # and the check was posted success, then report-to-hub timed out twice,
+    # failed the BUILD and turned the check red; `pick` then skipped the head
+    # as already judged, so a passing PR stayed red. The Hub report is
+    # telemetry; the check, posted from the plan and first in the failure
+    # hooks, is the verdict. A report that does not land is still red in its
+    # own step's log. `test_ci_tools_image.py`.
     on_success:
       do:
-        - <<: *hub_report
-          input_mapping: { source: pr }
-          params: { <<: *hub_params, STAGE: pr_gates, STATUS: success, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
+        - try:
+            <<: *hub_report
+            input_mapping: { source: pr }
+            params: { <<: *hub_params, STAGE: pr_gates, STATUS: success, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
     # The check run FIRST in each failure hook, then the Hub report. The check
     # is what gates the merge; the Hub report is telemetry. `report-to-hub`
     # runs untagged, on the busiest worker, and when it timed out (or found
@@ -3075,9 +3097,10 @@ jobs:
             <<: *check_run
             input_mapping: { source: pr }
             params: { <<: *check_params, JOB: pr-gates, PHASE: end, CONCLUSION: failure }
-        - <<: *hub_report
-          input_mapping: { source: pr }
-          params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: failed, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
+        - try:
+            <<: *hub_report
+            input_mapping: { source: pr }
+            params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: failed, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
     # A Concourse ERROR (a lost worker, a failed image check, no worker
     # satisfying a step) is never a verdict on the pull request's code, so
     # the check says `cancelled` ("could not run, nothing was judged"), not
@@ -3094,14 +3117,16 @@ jobs:
             <<: *check_run
             input_mapping: { source: pr }
             params: { <<: *check_params, JOB: pr-gates, PHASE: end, CONCLUSION: cancelled }
-        - <<: *hub_report
-          input_mapping: { source: pr }
-          params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: errored, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
+        - try:
+            <<: *hub_report
+            input_mapping: { source: pr }
+            params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: errored, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
     on_abort:
       do:
-        - <<: *hub_report
-          input_mapping: { source: pr }
-          params: { <<: *hub_params, STAGE: pr_gates, STATUS: aborted, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
+        - try:
+            <<: *hub_report
+            input_mapping: { source: pr }
+            params: { <<: *hub_params, STAGE: pr_gates, STATUS: aborted, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
     plan:
       - get: ten-minutes
         trigger: true
@@ -3133,7 +3158,6 @@ jobs:
       - task: pick
         tags: [thehub]
         container_limits: {cpu: 512}
-        image: python313
         # PS-7: 2m13s healthy, but container creation alone took 7m35s on a
         # starved worker (build 1343, 2026-11-15) and 10m was hit twice. It
         # runs no pull-request code.
@@ -3145,6 +3169,8 @@ jobs:
           REPO_URI: git@github.com:ToddGBenson/TheHub.git
         config:
           platform: linux
+          # [TheHub #62655] git, ssh and python baked in: no runtime apt.
+          image_resource: *ci_tools
           outputs: [{ name: pr }]
           caches: [{ path: memo }]
           run:
@@ -3153,12 +3179,6 @@ jobs:
               - -ec
               - |
                 set -euo pipefail
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                apt-get update -qq && apt-get install -y -qq git openssh-client >/dev/null
-
                 # The `secrets` lane's pattern: the read-only deploy key,
                 # checked against GitHub's published host key rather than
                 # trusted on first use, and BatchMode so a prompt is an exit
@@ -4973,14 +4993,17 @@ jobs:
       - task: resolve-sha
         tags: [thehub]
         container_limits: {cpu: 512}
-        # 15m, not 5m (2026-12-01): the step installs git with apt at run time, and
-        # under host load that alone took >5m four times running (containers #273,
-        # .1, .2, .3), stopping a production deploy. apt update measured 34 s at 1
-        # CPU unloaded. 62655 replaces runtime apt with a pre-baked image.
+        # 15m, not 5m (2026-12-01): the step installed git with apt at run time,
+        # and under host load that alone took >5m four times running (containers
+        # #273, .1, .2, .3), stopping a production deploy. TheHub #62655 baked git
+        # into `ci_tools`, and the cap STAYS: it counts the container start wait
+        # too (2m16s-4m22s on this host, #1247 review), which no image shortens.
+        # Lower it only from a measured p95 of start wait plus script.
         timeout: 15m
-        image: python
         config:
           platform: linux
+          # [TheHub #62655] git is baked in: no runtime apt.
+          image_resource: *ci_tools
           inputs: [{ name: source }]
           outputs: [{ name: meta }]
           run:
@@ -4989,11 +5012,6 @@ jobs:
               - -ec
               - |
                 set -euo pipefail
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                apt-get update -qq && apt-get install -y -qq git >/dev/null
                 git -C source rev-parse HEAD | tr -d '\n' > meta/sha
                 echo "Building $(cat meta/sha)"
 
@@ -5004,8 +5022,9 @@ jobs:
         container_limits: {cpu: 512}
         # 71m, not 60m (#60002). MEASURED 2026-09-18 over the last 95 successful
         # builds: p50 4.6m, p90 14.9m, worst 50.0m. Target = max(p90 x 5.10,
-        # worst x 1.30) = max(76.0, 65.0) = 76m for the job; `resolve-sha` holds
-        # 5m of that, so 71m here.
+        # worst x 1.30) = max(76.0, 65.0) = 76m for kaniko itself. `resolve-sha`
+        # was 5m beside it then; #1247 made it 15m (and the step's own cap is
+        # what bounds it, not this one), so the job's budget is now 86m.
         #
         # The p90 term binds rather than the worst-run term, which is the case
         # worth noticing: this job's routine is 4.6m and its bad days are 50m, so
@@ -5917,14 +5936,17 @@ jobs:
       - task: resolve-sha
         tags: [thehub]
         container_limits: {cpu: 512}
-        # 15m, not 5m (2026-12-01): the step installs git with apt at run time, and
-        # under host load that alone took >5m four times running (containers #273,
-        # .1, .2, .3), stopping a production deploy. apt update measured 34 s at 1
-        # CPU unloaded. 62655 replaces runtime apt with a pre-baked image.
+        # 15m, not 5m (2026-12-01): the step installed git with apt at run time,
+        # and under host load that alone took >5m four times running (containers
+        # #273, .1, .2, .3), stopping a production deploy. TheHub #62655 baked git
+        # into `ci_tools`, and the cap STAYS: it counts the container start wait
+        # too (2m16s-4m22s on this host, #1247 review), which no image shortens.
+        # Lower it only from a measured p95 of start wait plus script.
         timeout: 15m
-        image: python
         config:
           platform: linux
+          # [TheHub #62655] git is baked in: no runtime apt.
+          image_resource: *ci_tools
           inputs: [{ name: source }]
           outputs: [{ name: meta }]
           run:
@@ -5933,11 +5955,6 @@ jobs:
               - -ec
               - |
                 set -euo pipefail
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                apt-get update -qq && apt-get install -y -qq git >/dev/null
                 git -C source rev-parse HEAD | tr -d '\n' > meta/sha
 
       # -- Which images does TheHub actually run? (#427) ---------------------
@@ -5958,36 +5975,29 @@ jobs:
       - task: derive-estate-images
         tags: [thehub]
         container_limits: {cpu: 512}
-        # 20m, not 10m (2026-12-01): like resolve-sha it installs packages at run
+        # 20m, not 10m (2026-12-01): it installed git and the uploader at run
         # time, and under host load it ran past 10m (containers #272, #273),
-        # refusing a production deploy. 62655 removes the runtime apt.
+        # refusing a production deploy. TheHub #62655 runs it on `ci_tools`,
+        # which carries mykronos.estate_images at ((mykronos-ref)), so it
+        # installs nothing. The cap stays (#1247 review): it counts the start
+        # wait, and is lowered only from a measured p95 of start plus script.
         timeout: 20m
-        image: python
         params:
-          <<: *mykronos_env
           # TheHub's patched images are `${REGISTRY:-localhost:5000}/thehub-*`.
           # Without this the default wins and the worker is asked to pull from
           # its own localhost.
           REGISTRY: ((registry))
         config:
           platform: linux
+          image_resource: *ci_tools
           inputs: [{ name: source }]
-          # [#61007] `infra`: the uploader install below runs before this job
-          # judges anything, so its failure is an outage, not a verdict, and
-          # the job's failure hooks report it that way. See `install_uploader`.
-          outputs: [{ name: estate }, { name: infra }]
+          outputs: [{ name: estate }]
           run:
             path: bash
             args:
               - -ec
               - |
                 set -euo pipefail
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                apt-get update -qq && apt-get install -y -qq git >/dev/null
-                bash -c "$MYKRONOS_INSTALL_UPLOADER"
                 # --set, not the params alone: estate_images ignores the process
                 # environment unless told otherwise, so REGISTRY above reached
                 # nothing and containers 189 (2026-10-15) asked for localhost.

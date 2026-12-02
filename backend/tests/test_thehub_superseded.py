@@ -107,8 +107,9 @@ def test_the_check_is_a_short_host_step_holding_only_the_read_only_key() -> None
 
 
 def test_every_external_call_has_its_own_deadline() -> None:
-    """apt-get, ls-remote and fetch each run under `timeout`, so a hang ends
-    in carry_on, not at the step's cap (the #1244 review, B3)."""
+    """ls-remote and fetch each run under `timeout`, so a hang ends in
+    carry_on, not at the step's cap (the #1244 review, B3). apt-get is gone:
+    git and ssh are baked into ci-tools (TheHub #62655)."""
     script = _script()
     calls = [ln.strip() for ln in script.splitlines()
              if re.search(r"\b(apt-get|ls-remote|fetch)\b", ln) and not ln.strip().startswith("#")]
