@@ -234,10 +234,11 @@ class TestTheReaderReadsWhatThePipelinePrints:
             _step(job, names["DeployVerdictPushStep"])
         # Review B2: the verdict's age is the judgement's, read from the
         # builds of the job promote's `source` passed.
+        judge_job = names["DeployVerdictJudgeJob"]
         gets = [s for s in _job(names["DeployVerdictJob"])["plan"] if s.get("get") == "source"]
-        assert [g.get("passed") for g in gets] == [[names["DeployVerdictJudgeJob"]]]
-        judge = [s for s in _job(names["DeployVerdictJudgeJob"])["plan"] if s.get("get") == "source"]
-        assert len(judge) == 1, "the judgement takes the commit's source version, so input_to lists it"
+        assert [g.get("passed") for g in gets] == [[judge_job]]
+        judged = [s for s in _job(judge_job)["plan"] if s.get("get") == "source"]
+        assert len(judged) == 1, "the judgement takes the commit's source: input_to lists it"
 
     def test_the_real_reader_calls_the_printed_output_clean(self, tmp_path: Path) -> None:
         if shutil.which("pwsh") is None:

@@ -95,7 +95,9 @@ def world(
     judgement."""
     now = time.time()
 
-    def build(id_: int, name: str, job: str, ended: float, status: str = "succeeded") -> dict[str, Any]:
+    def build(
+        id_: int, name: str, job: str, ended: float, status: str = "succeeded",
+    ) -> dict[str, Any]:
         return {"id": id_, "name": name, "job_name": job, "status": status, "end_time": ended}
 
     judged = now - judged_ago
