@@ -24,7 +24,9 @@
 
     WHAT THE SWITCH-BACK DOES. Re-tags the image ids the containers ran
     before the swap as :latest, brings compose up, waits for health and
-    confirms the previous stamp. No registry, no ratchet, no -Restore.
+    confirms BOTH containers: each reports the previous stamp and runs the
+    image id it ran before. Anything less is a failed switch-back. No
+    registry, no ratchet, no -Restore.
 
 .NOTES
     ASCII only. Windows PowerShell 5.1 and pwsh 7 both parse it.
@@ -317,8 +319,9 @@ function Get-ContainerStamp {
 function Invoke-DeploySwitchBack {
     <#
         Puts back the images that ran before the swap: re-tags their ids as
-        :latest, brings compose up, waits for health and confirms the
-        previous stamp. Returns Ok and Detail; never throws.
+        :latest, brings compose up, waits for health and confirms both
+        containers by stamp and by image id. Returns Ok and Detail; never
+        throws.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$BackendImage,
@@ -344,9 +347,31 @@ function Invoke-DeploySwitchBack {
     if (-not $health.Ok) {
         return [pscustomobject]@{ Ok = $false; Detail = "the previous images did not become healthy ($($health.Detail))" }
     }
+    # Both containers, as the way in confirms both (review B3 on #1248): a
+    # backend back on the previous sha beside a frontend still on the new one
+    # is a half switch-back, and a half switch-back failed. The stamp says
+    # which commit; the image id, read the same way it was read before the
+    # swap, says it is exactly the image that ran then.
     $stamp = Get-BackendStamp
     if (-not (Test-SameCommit $stamp $PreviousSha)) {
         return [pscustomobject]@{ Ok = $false; Detail = "the backend reports '$stamp', not $PreviousSha, after the switch-back" }
     }
-    return [pscustomobject]@{ Ok = $true; Detail = "running $stamp again, healthy ($($health.Detail))" }
+    $frontStamp = Get-ContainerStamp -Name 'mykronos-frontend'
+    if (-not (Test-SameCommit $frontStamp $PreviousSha)) {
+        return [pscustomobject]@{ Ok = $false; Detail = ("mykronos-frontend reports '$frontStamp', not $PreviousSha, after the " +
+                "switch-back: only the backend went back") }
+    }
+    foreach ($pair in @(@('mykronos-backend', $BackendImage), @('mykronos-frontend', $FrontendImage))) {
+        $id = $null
+        try { $id = docker inspect -f '{{.Image}}' $pair[0] 2>$null } catch { $id = $null }
+        $id = "$(@($id)[0])".Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $id) {
+            return [pscustomobject]@{ Ok = $false; Detail = "$($pair[0])'s image id could not be read after the switch-back" }
+        }
+        if ($id -cne $pair[1]) {
+            return [pscustomobject]@{ Ok = $false; Detail = "$($pair[0]) runs image $id, not the previous $($pair[1]), after the switch-back" }
+        }
+    }
+    return [pscustomobject]@{ Ok = $true; Detail = ("running $stamp again on both containers, the previous image ids, " +
+            "healthy ($($health.Detail))") }
 }
