@@ -827,7 +827,8 @@ anchors:
 
   # -- The gating lane: a linux worker first, then this host (TheHub #62325)
   #
-  # `unit` gates build, containers, Oracle and both deploys, so the rule for
+  # `unit` gates Oracle and both deploys (and, until TheHub #62433, build
+  # and containers), so the rule for
   # the suites above (no linux worker: ERRORED, `linux_absent`) would stop
   # every deploy whenever the laptops are off. Its tag is a preference, not
   # a pin, as mykronos.yml's `unit` and `frontend` are (mykronos #1213,
@@ -2116,8 +2117,12 @@ jobs:
       - get: half-hourly
         trigger: true
         attempts: *retry_fetch
+      # [TheHub #62433] A merge is graded when it lands, not at the next tick
+      # (up to 30m later): the verdict needs this job's grade. The tick stays,
+      # to re-grade a red; the watermark makes a tick on a graded tip a no-op.
       - get: source
         attempts: *retry_fetch
+        trigger: true
       - get: python
         attempts: *retry_fetch
       - <<: *preflight
@@ -2738,16 +2743,27 @@ jobs:
   # Every build and scan job below is in exactly one of three serial lanes, so
   # at most three of them run at a time (TheHub #60928, D-172):
   #
-  #   unit-chain  unit -> build -> containers. The commit's critical path:
-  #               `build` is `passed: [unit]` and `containers` is
-  #               `passed: [build]`, so nothing else may queue in front of it.
+  #   unit-chain  build -> containers: the image chain, kaniko then trivy,
+  #               both on this host. `containers` is `passed: [build]`, so
+  #               nothing else may queue in front of it. [TheHub #62433]
+  #               `unit` left it: since #62325 its tier runs on a linux
+  #               worker, so holding this lane for its 27-34 minutes only
+  #               made build wait, and build no longer waits for unit.
   #   scanners    qa, secrets, sast, dependencies, iac, prompt-evals,
   #               ai-models, remediate. ~21m of median work, run while the
   #               unit tier does.
   #   dast        every DAST lane plus the host jobs off the commit's
   #               clock: api-inventory, functional-demo, cicd-drift
   #               (quarterly). Idle for a commit's first ~35m, until
-  #               deploy-demo has passed. Also image-refresh (daily),
+  #               deploy-demo has passed. [TheHub #62433] So `unit` waits
+  #               here: its remote run (27-34m) fits that idle window, and
+  #               its fallback on this host (a heavy run, #62325) still sits
+  #               in one of the three host lanes. The cost: a daily DAST or
+  #               image-refresh run already going when a merge lands delays
+  #               that merge's unit by its own run, and api-inventory can wait
+  #               one unit run; neither is on the verdict's critical path
+  #               (build -> container-tiers, ~42m replayed,
+  #               test_thehub_fast_deploy.py). Also image-refresh (daily),
   #               whose kaniko build is remote but whose trivy scan and
   #               publish are not. post-merge, container-tiers, pr-gates and
   #               gate-smoke were here too, and left for the remote lanes
@@ -2788,8 +2804,9 @@ jobs:
   # container-tiers run held every DAST lane, every PR verdict and the daily
   # image refresh behind it. The heavy tasks of four jobs now run on the
   # remote `linux` workers (linux-1 and linux-2, another machine on the LAN,
-  # 5g and 4 CPU each, containerd), and those jobs left `dast` and
-  # `pytest-memory` for lanes of their own:
+  # 5g and 3 CPU each, containerd; the CPU read 4 until TheHub #62433
+  # measured it), and those jobs left `dast` and `pytest-memory` for lanes
+  # of their own:
   #
   #   linux-suites  post-merge (`grade`) and container-tiers (`tiers`): the
   #                 two full suites, one at a time, so they never share one
@@ -3725,7 +3742,8 @@ jobs:
 
   - name: unit
     public: true
-    serial_groups: [unit-chain, pytest-memory]
+    # [TheHub #62433] `dast`, not `unit-chain`: see "The lanes" above.
+    serial_groups: [dast, pytest-memory]
     on_success:
       do:
         - <<: *hub_report
@@ -4837,10 +4855,12 @@ jobs:
         - <<: *hub_report
           params: { <<: *hub_params, STAGE: package_artifact, STATUS: aborted, TARGET_ENV: prod }
     plan:
+      # [TheHub #62433] Straight from the trigger, beside `unit`, not after it:
+      # container-tiers runs deploy.sh's unit tier again in this image, and
+      # oracle-gate's passed list still holds unit before anything deploys.
       - get: source
         attempts: *retry_fetch
         trigger: true
-        passed: [unit]
       - get: python
         attempts: *retry_fetch
       - <<: *preflight
