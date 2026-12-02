@@ -4973,7 +4973,11 @@ jobs:
       - task: resolve-sha
         tags: [thehub]
         container_limits: {cpu: 512}
-        timeout: 5m
+        # 15m, not 5m (2026-12-01): the step installs git with apt at run time, and
+        # under host load that alone took >5m four times running (containers #273,
+        # .1, .2, .3), stopping a production deploy. apt update measured 34 s at 1
+        # CPU unloaded. 62655 replaces runtime apt with a pre-baked image.
+        timeout: 15m
         image: python
         config:
           platform: linux
@@ -5913,7 +5917,11 @@ jobs:
       - task: resolve-sha
         tags: [thehub]
         container_limits: {cpu: 512}
-        timeout: 5m
+        # 15m, not 5m (2026-12-01): the step installs git with apt at run time, and
+        # under host load that alone took >5m four times running (containers #273,
+        # .1, .2, .3), stopping a production deploy. apt update measured 34 s at 1
+        # CPU unloaded. 62655 replaces runtime apt with a pre-baked image.
+        timeout: 15m
         image: python
         config:
           platform: linux
@@ -5950,7 +5958,10 @@ jobs:
       - task: derive-estate-images
         tags: [thehub]
         container_limits: {cpu: 512}
-        timeout: 10m
+        # 20m, not 10m (2026-12-01): like resolve-sha it installs packages at run
+        # time, and under host load it ran past 10m (containers #272, #273),
+        # refusing a production deploy. 62655 removes the runtime apt.
+        timeout: 20m
         image: python
         params:
           <<: *mykronos_env
