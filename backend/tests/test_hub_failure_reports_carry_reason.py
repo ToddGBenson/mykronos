@@ -331,7 +331,9 @@ def test_the_exit_trap_records_the_code_after_the_task_changes_directory(tmp_pat
         pytest.skip("bash is required")
     for job, task in _trap_tasks():
         script = task["config"]["run"]["args"][-1]
-        head = script[: script.index("\n", script.index("trap '")) + 1]
+        # Up to and including the EXIT trap, not the first trap: pr-gates'
+        # gates sets its TERM guard just before it (TheHub #62588).
+        head = script[: script.index("\n", script.index("' EXIT\n")) + 1]
         root = tmp_path / f"{job}-{task['task']}-{code}"
         (root / "hub_log").mkdir(parents=True)
         (root / "source").mkdir()
