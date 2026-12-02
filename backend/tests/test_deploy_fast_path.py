@@ -150,6 +150,7 @@ def deploy(
     breach_at: int = 0, fail_health: bool = False, healthz_down: bool = False,
     no_way_back: bool = False, access_lines: list[str] | None = None,
     sleep_throws: bool = False, frontend_lags: bool = False,
+    registry: str | None = "localhost:5000",
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -187,6 +188,7 @@ def deploy(
     notes.unlink(missing_ok=True)
     args = " ".join(f"'{a}'" if " " in a else a for a in extra)
     flags = ("-Fast " if fast else "") + ("" if start else "-NoStart ")
+    flags += f"-Registry {registry} " if registry else ""
     ps_bool = {True: "$true", False: "$false"}
     program = f"""
 $env:MYKRONOS_DEPLOY_LOCK_DIR = '{tmp_path / "deploy.lock"}'
@@ -264,7 +266,7 @@ function Start-Sleep {{
   }}
 }}
 try {{
-  & '{mk / "deploy.ps1"}' -Tag {tag} -Registry localhost:5000 {flags}{args} *>&1 |
+  & '{mk / "deploy.ps1"}' -Tag {tag} {flags}{args} *>&1 |
     ForEach-Object {{ "$_" }}
   "EXIT-STAMP $global:Current"
   exit 0
@@ -419,6 +421,16 @@ class TestAGreenVerdictSwapsAtOnceAndWatches:
 
         samples = [c for c in r["docker"] if "RestartCount" in c and c.endswith("mykronos-backend")]
         assert len(samples) == 61, len(samples)   # the baseline, then 60, 15 s apart
+
+    def test_without_a_registry_it_pulls_from_the_one_the_verdict_names(
+        self, tmp_path: Path,
+    ) -> None:
+        """The digests are the LAN registry's; GHCR's builds have others."""
+        r = deploy(tmp_path, world(), start=False, registry=None)
+
+        assert r["code"] == 0, r["output"]
+        assert f"pull localhost:5000/mykronos-backend@{BACK}" in r["docker"]
+        assert not any("ghcr.io" in c for c in r["docker"])
 
     def test_no_start_pulls_by_digest_and_changes_nothing_running(self, tmp_path: Path) -> None:
         r = deploy(tmp_path, world(), start=False)
