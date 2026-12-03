@@ -8,14 +8,16 @@ against the commit R is running now (the *baseline*, D):
     LEDGER), or C carries an open critical or high finding that D did not -
     by its own severity, by a KEV boost to high or critical, or as a member of
     a high or critical toxic combination;
-(b) once R's score has been below the No-Go threshold (`policy.no_go`), a
-    No-Go is a hard refusal. The first crossing is recorded per repository in
+(b) once R's score has been below the No-Go threshold (`policy.no_go`), the
+    repository is latched: the first crossing is recorded per repository in
     `oracle_ratchet_latches` and never cleared by code. Operator decision
-    2026-11-15, which replaces (b) as literally applied: while latched and the
-    candidate is still No-Go, a deploy is ALLOWED only when it lowers the
-    score by more than the tolerance and introduces no critical or high
-    (`lowered_while_latched`); everything else is refused, with no repair
-    exemption;
+    2026-12-03 (D-185), replacing the 2026-11-15 rule that a latched No-Go
+    must LOWER the score by more than the tolerance: while latched, a deploy
+    is NO WORSE than what runs or it is refused. It is allowed when it
+    introduces no critical or high and its score does not exceed the running
+    score plus what is left of the creep tolerance
+    (`no_worse_while_latched`), which is rule (a); the latch adds no refusal
+    of its own;
 (c) the gate FAILS CLOSED: no decision for C, an unknown baseline, or an
     evaluation that could not be completed is a refusal with a named reason;
 (d) a fix that lowers the score is allowed while R is still No-Go (unlatched).
@@ -90,13 +92,18 @@ reconstructed the same way, so C lacks what the commits after it introduced
 and carries again what they fixed, and a rollback past a security fix is
 refused as introducing it.
 
+ONLY THE POST WRITES (TheHub #62760). `evaluate(record=False)`, the GET,
+writes nothing: it reads the latch, and settles the creep ledger in memory
+to answer with the creep the next deploy would see. `record=True`, the POST
+deploy.ps1 sends, also latches, settles and records an allowed rise.
+
 THE CREEP LEDGER. The tolerance absorbs one small rise, not a series: ten
 deploys at +0.4 each are +4.0, and a change could be split on purpose to stay
 under 0.5. `oracle_ratchet_creep` keeps each repository's accumulated rise.
 A deploy is refused `score_raised` when that plus its own rise passes the
-tolerance. The gate learns that a deploy went through from the next question:
-an allow records its delta as pending against the candidate sha, and the next
-check that names that sha as the running baseline adds it (a lowering
+tolerance. The gate learns that a deploy went through from the next recorded
+question: an allowed POST records its delta as pending against the candidate
+sha, and the next POST that names that sha as the running baseline adds it (a lowering
 subtracts, never below zero). A running sha that is not pending (a `-Force`
 deploy, a deploy by hand, or an entry the 50-entry cap evicted) is measured
 from the last confirmed sha over the current snapshot, and that rise is
@@ -177,7 +184,6 @@ BASELINE_DISAGREES = "baseline_disagrees"
 EVALUATION_FAILED = "evaluation_failed"
 SCORE_RAISED = "score_raised"
 INTRODUCED_BLOCKING = "introduced_blocking"
-LATCHED_NO_GO = "latched_no_go"
 NOT_ENFORCEABLE = "not_enforceable"
 
 # Allow codes, so an allow says which rule let it through.
@@ -185,7 +191,9 @@ NOT_RAISED = "not_raised"
 LOWERED = "lowered"
 LOWERED_WHILE_NO_GO = "lowered_while_no_go"
 UNCHANGED_WHILE_NO_GO = "unchanged_while_no_go"
-LOWERED_WHILE_LATCHED = "lowered_while_latched"
+#: Operator decision 2026-12-03 (D-185). It replaced `lowered_while_latched`,
+#: and the latch's own refusal `latched_no_go` is no longer given.
+NO_WORSE_WHILE_LATCHED = "no_worse_while_latched"
 
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
 
@@ -325,30 +333,20 @@ def judge(
             + f"; tolerance {tolerance:g} in total).",
         ))
     lowered = delta < -tolerance
-    if latched and candidate_score >= no_go and not (lowered and not blocking_ids):
-        refusals.append(Reason(
-            LATCHED_NO_GO,
-            f"The repository has been below No-Go ({no_go:g}) before, so a No-Go deploy is "
-            f"refused unless it lowers the score by more than {tolerance:g} and introduces "
-            f"no critical or high (D-183 (b), operator decision 2026-11-15). This deploy "
-            f"scores {candidate_score:.2f} ({delta:+.2f})"
-            + (
-                "; the change itself does not raise it, so the No-Go is the backlog: "
-                "lower it below the threshold, or override with a recorded reason."
-                if delta <= tolerance else "."
-            ),
-        ))
+    # The latch adds no refusal of its own: while latched, a deploy must be no
+    # worse, which is exactly what the two refusals above test (D-185).
     if refusals:
         return Judgement(False, refusals)
 
     if candidate_score >= no_go:
         if latched:
             return Judgement(True, [Reason(
-                LOWERED_WHILE_LATCHED,
-                f"Still No-Go at {candidate_score:.2f} on a repository that has been below "
-                f"{no_go:g}, but this deploy lowers the score by {-delta:.2f} (more than "
-                f"{tolerance:g}) and introduces no critical or high, so it is allowed "
-                "(D-183 (b), operator decision 2026-11-15)." + pending,
+                NO_WORSE_WHILE_LATCHED,
+                f"No-Go at {candidate_score:.2f} on a repository that has been below "
+                f"{no_go:g}, but this deploy is no worse than what runs ({delta:+.2f}"
+                + (f"; +{creep:.2f} of the {tolerance:g} tolerance already spent" if creep else "")
+                + ") and introduces no critical or high, so it is allowed (D-183 (b) as "
+                "amended by D-185, operator decision 2026-12-03)." + pending,
             )])
         code = LOWERED_WHILE_NO_GO if lowered else UNCHANGED_WHILE_NO_GO
         return Judgement(True, [Reason(
@@ -525,6 +523,7 @@ def settle_creep(
     deployed_sha: str,
     *,
     measure: Callable[[str, str], float],
+    write: bool = True,
 ) -> float:
     """The repository's accumulated rise, after accounting for what now runs.
 
@@ -542,14 +541,16 @@ def settle_creep(
     creep".
 
     The write is a compare-and-swap against what was read (`_write_creep`),
-    retried on a lost race, and `measure` runs outside any transaction.
+    retried on a lost race, and `measure` runs outside any transaction. With
+    `write=False` (the read-only GET) the same value is computed and nothing
+    is written.
     """
     deployed = (deployed_sha or "").strip().lower()
     measured: dict[tuple[str, str], float] = {}
     for _ in range(_SWAP_ATTEMPTS):
         seen = _read_creep(db, repo_full_name)
         if seen is None:
-            if not deployed:
+            if not deployed or not write:
                 return 0.0
             if _write_creep(
                 db, repo_full_name, None,
@@ -573,6 +574,8 @@ def settle_creep(
         else:
             delta = 0.0  # the starting point: nothing earlier to measure from
         settled = max(0.0, accepted + delta)
+        if not write:
+            return settled
         if _write_creep(
             db, repo_full_name, seen,
             accepted_creep=settled, confirmed_sha=deployed, pending_json="{}",
@@ -1312,9 +1315,13 @@ def evaluate(
     deployed: str | None,
     *,
     self_build_sha: str = "",
+    record: bool = False,
 ) -> DeployGate:
     """Judge a deploy of `commit` over the running baseline. Never raises:
-    anything that goes wrong is a refusal that names it (rule (c))."""
+    anything that goes wrong is a refusal that names it (rule (c)).
+
+    Writes nothing unless `record` (TheHub #62760): only then does it latch,
+    settle the creep ledger and record an allowed rise as pending."""
     catalog = engine.catalog
     policy = engine.policy
     commit = commit.strip().lower()
@@ -1408,7 +1415,7 @@ def evaluate(
                     )
                 return float(scratch.candidate_score) - float(scratch.baseline_score or 0.0)
 
-            creep = settle_creep(db, repo_full_name, d, measure=measure)
+            creep = settle_creep(db, repo_full_name, d, measure=measure, write=record)
             gate.accepted_creep = round(creep, 2)
             if fresh.recommendation not in BANDS:
                 candidate_recommendation = fresh.recommendation
@@ -1423,11 +1430,10 @@ def evaluate(
             if gate.candidate_score is not None and gate.baseline_score is not None:
                 gate.score_delta = round(gate.candidate_score - gate.baseline_score, 2)
             # The backlog as it stands now is R's score: latch on it, from the
-            # fresh evaluation and its own recommendation, before judging. A
-            # latch set here is read back and judged on in this same call: the
-            # backlog now is below No-Go, but the candidate (an older commit,
-            # or a rollback) can still be No-Go, and (b) then refuses it.
-            if note_score(
+            # fresh evaluation and its own recommendation, before judging, and
+            # read the latch back so the answer reports it. A recorded question
+            # only: a GET writes nothing.
+            if record and note_score(
                 db, repo_full_name, raw_score=current_raw,
                 recommendation=fresh.recommendation, policy=policy,
                 commit_sha=d if gate.direction == "rollback" else c, source="deploy_gate",
@@ -1459,7 +1465,7 @@ def evaluate(
         creep=creep,
         fix_credit_pending=gate.fix_credit_pending,
     )
-    if outcome.allow and gate.score_delta is not None and gate.direction != "same":
+    if record and outcome.allow and gate.score_delta is not None and gate.direction != "same":
         try:
             record_pending(
                 db, repo_full_name, candidate=gate.commit_sha,

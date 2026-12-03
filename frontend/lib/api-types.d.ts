@@ -2993,10 +2993,14 @@ export interface paths {
          *     The deploy ratchet. Refuses a deploy that raises the repository's risk
          *     score beyond a 0.5 tolerance (summed across deploys) or brings an open
          *     critical or high the running commit lacks (by severity, KEV boost or a
-         *     toxic combination); once the repository has been below No-Go, refuses a
-         *     No-Go unless it lowers the score by more than the tolerance and brings no
-         *     critical or high; allows a fix that lowers the score while it is still
-         *     No-Go.
+         *     toxic combination). Once the repository has been below No-Go it is
+         *     latched, and a deploy must be no worse than what runs: the same two
+         *     refusals, nothing more (D-185, operator decision 2026-12-03). Allows a
+         *     fix that lowers the score while it is still No-Go.
+         *
+         *     **Read-only** (TheHub #62760): it sets no latch and writes nothing to the
+         *     creep ledger; `accepted_creep` is what the next recorded deploy would
+         *     settle. The deploy itself asks `POST` on this path, which does the writes.
          *
          *     **MyKronos only, for now.** Any other repository is refused
          *     `not_enforceable`: its baseline would be the caller's word, and its scan
@@ -3011,10 +3015,7 @@ export interface paths {
          *     Both scores are measured over one findings snapshot, now, so a CVE
          *     published since the deployed commit was scanned moves both equally.
          *
-         *     Readable by viewers as `/decisions/by-commit` is (the deploy host holds a
-         *     viewer token). Can set the repository's latch as a side effect, which is
-         *     monotonic and idempotent, and records an allowed rise in the creep ledger
-         *     until the commit is seen running.
+         *     Readable by viewers as `/decisions/by-commit` is.
          *
          *     An answer is reused for a few seconds while nothing it read has changed
          *     (the lake's files, the latch, the creep ledger), so a caller polling it
@@ -3025,7 +3026,22 @@ export interface paths {
          */
         get: operations["deploy_gate_check_api_oracle_deploy_gate_get"];
         put?: never;
-        post?: never;
+        /**
+         * Deploy Gate Record
+         * @description The deploy's own question: the GET's answer, recorded (TheHub #62760).
+         *
+         *     Judged exactly as `GET` on this path, and then written: the repository's
+         *     latch is set if this measurement is its first below No-Go, the creep
+         *     ledger is settled against the running commit, and an allowed rise is
+         *     recorded as pending until that commit is seen running. `deploy.ps1` asks
+         *     this before it pulls anything; a watch, a dashboard or a readiness check
+         *     asks the GET.
+         *
+         *     The admin token only (`HumanDep`), as `POST /api/releases` is: it is held
+         *     by the deploy host, and an agent credential may read the gate but not
+         *     move its ledger. Never cached: every call is evaluated and recorded.
+         */
+        post: operations["deploy_gate_record_api_oracle_deploy_gate_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7556,7 +7572,7 @@ export interface components {
         DeployGateLatch: {
             /**
              * Latched
-             * @description Whether the repository's score has ever been below the No-Go threshold. Once true, a No-Go deploy is a hard refusal (D-183 (b)).
+             * @description Whether the repository's score has ever been below the No-Go threshold. Once true, a No-Go deploy must be no worse than what runs (D-183 (b), D-185).
              */
             latched: boolean;
             /** Latched At */
@@ -7694,7 +7710,7 @@ export interface components {
         DeployGateReason: {
             /**
              * Code
-             * @description Stable. Refusals: `no_decision`, `not_assessed`, `baseline_unknown`, `baseline_disagrees`, `evaluation_failed`, `introduced_blocking`, `score_raised`, `latched_no_go`, `not_enforceable`. Allows: `not_raised`, `lowered`, `unchanged_while_no_go`, `lowered_while_no_go`, `lowered_while_latched`.
+             * @description Stable. Refusals: `no_decision`, `not_assessed`, `baseline_unknown`, `baseline_disagrees`, `evaluation_failed`, `introduced_blocking`, `score_raised`, `not_enforceable`. Allows: `not_raised`, `lowered`, `unchanged_while_no_go`, `lowered_while_no_go`, `no_worse_while_latched`.
              */
             code: string;
             /** Message */
@@ -19058,6 +19074,39 @@ export interface operations {
         };
     };
     deploy_gate_check_api_oracle_deploy_gate_get: {
+        parameters: {
+            query: {
+                repo: string;
+                commit: string;
+                deployed?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeployGateOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deploy_gate_record_api_oracle_deploy_gate_post: {
         parameters: {
             query: {
                 repo: string;

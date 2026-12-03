@@ -260,6 +260,8 @@ ROUTES: dict[str, str] = {
     "GET /api/oracle/environmental-shadow": PRINCIPAL,
     "GET /api/oracle/term-analytics": PRINCIPAL,
     "GET /api/oracle/deploy-gate": PRINCIPAL,
+    # TheHub #62760: the deploy's recorded question moves the ratchet's ledger.
+    "POST /api/oracle/deploy-gate": HUMAN,
     "GET /api/oracle/decisions/by-commit/{commit_sha}": PRINCIPAL,
     "GET /api/oracle/decisions/{repo_id}": PRINCIPAL,
     "POST /api/oracle/decisions/{decision_id}/override": HUMAN,

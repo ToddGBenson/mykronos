@@ -3,6 +3,8 @@
 **2026-11-15.** **Status:** Decided (operator), implemented for MyKronos's deploy only. Every other repository, TheHub included, is refused `not_enforceable` until the platform keeps a per-branch first-sighting record and a trusted baseline for it (point 13)
 **Story:** operator decision 2026-11-15 ("ratchet") · supersedes D-126's fail-open posture and D-159 for deploys · follows D-048, #734, TheHub #61063
 
+**Amended 2026-12-03 by [D-185](D-185-while-latched-a-deploy-must-be-no-worse-and-the-deploy-gate-get-is-read-only.md)** (operator decision 2026-12-03, TheHub #62760). The latch rule of the 2026-11-15 amendment below (a latched No-Go ships only when it lowers the score by more than the tolerance; `lowered_while_latched`, `latched_no_go`) is replaced: while latched, a deploy must be no worse than what runs, which is rule (a) with the creep ledger (`no_worse_while_latched`). And `GET /api/oracle/deploy-gate` is read-only: the latch and creep-ledger writes in points 1, 7 and 8 happen on `POST` to the same path, which `deploy.ps1` asks. Where this file says otherwise, D-185 holds.
+
 **The decision (operator, 2026-11-15), as given.**
 
 > The oracle verdict is enforced on deploys of TheHub and MyKronos as follows:

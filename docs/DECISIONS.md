@@ -50,6 +50,7 @@ Format: `D-nnn` / status / the decision / why / spec follow-up (if any).
 - [D-181 — A worker on another host registers over the TSA on the LAN address and runs compute steps only](decisions/D-181-a-worker-on-another-host-registers-over-the-tsa-and-runs-compute-steps-only.md)
 - [D-182 — Agents log in to Concourse as a second local user holding `pipeline-operator` on main](decisions/D-182-agents-log-in-to-concourse-as-pipeline-operator.md)
 - [D-183 — A deploy may not raise the risk of what is running, and the gate fails closed](decisions/D-183-a-deploy-may-not-raise-the-risk-of-what-is-running-and-the-gate-fails-closed.md)
+- [D-185 — While latched, a deploy must be no worse than what runs, and the deploy-gate GET is read-only](decisions/D-185-while-latched-a-deploy-must-be-no-worse-and-the-deploy-gate-get-is-read-only.md)
 
 <!-- decisions-index:end -->
 
