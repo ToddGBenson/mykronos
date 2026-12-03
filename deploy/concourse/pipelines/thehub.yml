@@ -3010,7 +3010,8 @@ jobs:
   # and spec 15 §7 refuse. Pushing a branch here takes write access. A head on
   # ((thehub-branch)) itself is skipped: the lanes above own that commit's check.
   #
-  # **Once per head.** The pick posts a `start` for the newest unjudged head,
+  # **Once per head.** The pick posts a `start` for the oldest unjudged head
+  # (by committer time, then pull request number: TheHub #62599),
   # and Mykronos answers `unchanged` with the existing verdict when that head
   # already has one ("a start never reopens a verdict"). A completed head is
   # then remembered in the job's cache, so later ticks do not ask again. A
@@ -3191,6 +3192,37 @@ jobs:
 
                 GIT_SSH_COMMAND="$ssh_cmd" git ls-remote "$REPO_URI" 'refs/heads/*' 'refs/pull/*/head' 'refs/pull/*/merge' > /tmp/refs
 
+                # -- head times, begin
+                # [TheHub #62599] The head that has waited longest is judged
+                # first, as keel's and binnacle's pr-pick do since TheHub
+                # #62064. Newest pull request first let every push to a higher
+                # number jump an older unjudged head (#830 and #835 waited
+                # while #836-#839 were judged, 2026-11-30). Each open head on a
+                # branch here is fetched for its committer time: commits only
+                # (depth 1, no trees), into a scratch repository nothing else
+                # reads, with the same deploy key. Best effort: a failed fetch
+                # leaves no time, and the pick then orders by pull request
+                # number, oldest first. "<sha> <committer time>" per line.
+                : > /tmp/times
+                awk '$2 ~ /^refs\/heads\// { tip[$1] = 1 }
+                     $2 ~ /^refs\/pull\/[0-9]+\/head$/ { head[$2] = $1 }
+                     $2 ~ /^refs\/pull\/[0-9]+\/merge$/ { merge[$2] = 1 }
+                     END { for (r in head) { m = r; sub(/head$/, "merge", m)
+                           if ((m in merge) && (head[r] in tip)) print r, head[r] } }' /tmp/refs > /tmp/open-heads
+                if [ -s /tmp/open-heads ]; then
+                  rm -rf /tmp/dates
+                  git init -q --bare /tmp/dates
+                  if timeout 120 env GIT_SSH_COMMAND="$ssh_cmd" git -C /tmp/dates fetch -q --no-tags \
+                      --depth 1 --filter=tree:0 "$REPO_URI" $(awk '{ print $1 }' /tmp/open-heads); then
+                    while read -r ref sha; do
+                      if ct=$(git -C /tmp/dates log -1 --format=%ct "$sha" 2>/dev/null); then
+                        printf '%s %s\n' "$sha" "$ct" >> /tmp/times
+                      fi
+                    done < /tmp/open-heads
+                  fi
+                fi
+                # -- head times, end
+
                 python3 - <<'PICK'
                 import json, os, re, time, urllib.error, urllib.request
 
@@ -3218,8 +3250,20 @@ jobs:
                     if tips[sha] == branch or sha == refs.get(f"refs/heads/{branch}"):
                         continue  # the develop lanes own this commit's check
                     heads.append((n, sha, tips[sha]))
-                heads.sort(reverse=True)
-                print(f"{len(heads)} open same-repository pull request head(s)")
+                # [TheHub #62599] Oldest head first, by its committer time (see
+                # "head times" above), then by pull request number. A head with
+                # no time goes after every dated one; with none, by number.
+                times = {}
+                times_file = os.environ.get("PR_TIMES", "/tmp/times")
+                if os.path.exists(times_file):
+                    for line in open(times_file, encoding="utf-8"):
+                        parts = line.split()
+                        if len(parts) == 2 and parts[1].isdigit():
+                            times[parts[0]] = int(parts[1])
+                heads.sort(key=lambda h: (times.get(h[1], float("inf")), h[0]))
+                if heads and not any(sha in times for _, sha, _ in heads):
+                    print("No head's commit time could be read; judging by pull request number, oldest first.")
+                print(f"{len(heads)} open same-repository pull request head(s), the longest-waiting first")
 
                 memo = "memo/judged"
                 judged = set()
