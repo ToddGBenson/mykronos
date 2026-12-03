@@ -27,6 +27,11 @@ BeforeAll {
             Attempts      = @()
             RollbackAvailable = $true
             Ratchet       = [pscustomobject]@{ allow = $true; verdict = 'allow'; reasons = @([pscustomobject]@{ code = 'not_raised'; message = 'ok' }) }
+            # TheHub #62774: the forward deploy takes -Fast, so a green input has
+            # a clean stored verdict and a way back.
+            Fast          = $true
+            FastVerdict   = [pscustomobject]@{ State = 'clean'; Kind = 'green'; Detail = 'promote #232 (deploy-verdict)'; Build = 'promote #232' }
+            WayBack       = $true
             Mode          = 'Live'
         }
     }

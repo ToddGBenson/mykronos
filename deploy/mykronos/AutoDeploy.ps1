@@ -34,6 +34,18 @@
       ratchet_refused       the ratchet refused it (score raised, an
                             introduced critical or high, a latched No-Go,
                             no decision yet); deploy.ps1 would refuse too
+      verdict_pending       the verdict promote stored for the sha is still
+                            being computed (a promote, oracle-gate or
+                            publish build for it is running); deploy.ps1
+                            -Fast would refuse it (digest_unverified), so wait
+      verdict_unjudged      the stored verdict is not clean (missing,
+                            not-promoted, not-judged, inconsistent, stale,
+                            not-built-by-ci); -Fast would refuse it
+      verdict_unread        the stored verdict could not be read: fail
+                            closed, a skip and never a pass
+      no_way_back           the running containers' image ids could not be
+                            read, so -Fast could not switch back and would
+                            refuse it (no_way_back)
       rollback_unavailable  the images of the sha production runs now are
                             not on this host and in the registry, so a
                             failed deploy would have no way back
@@ -85,6 +97,20 @@
     The forward deploy is always passed the decision's FULL 40-character
     lowercase sha (Get-DeployScriptArgumentList -RequireFullSha): a short
     tag can name two commits, and TheHub's deploy script refuses one.
+
+    -FAST'S OWN QUESTIONS COME FIRST (TheHub #62774). The forward deploy
+    takes deploy.ps1 -Fast, which refuses before anything moves when the
+    verdict promote stored for the sha is not clean (digest_unverified) or
+    when it cannot read the running image ids it keeps as its way back
+    (no_way_back). Left to deploy.ps1, each of those was a Deploy line,
+    a lock, an incident and a spent retry for a sha that could not ship.
+    The decision now asks both first, answered by deploy.ps1's own readers
+    (Get-DeployVerdict in DeployVerdict.ps1, Get-SwitchBackImage in
+    DeployWatch.ps1), so Deploy means -Fast will not refuse it for either.
+    Asked only when the forward deploy takes -Fast and only about a sha that
+    would replace what runs. An unread answer is a skip (verdict_unread,
+    no_way_back), never a pass: deploy.ps1 -Fast refuses on the same
+    unread answer, so deferring to it would change nothing but the noise.
 
     ASCII only.
 #>
@@ -343,7 +369,8 @@ function Step-AutoDeployStreak {
         reason, so a watcher that is stuck (a lock left by a killed run, a
         sealed Vault, an unreadable Docker) says so once instead of skipping
         silently forever. Waiting states are not blocking: ready, quiet
-        hours, already running, already attempted, waiting for promote.
+        hours, already running, already attempted, waiting for promote,
+        waiting for the stored verdict (verdict_pending).
         Returns the new streak (Reason, Count, Alerted) and Alert: $true on
         exactly the tick the count reaches Threshold, once per streak.
     #>
@@ -352,7 +379,7 @@ function Step-AutoDeployStreak {
         [AllowNull()][string]$Reason,
         [int]$Threshold = 6
     )
-    $waiting = @('ready', 'quiet_hours', 'already_running', 'already_attempted', 'main_ahead_of_promote')
+    $waiting = @('ready', 'quiet_hours', 'already_running', 'already_attempted', 'main_ahead_of_promote', 'verdict_pending')
     if (-not $Reason -or $waiting -contains $Reason) {
         return [pscustomobject]@{ Reason = $Reason; Count = 0; Alerted = $false; Alert = $false }
     }
@@ -402,6 +429,18 @@ function Get-AutoDeployDecision {
         # .reasons, as GET /api/oracle/deploy-gate returns it, or $null when
         # it could not be asked. Only allow = true and verdict = 'allow' pass.
         [AllowNull()][object]$Ratchet = $null,
+        # [TheHub #62774] $true when the forward deploy takes deploy.ps1
+        # -Fast (the watcher passes -not $NoFast). Then the two answers
+        # below are required, and an unread one is a skip.
+        [bool]$Fast = $true,
+        # Get-DeployVerdict's answer for the promoted sha (DeployVerdict.ps1):
+        # .State clean | pending | unjudged | unasked, with .Kind and
+        # .Detail; $null when it could not be asked. Only clean passes.
+        [AllowNull()][object]$FastVerdict = $null,
+        # The boolean $true when the running containers' image ids could be
+        # read (Get-SwitchBackImage, DeployWatch.ps1): -Fast's way back.
+        # Anything else is no_way_back.
+        [AllowNull()][object]$WayBack = $null,
         # not_attempted runs of one sha allowed per window before retry_cap.
         [int]$RetryCap = 3,
         [int]$RetryWindowHours = 24,
@@ -467,6 +506,35 @@ function Get-AutoDeployDecision {
         $said = @($Ratchet.reasons | ForEach-Object { "[$($_.code)] $($_.message)" }) -join ' '
         Add-Reason 'ratchet_refused' ("the deploy ratchet refused $(Get-Short $promoted) over " +
             "$(Get-Short $RunningSha): $said")
+    }
+    # 2c. Would deploy.ps1 -Fast refuse it before anything moves (TheHub
+    #     #62774)? Only about a sha that would replace what runs, and only
+    #     when the forward deploy takes -Fast. Fail closed, like the ratchet.
+    $candidate = ($promotedOk -and $RunningSha -and -not (Test-ShaMatch $promoted $RunningSha))
+    if ($Fast -and $candidate) {
+        $hasState = ($null -ne $FastVerdict -and $FastVerdict -isnot [string] -and
+            $null -ne $FastVerdict.PSObject.Properties['State'])
+        $state = $(if ($hasState) { [string]$FastVerdict.State } else { '' })
+        $kind = $(if ($hasState -and $FastVerdict.Kind) { [string]$FastVerdict.Kind } else { 'unknown' })
+        $read = $(if ($hasState -and $FastVerdict.Detail) { [string]$FastVerdict.Detail } else { 'no answer from the reader' })
+        if ($state -eq 'clean') {
+            $checks.Add('verdict_clean')
+        } elseif ($state -eq 'pending') {
+            Add-Reason 'verdict_pending' ("deploy.ps1 -Fast would refuse $(Get-Short $promoted) (digest_unverified): " +
+                "its stored verdict is still being computed ($read); wait for that build")
+        } elseif ($state -eq 'unjudged') {
+            Add-Reason 'verdict_unjudged' ("deploy.ps1 -Fast would refuse $(Get-Short $promoted) (digest_unverified): " +
+                "no clean stored verdict, $kind ($read)")
+        } else {
+            Add-Reason 'verdict_unread' ("the stored deploy verdict for $(Get-Short $promoted) could not be read " +
+                "($read); deploy.ps1 -Fast refuses without one, so this is a skip, never a pass")
+        }
+        if ($WayBack -is [bool] -and $WayBack) {
+            $checks.Add('way_back')
+        } else {
+            Add-Reason 'no_way_back' ("deploy.ps1 -Fast would refuse $(Get-Short $promoted) (no_way_back): the image ids " +
+                "the running containers use could not be read, so a fast deploy could not switch back")
+        }
     }
     $tried = $false
     if ($promotedOk -and (Test-AutoDeployAttempted -Attempts $Attempts -Sha $promoted)) { $tried = $true }
@@ -710,6 +778,40 @@ function Get-RatchetAnswer {
             -Uri "$PlatformUrl/api/oracle/deploy-gate?$query"
     } catch {
         return $null
+    }
+}
+
+function Get-AutoDeployFastVerdict {
+    <#
+        deploy.ps1 -Fast's first question (TheHub #62774): the verdict
+        promote stored for Sha, by deploy.ps1's own reader, Get-DeployVerdict
+        (DeployVerdict.ps1, which the caller dot-sources). Read-only: it
+        reads Concourse anonymously. Never throws: a reader that is missing,
+        fails or answers without a State is `unasked`, which the decision
+        reads as verdict_unread, a skip.
+    #>
+    param([string]$Sha)
+    $answer = $null
+    $why = 'the deploy-verdict reader gave no verdict'
+    try {
+        $answer = Get-DeployVerdict -Sha $Sha
+    } catch {
+        $answer = $null
+        $why = "the deploy-verdict reader failed: $($_.Exception.Message)"
+    }
+    if ($null -ne $answer -and $answer -isnot [string] -and $null -ne $answer.PSObject.Properties['State']) { return $answer }
+    return [pscustomobject]@{ State = 'unasked'; Kind = 'unreadable'; Detail = $why; Backend = $null; Frontend = $null; Build = $null }
+}
+
+function Get-AutoDeployWayBack {
+    # deploy.ps1 -Fast's way back (TheHub #62774): $true when its own reader,
+    # Get-SwitchBackImage (DeployWatch.ps1, dot-sourced by the caller), reads
+    # the image ids both running containers use; $false otherwise, the case
+    # in which -Fast refuses with no_way_back. Read-only; never throws.
+    try {
+        return ($null -ne (Get-SwitchBackImage))
+    } catch {
+        return $false
     }
 }
 
