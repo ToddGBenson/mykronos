@@ -17,10 +17,11 @@ is ~200 s of every unit build on develop (62416). PR A bakes them once:
 
 The environment matches develop's `unit` lane (same base as TheHub's
 backend/Dockerfile, Debian's postgresql + pgvector, nodejs, git,
-build-essential). No PowerShell: the lane has none, so the 13 pwsh-gated test
-files skip there, and baking it would judge pull requests on tests develop
-never runs. pip stays: 62722 installs a pull request's changed requirements.txt
-over the baked set at run time.
+build-essential, and since #62673 pwsh 7.5.13 by the lane's own sha256). pip
+stays: 62722 installs a pull request's changed requirements.txt over the
+baked set at run time. Delivery builds it with build.sh, beside the
+Dockerfile, which takes develop's requirements.txt from git, never from a
+working tree (test_thehub_ci_build_script.py).
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ PIPELINE = ROOT / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 COMPOSE = ROOT / "deploy" / "concourse" / "docker-compose.yml"
 DOCKERFILE = ROOT / "deploy" / "images" / "thehub-ci" / "Dockerfile"
 
+BASE = "python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f"
 ZERO_DIGEST = "sha256:" + "0" * 64
 ZERO_HASH = "0" * 64
 KEYS = {
@@ -60,6 +62,12 @@ def _anchor() -> dict[str, str]:
     pin = _doc().get("anchors", {}).get("thehub_ci")
     assert isinstance(pin, dict), "thehub.yml has no `thehub_ci` anchor"
     return {k: str(v) for k, v in pin.items()}
+
+
+def _code() -> str:
+    """The Dockerfile without its comment lines."""
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
 
 
 def _walk(step: Any) -> Iterator[dict[str, Any]]:
@@ -122,22 +130,64 @@ def test_the_compose_entry_names_the_pinned_image_and_never_starts() -> None:
 def test_the_dockerfile_bakes_develops_unit_environment() -> None:
     text = DOCKERFILE.read_text(encoding="utf-8")
     code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    assert re.search(r"^ARG BASE_IMAGE\s*$", code, re.M) and "FROM ${BASE_IMAGE}" in code
+    assert re.search(rf"^ARG BASE_IMAGE={re.escape(BASE)}$", code, re.M), "a pinned default"
+    assert "FROM ${BASE_IMAGE}" in code
+    assert re.search(r'^SHELL \["/bin/bash", "-o", "pipefail", "-c"\]$', code, re.M), (
+        "a pipe in a RUN fails when any stage fails")
     for pkg in ("git", "build-essential", "postgresql", "postgresql-contrib", "nodejs"):
         assert re.search(rf"\b{re.escape(pkg)}\b", code), f"{pkg} is not installed"
     assert "pgvector" in code, "library_items.embedding needs pgvector"
     assert re.search(r"pip install [^\n]*-r requirements\.txt", code)
-    assert "/opt/thehub-ci/requirements.sha256" in code, "the hash Delivery pins is in the image"
-    assert "pwsh" not in code and "powershell" not in code.lower(), (
-        "develop's unit lane has no PowerShell; the image must not judge more than it")
+    for baked in ("requirements.sha256", "pip-freeze.txt", "pwsh-version.txt"):
+        assert f"/opt/thehub-ci/{baked}" in code, f"{baked} is not baked in for the pin review"
+    assert "pip freeze --all" in code
+
+
+def _lane_pwsh() -> tuple[str, dict[str, str]]:
+    """The version and per-arch sha256 develop's unit lane installs (#62673)."""
+    text = PIPELINE.read_text(encoding="utf-8")
+    versions = set(re.findall(r"^\s*PWSH_VERSION=(\S+)$", text, re.M))
+    hashes = dict(re.findall(r"PWSH_ARCH=(x64|arm64);\s+PWSH_SHA256=([0-9a-f]{64})", text))
+    assert len(versions) == 1 and set(hashes) == {"x64", "arm64"}, (versions, hashes)
+    return versions.pop(), hashes
+
+
+def test_the_image_carries_the_lanes_pwsh_by_its_version_and_hash() -> None:
+    """The lane runs the pwsh-gated tests with REQUIRE_PWSH=1; a pull request
+    must be judged on them too, by the same verified binary."""
+    version, hashes = _lane_pwsh()
+    code = _code()
+    assert f"PWSH_VERSION={version}" in code
+    for arch, digest in hashes.items():
+        assert re.search(rf"PWSH_ARCH={arch};\s+PWSH_SHA256={digest}", code), arch
+    check = code.index("sha256sum -c")
+    assert check < code.index("tar -xzf"), "the tarball is verified before it is unpacked"
+    assert "libicu" in code, ".NET's globalization"
+    assert "$PSVersionTable.PSVersion" in code, "the version is asserted, not assumed"
+
+
+def test_the_dockerfile_refuses_a_requirements_file_with_carriage_returns(tmp_path: Path) -> None:
+    """A Windows checkout (core.autocrlf) turns requirements.txt CRLF, and its
+    sha256 is then not develop's: the image would read as stale forever."""
+    (guard,) = [ln.strip().rstrip("\\").strip() for ln in _code().splitlines()
+                if "$'\\r'" in ln and "requirements.txt" in ln]
+    guard = guard.removeprefix("RUN ").removeprefix("&& ")
+    (tmp_path / "requirements.txt").write_bytes(b"a==1\r\nb==2\r\n")
+    bad = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert bad.returncode != 0 and "CR" in bad.stderr + bad.stdout
+    (tmp_path / "requirements.txt").write_bytes(b"a==1\nb==2\n")
+    good = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path)
+    assert good.returncode == 0
 
 
 CONSTRAINTS = DOCKERFILE.parent / "test-constraints.txt"
 
 
-def test_every_pip_install_in_the_dockerfile_is_pinned() -> None:
-    """TheHub's requirements.txt is pinned by its hash; everything the image
-    adds over it (the pytest stack) is pinned exactly by test-constraints.txt."""
+def test_every_pip_install_takes_the_constraints_file() -> None:
+    """The argument shape only: TheHub's requirements.txt is floors (>=), so
+    what resolves is recorded (pip freeze --all) and pinned by the image's
+    digest; the test runner's own stack is exact, from test-constraints.txt."""
     code = " ".join(ln for ln in DOCKERFILE.read_text(encoding="utf-8").splitlines()
                     if not ln.lstrip().startswith("#"))
     installs = re.findall(r"pip3? install ([^&]*)", code)
@@ -218,21 +268,23 @@ def hub() -> Iterator[str]:
 SHA = "c" * 40
 
 
-def _run(tmp_path: Path, requirements: bytes, want: str, url: str,
+def _run(tmp_path: Path, requirements: bytes | None, want: str, url: str,
          extra: dict[str, bytes] | None = None) -> subprocess.CompletedProcess[str]:
+    """`extra` paths are from the repository root, as the lane's install loop."""
     backend = tmp_path / "source" / "backend"
     backend.mkdir(parents=True)
-    (backend / "requirements.txt").write_bytes(requirements)
+    if requirements is not None:
+        (backend / "requirements.txt").write_bytes(requirements)
     for name, data in (extra or {}).items():
-        (backend / name).parent.mkdir(parents=True, exist_ok=True)
-        (backend / name).write_bytes(data)
+        (tmp_path / "source" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "source" / name).write_bytes(data)
     (tmp_path / "source" / ".git").mkdir()
     (tmp_path / "source" / ".git" / "HEAD").write_text(SHA + "\n")
     _, _, task = _drift_step()
     env = {k: str(v) for k, v in task["params"].items() if not str(v).startswith("((")}
+    pinned = want or hashlib.sha256(requirements or b"").hexdigest()
     env.update(PATH=os.environ.get("PATH", "/usr/bin:/bin"), HUB_URL=url, HUB_DEPLOY_TOKEN="t0ken",
-               SCANNED_BRANCH="develop",
-               THEHUB_CI_REQUIREMENTS_SHA256=want or hashlib.sha256(requirements).hexdigest())
+               SCANNED_BRANCH="develop", THEHUB_CI_REQUIREMENTS_SHA256=pinned)
     run = task["config"]["run"]
     return subprocess.run([run["path"], *run["args"]], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=60)
@@ -253,7 +305,7 @@ def test_a_changed_requirements_file_reaches_the_hub_as_a_ci_incident(
     r = _run(tmp_path, reqs, "a" * 64, hub)
     assert r.returncode == 0, "never a red gate-smoke"
     assert "THEHUB-CI IS STALE" in r.stdout
-    assert len(_Hub.posts) == 1
+    assert [p[2]["stage"] for p in _Hub.posts] == ["thehub_ci_drift", "finish"]
     path, headers, body = _Hub.posts[0]
     assert path == "/api/ops/deploys"
     assert headers.get("X-Ops-Deploy-Token") == "t0ken"
@@ -265,12 +317,32 @@ def test_a_changed_requirements_file_reaches_the_hub_as_a_ci_incident(
     assert body["meta"]["develop_requirements_sha256"] == have
     assert body["meta"]["pinned_requirements_sha256"] == "a" * 64
     assert body["meta"]["source"] == "concourse"
+    _, _, finish = _Hub.posts[1]
+    assert finish["deploy_id"] == body["deploy_id"], "the run it opened is closed (N3)"
+    assert finish["status"] == "failed" and finish["meta"]["self_contained"] is True
 
 
-def test_a_requirements_file_the_image_does_not_carry_is_drift(tmp_path: Path, hub: str) -> None:
-    r = _run(tmp_path, b"x==1\n", "", hub, extra={"requirements-dev.txt": b"pytest==9\n"})
+@pytest.mark.parametrize("name", ["requirements-dev.txt", "requirements.txt",
+                                  "backend/requirements-dev.txt", "tools/requirements.txt"])
+def test_a_file_the_lane_installs_and_the_image_does_not_carry_is_drift(
+    tmp_path: Path, hub: str, name: str
+) -> None:
+    r = _run(tmp_path, b"x==1\n", "", hub, extra={name: b"pytest==9\n"})
     assert r.returncode == 0
-    assert len(_Hub.posts) == 1 and "requirements-dev.txt" in _Hub.posts[0][2]["log_tail"]
+    assert _Hub.posts and name in _Hub.posts[0][2]["log_tail"], r.stdout
+
+
+def test_a_file_the_lane_never_installs_is_not_drift(tmp_path: Path, hub: str) -> None:
+    """The lane's loop is `requirements*.txt` at the root and one level down."""
+    r = _run(tmp_path, b"x==1\n", "", hub, extra={"backend/tests/requirements.txt": b"y==1\n"})
+    assert r.returncode == 0 and _Hub.posts == [], r.stdout
+
+
+def test_a_missing_requirements_file_is_reported_not_skipped(tmp_path: Path, hub: str) -> None:
+    r = _run(tmp_path, None, "a" * 64, hub)
+    assert r.returncode == 0
+    assert _Hub.posts and _Hub.posts[0][2]["status"] == "failed", r.stdout
+    assert "requirements.txt" in _Hub.posts[0][2]["log_tail"]
 
 
 def test_an_unreachable_hub_is_said_and_still_never_fails(tmp_path: Path) -> None:

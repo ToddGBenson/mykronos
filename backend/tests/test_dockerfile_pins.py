@@ -32,9 +32,6 @@ BUILD_ARG_FROMS = {
     # TheHub #62655: its recipe's base is digest-pinned in the concourse
     # compose file, and the pipelines pin the built image by digest.
     "deploy/images/ci-tools/Dockerfile": "BASE_IMAGE",
-    # TheHub #62438: Delivery builds it with BASE_IMAGE pinned to TheHub's own
-    # backend base; the pipeline pins the built image by digest.
-    "deploy/images/thehub-ci/Dockerfile": "BASE_IMAGE",
 }
 
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}\b")
