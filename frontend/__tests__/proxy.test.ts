@@ -272,6 +272,15 @@ describe("security headers", () => {
     expect(response.headers.get("x-middleware-request-content-security-policy")).toBe(csp);
   });
 
+  it("names worker-src 'self', so a worker never inherits script-src's 'strict-dynamic'", async () => {
+    // TheHub #62762: ZAP 10055-4 ("CSP: worker-src not defined") on / and
+    // /repos/{id}. Left out, worker-src falls back to script-src.
+    vi.stubEnv("NODE_ENV", "production");
+    const response = await proxy(request("/", { headers: { "x-hub-token": TOKEN } }));
+    const csp = response.headers.get("content-security-policy") ?? "";
+    expect(csp.split(";").map((d) => d.trim())).toContain("worker-src 'self'");
+  });
+
   it("uses a fresh nonce on every request", async () => {
     const nonceOf = async () =>
       /'nonce-([^']+)'/.exec(

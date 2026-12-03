@@ -195,9 +195,9 @@ class TestDeployAsksOnlyAfterAConfirmedDeploy:
         text = (Path(__file__).resolve().parents[2] / "deploy" / "mykronos" / "deploy.ps1"
                 ).read_text(encoding="utf-8")
         calls = [line.strip() for line in text.splitlines()
-                 if "Invoke-ReleaseNotes " in line and "function" not in line]
-        fast = "Invoke-ReleaseNotes -Sha $Sha -PreviousSha $PreviousSha -Answer $answer"
-        waiting = ("if (-not $Restore) { Invoke-ReleaseNotes -Sha $running "
+                 if "Invoke-ReleaseNote " in line and "function" not in line]
+        fast = "Invoke-ReleaseNote -Sha $Sha -PreviousSha $PreviousSha -Answer $answer"
+        waiting = ("if (-not $Restore) { Invoke-ReleaseNote -Sha $running "
                    "-PreviousSha $previousSha -Answer $answer }")
         assert calls == [fast, waiting]
         confirmed = text.index('Write-Host "Confirmed: the backend is running $Tag."')
