@@ -14,10 +14,12 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from mykronos.db.models import AuditLogEntry, CiCheckRun
 from mykronos.github import FakeGitHubClient
+from mykronos.schemas import CheckRunReport
 from tests.conftest import REPO, issue_token
 from tests.test_onboarding import onboard
 
@@ -625,6 +627,22 @@ class TestDetailIsBounded:
 
         assert response.status_code == 422
         assert _runs(github) == []
+
+    def test_a_lone_surrogate_that_gets_past_the_parser_is_refused_by_name(self) -> None:
+        """The JSON parser refuses `\\ud800` today, so the route above never
+        reaches the field's own check. A caller building the model in Python
+        does, and must get the same refusal, not a UnicodeEncodeError."""
+        with pytest.raises(ValidationError, match="U\\+D800"):
+            CheckRunReport.model_validate(
+                {
+                    "repo_full_name": REPO,
+                    "commit_sha": SHA,
+                    "job": "sast",
+                    "phase": "end",
+                    "conclusion": "failure",
+                    "detail": "a\ud800b",
+                }
+            )
 
     def test_newline_and_tab_are_text(
         self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
