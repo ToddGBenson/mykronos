@@ -388,8 +388,9 @@ anchors:
 
   # -- TheHub's unit environment, pre-baked (TheHub #62438) ----------------
   #
-  # deploy/images/thehub-ci/Dockerfile, built by Delivery from a TheHub
-  # checkout's backend/ and pushed to the local registry. Pinned here, never
+  # deploy/images/thehub-ci/Dockerfile, built by Delivery with build.sh
+  # beside it (develop's requirements.txt from git) and pushed to the local
+  # registry. Pinned here, never
   # floating: tag, digest and the sha256 of the requirements.txt the image
   # was built from, as params so a task can take all four with `<<:`. The
   # compose `thehub-ci` entry names the same reference (the containers lane
@@ -3920,8 +3921,11 @@ jobs:
       # requirements.txt against the hash the image was built from. Drift is
       # a failed `thehub_ci_drift` stage on the Hub, which files one devops
       # incident per new hash (the deploy_id carries it), so a stale image is
-      # a CI signal, not a log line. Never a red gate-smoke: `try:`, and the
-      # script exits 0 on every path.
+      # a CI signal, not a log line; then `finish`, which closes the run.
+      # "develop's requirements" is the unit lane's install set: backend/
+      # requirements.txt must match, and any other file that loop installs
+      # is drift. A missing requirements.txt is drift too. Never a red
+      # gate-smoke: `try:`, and the script exits 0 on every path.
       - try:
           task: thehub-ci-drift
           tags: [thehub]
@@ -3939,19 +3943,20 @@ jobs:
                 - |
                   python3 -I - <<'DRIFT'
                   import hashlib, json, os, pathlib, re, urllib.request
-                  backend = pathlib.Path("source/backend")
+                  src = pathlib.Path("source")
                   want = os.environ.get("THEHUB_CI_REQUIREMENTS_SHA256", "")
+                  problems, have = [], "missing"
                   try:
-                      have = hashlib.sha256((backend / "requirements.txt").read_bytes()).hexdigest()
+                      have = hashlib.sha256((src / "backend/requirements.txt").read_bytes()).hexdigest()
                   except OSError as exc:
-                      print(f"thehub-ci drift: cannot read develop's requirements.txt ({exc}); nothing checked.")
-                      raise SystemExit(0)
-                  # The files develop's unit lane installs, other than the one baked in.
-                  extra = sorted(str(p.relative_to(backend)) for pattern in
-                                 ("requirements-dev.txt", "*/requirements.txt", "*/requirements-dev.txt")
-                                 for p in backend.glob(pattern))
-                  problems = []
-                  if have != want:
+                      problems.append(f"develop has no readable backend/requirements.txt ({exc.strerror})")
+                  # The files develop's unit lane installs (its loop, from the repository
+                  # root), other than the one baked in. One level down only, as the loop.
+                  extra = sorted({str(p.relative_to(src)) for pattern in
+                                  ("requirements.txt", "requirements-dev.txt",
+                                   "*/requirements.txt", "*/requirements-dev.txt")
+                                  for p in src.glob(pattern)} - {"backend/requirements.txt"})
+                  if have != "missing" and have != want:
                       problems.append(f"develop's backend/requirements.txt is sha256 {have[:12]}, "
                                       f"the pinned image was built from {want[:12]}")
                   if extra:
@@ -3960,39 +3965,48 @@ jobs:
                   if not problems:
                       print(f"thehub-ci matches develop's requirements.txt (sha256 {have[:12]}).")
                       raise SystemExit(0)
-                  msg = ("THEHUB-CI IS STALE, RE-PIN IT: " + "; ".join(problems) + ". Rebuild "
-                         "deploy/images/thehub-ci/Dockerfile from develop's backend/ and re-pin its "
-                         "digest and requirements hash in thehub.yml's thehub_ci anchor (TheHub #62438).")
+                  msg = ("THEHUB-CI IS STALE, RE-PIN IT: " + "; ".join(problems) + ". Rebuild it with "
+                         "deploy/images/thehub-ci/build.sh and re-pin its digest and requirements hash "
+                         "in thehub.yml's thehub_ci anchor (TheHub #62438).")
                   print("::warning::" + msg)
                   url, token = os.environ.get("HUB_URL", ""), os.environ.get("HUB_DEPLOY_TOKEN", "")
                   if not url or not token:
                       print("TheHub reporting is not configured; the drift is in this log only.")
                       raise SystemExit(0)
                   try:
-                      sha = (pathlib.Path("source/.git/HEAD").read_text().strip())[:64]
+                      sha = (src / ".git/HEAD").read_text().strip()[:64]
                   except OSError:
                       sha = ""
-                  body = {
-                      "deploy_id": f"thehub-ci-drift-{have[:12]}", "stage": "thehub_ci_drift",
-                      "status": "failed", "git_sha": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None,
+                  link = (os.environ.get("CONCOURSE_URL") or "http://localhost:8080") + "/teams/main/pipelines/thehub/jobs/gate-smoke"
+                  common = {
+                      "deploy_id": f"thehub-ci-drift-{have[:12]}", "status": "failed",
+                      "git_sha": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None,
                       "git_branch": os.environ.get("SCANNED_BRANCH") or "develop",
                       "commit_message": "thehub-ci image drift", "actor": "concourse",
-                      "target_env": "pull-request", "exit_code": 1,
-                      "notes": "The pinned thehub-ci image no longer matches develop's requirements: re-pin it.",
-                      "log_tail": msg + " -- " + (os.environ.get("CONCOURSE_URL") or "http://localhost:8080")
-                                  + "/teams/main/pipelines/thehub/jobs/gate-smoke",
-                      "meta": {"source": "concourse", "pipeline": "thehub", "check": "thehub_ci_drift",
-                               "pinned_requirements_sha256": want, "develop_requirements_sha256": have},
+                      "target_env": "pull-request", "exit_code": 1, "log_tail": msg + " -- " + link,
                   }
-                  req = urllib.request.Request(url + "/api/ops/deploys", data=json.dumps(body).encode(),
-                                               method="POST", headers={"Content-Type": "application/json",
-                                                                       "X-Ops-Deploy-Token": token})
-                  try:
-                      with urllib.request.urlopen(req, timeout=20):
-                          pass
-                      print(f"Reported thehub_ci_drift=failed for {have[:12]}.")
-                  except Exception as exc:  # noqa: BLE001 - a signal, never a verdict
-                      print(f"Could not report the drift to TheHub ({exc}); it is in this log only.")
+                  # The stage, then `finish`: only `finish` closes the run this minted
+                  # deploy_id opens, as the pipeline-apply hook does (#60492); without it
+                  # the zombie sweep files about a run that was never a deploy.
+                  posts = [
+                      dict(common, stage="thehub_ci_drift",
+                           notes="The pinned thehub-ci image no longer matches develop's requirements: re-pin it.",
+                           meta={"source": "concourse", "pipeline": "thehub", "check": "thehub_ci_drift",
+                                 "pinned_requirements_sha256": want, "develop_requirements_sha256": have}),
+                      dict(common, stage="finish",
+                           meta={"source": "concourse", "pipeline": "thehub", "self_contained": True}),
+                  ]
+                  for body in posts:
+                      req = urllib.request.Request(url + "/api/ops/deploys", data=json.dumps(body).encode(),
+                                                   method="POST", headers={"Content-Type": "application/json",
+                                                                           "X-Ops-Deploy-Token": token})
+                      try:
+                          with urllib.request.urlopen(req, timeout=20):
+                              pass
+                          print(f"Reported {body['stage']}=failed for thehub-ci-drift-{have[:12]}.")
+                      except Exception as exc:  # noqa: BLE001 - a signal, never a verdict
+                          print(f"Could not report the drift to TheHub ({exc}); it is in this log only.")
+                          break
                   DRIFT
                   exit 0
       - task: smoke-inputs
