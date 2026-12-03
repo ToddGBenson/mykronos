@@ -24,9 +24,24 @@ with the tools it calls stubbed, and signalled in its long step two ways:
 * `root-kill`: the root bash only, with a child that outlives the grace, so
   the SIGKILL ends it.
 
+* `tee-first` (a task that tees its own output only, `gates`): the group
+  case with its race decided the losing way. The tee is ended first, then the
+  group is signalled (TheHub #62735, review of mykronos #1256, B1).
+
 In each, the task must leave no `ran/rc` and `linux_absent` must write the
 infrastructure reason. The control lets each script run to its end: `ran/rc`
 is written and the verdict stands, so the guard never hides a real result.
+
+Why `tee-first` exists: a task that runs `exec > >(tee ...) 2>&1` has its
+shell's stderr on the tee. A group SIGTERM ends the tee too, and the shell
+writes its "Terminated" line for the dead child into the dead pipe and takes
+SIGPIPE. bash 5.3 (the CI runners are ubuntu-26.04, bash 5.3.9) runs the EXIT
+trap on that SIGPIPE with `$?` 143 before the pending TERM trap, so
+`ran/rc=143` was written; bash 5.2 dies without the trap. In the `group` mode
+that depends on whether the tee is gone before the shell writes, which is why
+CI failed most runs and not all. `tee-first` makes the order certain, so the
+test is red on bash 5.3 every run without PIPE in the guard, and the guard of
+such a task must list PIPE.
 """
 
 from __future__ import annotations
@@ -44,9 +59,15 @@ from typing import Any
 import pytest
 import yaml
 
-PIPELINE = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines" / "thehub.yml"
+PIPELINES = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines"
+PIPELINE = PIPELINES / "thehub.yml"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 GUARD = "trap 'trap - EXIT; exit 143' TERM INT HUP"
+# A task whose shell's stderr is a process-substitution tee also takes SIGPIPE
+# when a group signal ends the tee (see the module docstring). PIPE is trapped,
+# never ignored: `trap '' PIPE` would be inherited by every child.
+GUARD_PIPE = GUARD + " PIPE"
+TEE = ">(tee "
 GRACE_S = 10  # Concourse's SIGTERM-to-SIGKILL grace
 _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
@@ -57,6 +78,9 @@ TASKS = {
     "tiers": ("container-tiers", "container-tiers/tiers"),
     "zap-baseline": ("dast-staging", "dast-staging/zap-baseline"),
 }
+# The ones whose output goes through `exec > >(tee ...)`: these also run in
+# the `tee-first` mode (test_the_teed_tasks_are_the_ones_listed checks the list).
+TEED = ["gates"]
 
 
 def _job(name: str) -> dict[str, Any]:
@@ -89,10 +113,57 @@ def test_a_signal_clears_the_exit_trap_before_it_is_set(task: str) -> None:
     exit_trap = next((i for i, ln in enumerate(lines) if ln.startswith("trap ")
                       and "/rc" in ln and ln.endswith(" EXIT")), None)
     assert exit_trap is not None, f"{task} never writes ran/rc from an EXIT trap"
-    guard = next((i for i, ln in enumerate(lines) if ln == GUARD), None)
+    wanted = (GUARD_PIPE,) if TEE in script else (GUARD, GUARD_PIPE)
+    guard = next((i for i, ln in enumerate(lines) if ln in wanted), None)
     assert guard is not None and guard < exit_trap, (
-        f"{task}: a signal must clear the EXIT trap, and the guard must be set before it"
+        f"{task}: a signal must clear the EXIT trap, and the guard ({' or '.join(wanted)}) "
+        "must be set before it"
     )
+
+
+def _task_scripts(doc: dict[str, Any]) -> list[tuple[str, str]]:
+    """(job/task, inline script) for every task in a pipeline's jobs,
+    hooks included."""
+    found: list[tuple[str, str]] = []
+
+    def walk(node: Any, job: str) -> None:
+        if isinstance(node, dict):
+            config = node.get("config")
+            run = config.get("run") if isinstance(config, dict) else None
+            args = run.get("args") if isinstance(run, dict) else None
+            if "task" in node and isinstance(args, list) and args and isinstance(args[-1], str):
+                found.append((f"{job}/{node['task']}", args[-1]))
+            for v in node.values():
+                walk(v, job)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, job)
+
+    for job in doc.get("jobs") or []:
+        walk(job, str(job.get("name")))
+    return found
+
+
+@pytest.mark.parametrize("pipeline", ["thehub.yml", "mykronos.yml"])
+def test_a_guarded_task_that_tees_its_output_also_traps_pipe(pipeline: str) -> None:
+    """TheHub #62735 / review of mykronos #1256, B1: every task in either
+    pipeline whose output goes through `exec > >(tee ...)` and whose signal
+    guard clears the EXIT trap lists PIPE in that guard, so a group signal
+    that ends the tee first cannot run the EXIT trap through a SIGPIPE."""
+    doc = yaml.safe_load((PIPELINES / pipeline).read_text(encoding="utf-8"))
+    teed = [(name, s) for name, s in _task_scripts(doc) if TEE in s]
+    guarded = [(name, s) for name, s in teed if "trap 'trap - EXIT; exit 143'" in s]
+    for name, script in guarded:
+        lines = [ln.strip() for ln in script.splitlines()]
+        assert GUARD_PIPE in lines, f"{pipeline} {name}: a teed task's guard must be {GUARD_PIPE!r}"
+        assert "trap '' PIPE" not in script, f"{pipeline} {name}: an ignored PIPE is inherited"
+    if pipeline == "thehub.yml":
+        assert any(name.endswith("/gates") for name, _ in guarded), "pr-gates' gates was not found"
+
+
+def test_the_teed_tasks_are_the_ones_listed() -> None:
+    """A task that starts teeing its output gets the `tee-first` case too."""
+    assert sorted(t for t in TASKS if TEE in _argv(t)[-1]) == sorted(TEED)
 
 
 @pytest.mark.parametrize("task", sorted(TASKS))
@@ -190,11 +261,40 @@ def _kill(pid: int, sig: int, group: bool) -> None:
         os.kill(-pid if group else pid, sig)
 
 
+def _stat(pid: str) -> tuple[str, str, int] | None:
+    """(comm, state, session) of a process from /proc, or None if it is gone."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    comm = raw[raw.index("(") + 1:raw.rindex(")")]
+    rest = raw[raw.rindex(")") + 2:].split()
+    return comm, rest[0], int(rest[3])
+
+
+def _end_the_tee(session: int) -> None:
+    """End the task's own tee (in the task's session) and wait until it has
+    exited, so the shell's next write to stderr meets a closed pipe."""
+    tees = [p.name for p in Path("/proc").iterdir() if p.name.isdigit()
+            and (st := _stat(p.name)) is not None and st[0] == "tee" and st[2] == session]
+    assert tees, "the task's tee was not found under /proc"
+    for pid in tees:
+        _kill(int(pid), signal.SIGTERM, group=False)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if all((st := _stat(pid)) is None or st[1] == "Z" for pid in tees):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"the tee {tees} did not exit")
+
+
 def _run(tmp_path: Path, task: str, mode: str) -> tuple[Path, str]:
     """Run `task`'s script as its task runs it. `mode` is `done` (no signal),
-    `group`, `root` or `root-kill` (see the module docstring)."""
+    `group`, `root`, `root-kill` or `tee-first` (see the module docstring)."""
     if not hasattr(os, "killpg") or shutil.which("bash") is None:
         pytest.skip("needs bash and POSIX process groups (CI runs this on linux)")
+    if mode == "tee-first" and not Path("/proc/self/stat").exists():
+        pytest.skip("needs /proc to find the task's tee (CI runs this on linux)")
     work, stubs, scratch = tmp_path / "task", tmp_path / "bin", tmp_path / "tmp"
     for d in (work, stubs, scratch):
         d.mkdir(parents=True, exist_ok=True)
@@ -222,12 +322,15 @@ def _run(tmp_path: Path, task: str, mode: str) -> tuple[Path, str]:
                 assert started.exists(), (
                     f"{task} never reached its long step:\n{log.read_text(encoding='utf-8')}"
                 )
-                _kill(proc.pid, signal.SIGTERM, group=(mode == "group"))  # the timeout
+                group = mode in ("group", "tee-first")
+                if mode == "tee-first":
+                    _end_the_tee(proc.pid)  # start_new_session: the session id is the pid
+                _kill(proc.pid, signal.SIGTERM, group=group)  # the timeout
                 try:
                     proc.wait(timeout=GRACE_S)
                 except subprocess.TimeoutExpired:
                     # What Concourse sends after the grace: to the same target.
-                    _kill(proc.pid, _SIGKILL, group=(mode == "group"))
+                    _kill(proc.pid, _SIGKILL, group=group)
                     proc.wait(timeout=10)
         finally:
             if proc.poll() is None:
@@ -250,8 +353,18 @@ def _absent(task: str, work: Path) -> str:
     return r.stdout
 
 
-@pytest.mark.parametrize("mode", ["group", "root", "root-kill"])
-@pytest.mark.parametrize("task", sorted(TASKS))
+def _bash() -> str:
+    """The bash these tests ran on, for a failure message: the race in
+    `tee-first` is bash 5.3's (CI's ubuntu-26.04), not 5.2's."""
+    r = subprocess.run(["bash", "-c", "echo $BASH_VERSION"], capture_output=True, text=True,
+                       timeout=10)
+    return r.stdout.strip() or "unknown"
+
+
+@pytest.mark.parametrize(("task", "mode"), [
+    *[(t, m) for t in sorted(TASKS) for m in ("group", "root", "root-kill")],
+    *[(t, "tee-first") for t in TEED],
+])
 def test_a_task_cut_off_by_its_timeout_reads_as_infrastructure(
     tmp_path: Path, task: str, mode: str,
 ) -> None:
@@ -259,7 +372,7 @@ def test_a_task_cut_off_by_its_timeout_reads_as_infrastructure(
     rc = work / "ran" / "rc"
     assert not rc.exists(), (
         f"{task} wrote ran/rc={rc.read_text(encoding='ascii').strip()!r} "
-        f"on SIGTERM ({mode}):\n{out}"
+        f"on SIGTERM ({mode}, bash {_bash()}):\n{out}"
     )
     _absent(task, work)
     reason = (work / "infra" / "reason").read_text(encoding="utf-8")

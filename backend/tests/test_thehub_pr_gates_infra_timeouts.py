@@ -187,8 +187,12 @@ def test_a_signal_never_writes_the_gates_ran_rc() -> None:
     exit_trap = next((i for i, ln in enumerate(lines) if ln.startswith("trap ")
                       and '> "$RAN_DIR/rc"' in ln and ln.endswith(" EXIT")), None)
     assert exit_trap is not None, "pr-gates/gates never writes ran/rc"
+    # PIPE too (TheHub #62735): this task's stderr is its tee, and a group
+    # signal that ends the tee first makes bash 5.3 run the EXIT trap on the
+    # SIGPIPE. The deterministic case is test_thehub_remote_tasks_ignore_signals'
+    # [gates-tee-first].
     term = next((i for i, ln in enumerate(lines)
-                 if ln == "trap 'trap - EXIT; exit 143' TERM INT HUP"), None)
+                 if ln == "trap 'trap - EXIT; exit 143' TERM INT HUP PIPE"), None)
     assert term is not None and term < exit_trap, "a signal must clear the EXIT trap, set before it"
 
 
