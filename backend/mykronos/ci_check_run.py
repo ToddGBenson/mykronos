@@ -29,10 +29,12 @@ nothing under its name blocks.
 
 **An end report's `detail` is the pull request's text, not the platform's
 (TheHub #62721).** It is the failing test ids, so a pull request decides what
-it says. It goes after the platform's verdict, under a label, in a code fence
-it cannot close, so it cannot add a heading, a link, a mention or HTML to the
-summary, or a line that reads as a verdict. The title and conclusion never
-depend on it.
+it says. Credential shapes in it are masked first, as the platform masks CI
+text everywhere else (`ci_why.mask_credentials`). It goes after the
+platform's verdict, under a label, in a code fence GitHub's renderer cannot
+close (`fenced` says why that needs a bound on backtick runs), so it cannot
+add a heading, a link, a mention or HTML to the summary, or a line that reads
+as a verdict. The title and conclusion never depend on it.
 """
 
 from __future__ import annotations
@@ -45,11 +47,12 @@ from typing import Any
 
 from sqlalchemy import select
 
+from mykronos.ci_why import mask_credentials
 from mykronos.db.models import CiCheckRun
 from mykronos.github import GitHubClient
 from mykronos.github.client import GitHubError
 from mykronos.logsafe import scrub
-from mykronos.schemas import utcnow
+from mykronos.schemas import CHECK_RUN_DETAIL_MAX_BACKTICK_RUN, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -84,16 +87,30 @@ DETAIL_LABEL = "The pipeline sent this with its report. It is shown as sent:"
 
 
 def fenced(text: str) -> str:
-    """`text` as a code block that no line of it can close (TheHub #62721).
+    """`text` as a code block that no line of it can close on GitHub (TheHub #62721).
 
     Nothing in a fenced code block is interpreted: links, images, mentions,
     headings, HTML and autolinks are shown as text, and entities are not
     decoded, so nothing inside needs escaping. A backtick fence closes only on
-    a line of at least as many backticks (CommonMark §4.5), so a fence one
-    longer than the longest backtick run in `text` cannot be closed by it, and
-    tildes never close a backtick fence.
+    a line of at least as many backticks (CommonMark §4.5), and tildes never
+    close one, so a fence one longer than the longest backtick run in `text`
+    holds, with one catch. cmark-gfm, GitHub's renderer, keeps a fence's
+    length in one byte: an opener of more than 255 backticks counts as 255,
+    and a line of 255 closes it (the review of #1263).
+
+    So a run longer than `CHECK_RUN_DETAIL_MAX_BACKTICK_RUN` (32) is refused
+    with `ValueError`, and the fence is never longer than 33. The schema
+    refuses such a detail first; this holds without it, because this function
+    is public. It refuses rather than alter the text, because the label above
+    the block tells the reader it is shown as sent.
     """
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    if longest > CHECK_RUN_DETAIL_MAX_BACKTICK_RUN:
+        raise ValueError(
+            f"text has a run of {longest} backticks; at most "
+            f"{CHECK_RUN_DETAIL_MAX_BACKTICK_RUN} in a row can be fenced so that GitHub "
+            "cannot close the fence"
+        )
     fence = "`" * max(3, longest + 1)
     body = text.rstrip("\n")
     return f"{fence}text\n{body}\n{fence}"
@@ -158,9 +175,20 @@ async def report(
     platform runs one uvicorn worker, a build sends a handful of these, and the
     table's unique constraint is the backstop.
 
-    `detail` arrives checked by `CheckRunReport`: bounded, an end's only, and
-    free of control characters. It is rendered here and nowhere else.
+    `detail` arrives checked by `CheckRunReport`: bounded, an end's only, free
+    of control, invisible and unassigned characters, and with no backtick run
+    over 32. It is masked here, before it is stored, audited or rendered, and
+    rendered here and nowhere else.
     """
+    # The review of #1263 (F4): pytest writes a parametrize value into the
+    # test's id, so a test fed a credential names it when it fails. Masked
+    # once, here, so the row, the audit entry and the summary all hold the
+    # same text. The 4096-byte bound was checked on the text as sent, and
+    # `[redacted]` can be longer than what it replaces (`token=x` becomes
+    # `token=[redacted]`), so the stored text can grow, by at most 17 bytes
+    # per 8 sent: 8704 bytes, far inside GitHub's 65535-character summary.
+    if detail is not None:
+        detail = mask_credentials(detail)
     name = check_name_for(repo_full_name)
     async with lock:
         return await _report_locked(
