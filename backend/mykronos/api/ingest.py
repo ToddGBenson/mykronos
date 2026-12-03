@@ -1645,6 +1645,7 @@ async def ingest_check_run(
             phase=body.phase,
             conclusion=body.conclusion,
             timeout=CHECK_RUN_TIMEOUT,
+            detail=body.detail,
         )
     except CheckRunNotPostedError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None

@@ -115,12 +115,24 @@ def _mask(match: re.Match[str]) -> str:
     return "[redacted]"
 
 
+def mask_credentials(text: str) -> str:
+    """`text` with every value shaped like a credential masked.
+
+    The masking half of `clean`, for text that keeps its lines and its length
+    budget elsewhere: a check run's `detail` (TheHub #62721). It only removes
+    characters and adds `[redacted]`, ` `, `://` and `@`, so it never adds a
+    control character or a backtick.
+    """
+    for shape in _SECRET_SHAPES:
+        text = shape.sub(_mask, text)
+    return text
+
+
 def clean(text: str) -> str:
     """One line of CI output made fit to show: no escapes, no credential
     shapes, no control characters, bounded."""
     text = _ANSI.sub("", text).strip()
-    for shape in _SECRET_SHAPES:
-        text = shape.sub(_mask, text)
+    text = mask_credentials(text)
     return scrub(text, max_length=MAX_MESSAGE_LENGTH)
 
 
