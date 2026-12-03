@@ -795,6 +795,52 @@ async def rebind(
     return []
 
 
+async def on_retarget(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    repo: str,
+    number: int,
+) -> dict[str, list[str]]:
+    """`rebind` for one pull request now, on GitHub saying its base changed
+    (TheHub #62710), instead of on the next pass up to ~120 s later: until
+    then the check stays green on an approval of another diff.
+
+    The delivery is only the trigger. The pull request is read from GitHub
+    again and held to the same rule the pass applies, so a replayed or
+    out-of-order delivery acts on the pull request as it is now, and the
+    pass after it finds nothing left to do. Nothing is opened for a head
+    nobody asked about: that is the pass's, after its grace period. GitHub
+    errors propagate, voiding nothing, and the pass retries.
+    """
+    github = client_for(db, github_factory, repo)
+    if github is None:
+        return {"superseded": [], "opened": []}
+    pr = await github.get_pull_request(repo, number)
+    if pr is None or pr.merged or pr.state != "open" or not pr.head_sha:
+        return {"superseded": [], "opened": []}
+    ref = subject_ref(repo, number, pr.head_sha)
+    with db.session() as session:
+        live = list(
+            session.execute(
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.duty == DUTY,
+                    ApprovalRequest.subject_ref == ref,
+                    ApprovalRequest.state.in_(LIVE),
+                )
+            ).scalars()
+        )
+    opened = await rebind(db, policy, github_factory, github, repo, pr, {}) if live else []
+    with db.session() as session:
+        superseded = [
+            request_id
+            for request_id in live
+            if (row := session.get(ApprovalRequest, request_id)) is not None
+            and row.state == "superseded"
+        ]
+    return {"superseded": superseded, "opened": opened}
+
+
 async def request_missing(
     db: Any,
     policy: ApprovalPolicy,

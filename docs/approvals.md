@@ -84,6 +84,13 @@ they were: the request keeps its state and gets a `base_moved` event with
 `carried: true`. If GitHub doesn't answer, nothing is voided, and the job asks
 again on the next pass.
 
+A retarget doesn't wait for the pass (TheHub #62710). When GitHub's signed
+`pull_request.edited` delivery lists `base` in its `changes`, the webhook reads
+the pull request from GitHub again and applies the same rule to it at once.
+Edits that don't change the base do nothing, and a replayed delivery finds
+nothing left to do. If that read fails, the delivery still gets a 200 and the
+next pass catches the retarget.
+
 The check's summary names the requesting and approving principals. That is
 the record an audit cites, because every GitHub action reads as one shared
 account.
