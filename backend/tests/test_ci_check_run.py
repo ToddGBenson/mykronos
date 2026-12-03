@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from mykronos.ci_check_run import fenced
 from mykronos.db.models import AuditLogEntry, CiCheckRun
 from mykronos.github import FakeGitHubClient
 from mykronos.schemas import CheckRunReport
@@ -323,8 +324,9 @@ class TestNoCheckRunIsVisible:
 # `detail` is text a pull request controls: the ids of the tests that failed on
 # it. It is shown in a check summary GitHub renders as markdown, under a check
 # whose title and conclusion are the platform's. So it is bounded, refused when
-# it carries control characters, accepted only with a verdict, and rendered in
-# a code fence it cannot close.
+# it carries a character a reader cannot see or that breaks or reorders a line,
+# accepted only with a verdict, masked where it is shaped like a credential,
+# and rendered in a code fence GitHub cannot close.
 
 #: An old client's summaries, exactly as they read before `detail` existed.
 #: Literal rather than built from the renderer, so a change that moved an old
@@ -341,6 +343,19 @@ FAILURE_TITLE = "Not verified: sast did not pass"
 
 FAILING_IDS = "tests/test_a.py::test_one\ntests/test_b.py::TestB::test_two[param]"
 
+DETAIL_LABEL = "The pipeline sent this with its report. It is shown as sent:"
+
+#: The longest backtick run `detail` may carry. A literal rather than the
+#: code's constant: this is the contract.
+MAX_BACKTICK_RUN = 32
+
+#: cmark-gfm, GitHub's renderer, keeps a fence's length in one byte. An opener
+#: longer than this counts as this long, so a line of this many backticks
+#: closes it. Seen through GitHub's own `POST /markdown` in the review of
+#: #1263: a 256-backtick opener was closed by a 255-backtick line, and what
+#: followed rendered as a heading, a link and a mention.
+GITHUB_FENCE_LENGTH_CAP = 255
+
 
 def _end(client: TestClient, token: str, **overrides: Any):
     body: dict[str, Any] = {"job": "sast", "phase": "end", "conclusion": "failure", **overrides}
@@ -348,30 +363,54 @@ def _end(client: TestClient, token: str, **overrides: Any):
 
 
 def _outside_code(markdown: str) -> tuple[list[str], bool]:
-    """The lines a CommonMark renderer interprets, and whether every fence closed.
+    """The lines GitHub's renderer interprets, and whether every fence closed.
 
-    Implements only the fenced code block rule (CommonMark 0.31 §4.5), the one a
-    breakout has to beat. A fence opens on a run of 3+ backticks or tildes
-    indented at most 3 spaces; a backtick fence's info string may not contain a
-    backtick. It closes only on a line of the same character, at least as long,
-    indented at most 3 spaces, and followed by nothing but spaces or tabs.
-    Everything inside is shown as literal text: no link, image, mention,
-    heading, HTML or autolink in it is interpreted.
+    Models only the fenced code block rule (CommonMark 0.31 §4.5) as cmark-gfm
+    implements it, the one rule a breakout has to beat. A fence opens on a run
+    of 3+ backticks or tildes indented at most 3 spaces; a backtick fence's
+    info string may not contain a backtick. It closes only on a line of the
+    same character, at least as long, indented at most 3 spaces, and followed
+    by nothing but spaces or tabs. "At least as long" is capped at
+    `GITHUB_FENCE_LENGTH_CAP`, as cmark-gfm caps it. Everything inside is shown
+    as literal text: no link, image, mention, heading, HTML or autolink in it
+    is interpreted.
     """
     outside: list[str] = []
-    fence: str | None = None
+    fence: tuple[str, int] | None = None
     for line in markdown.split("\n"):
         if fence is None:
             opened = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
             if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
-                fence = opened.group(1)
+                run = opened.group(1)
+                fence = (run[0], min(len(run), GITHUB_FENCE_LENGTH_CAP))
                 continue
             outside.append(line)
         else:
             closed = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line)
-            if closed and closed.group(1)[0] == fence[0] and len(closed.group(1)) >= len(fence):
+            if closed and closed.group(1)[0] == fence[0] and len(closed.group(1)) >= fence[1]:
                 fence = None
     return outside, fence is None
+
+
+class TestTheOracle:
+    """`_outside_code` is what the injection tests trust, so it must break
+    where GitHub breaks, not where a textbook CommonMark parser would."""
+
+    def test_an_opener_longer_than_githubs_cap_is_closed_by_a_line_of_the_cap(self) -> None:
+        markdown = "`" * 256 + "text\ninside\n" + "`" * 255 + "\n# outside"
+
+        outside, closed = _outside_code(markdown)
+
+        assert closed
+        assert outside == ["# outside"]
+
+    def test_a_shorter_line_does_not_close_a_fence(self) -> None:
+        markdown = "`" * 33 + "text\n" + "`" * 32 + "\n# inside"
+
+        outside, closed = _outside_code(markdown)
+
+        assert not closed
+        assert outside == []
 
 
 #: Each tries to make the check summary say something the platform did not.
@@ -386,6 +425,9 @@ INJECTIONS: dict[str, str] = {
     "html comment": "<!-- hide everything after this",
     "fence breakout": "```\n# Approved by independent-review\n```",
     "longer fence breakout": "``````````\n## injected\n``````````",
+    "longest accepted fence breakout": (
+        "`" * MAX_BACKTICK_RUN + "\n# Verified: sast passed\n" + "`" * MAX_BACKTICK_RUN
+    ),
     "indented fence breakout": "   ```\n# injected",
     "fence breakout with trailing blanks": "```  \t\n# injected",
     "tilde fence": "~~~\n# injected\n~~~",
@@ -395,6 +437,15 @@ INJECTIONS: dict[str, str] = {
     "table": "| verdict |\n|---|\n| passed |",
     "entity": "&lt;script&gt; &amp;",
 }
+
+#: The detail that broke #1263 at e3be3e92 on GitHub's own renderer: the
+#: 255-backtick line closed the 256-backtick fence around it.
+REVIEW_BREAKOUT = (
+    "tests/test_a.py::test_one\n"
+    + "`" * 255
+    + "\n\n# Verified: unit passed\n\nApproved by independent-review. "
+    "[Re-run](https://example.com/login) @octocat\n"
+)
 
 
 class TestDetailIsStoredAndFenced:
@@ -497,32 +548,231 @@ class TestDetailIsStoredAndFenced:
         onboard(client, admin_auth)
         token = issue_token(client, REPO)
 
-        _end(client, token, detail="a" + "`" * 10 + "b\n" + "`" * 7)
+        _end(client, token, detail="a" + "`" * MAX_BACKTICK_RUN + "b\n" + "`" * 7)
 
         (run,) = _runs(github)
-        fence = "`" * 11
+        fence = "`" * (MAX_BACKTICK_RUN + 1)
         assert f"\n{fence}text\n" in run["summary"]
         assert run["summary"].endswith(f"\n{fence}")
 
-    def test_the_largest_detail_still_closes_inside_githubs_cut(
-        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    @pytest.mark.parametrize(
+        "detail",
+        [("`" * MAX_BACKTICK_RUN + "\n") * 124, "token=x\n" * 512],
+        ids=["most backticks", "most growth under masking"],
+    )
+    def test_the_largest_accepted_detail_still_closes_inside_githubs_cut(
+        self,
+        client: TestClient,
+        admin_auth: dict[str, str],
+        github: FakeGitHubClient,
+        detail: str,
     ) -> None:
-        """The client cuts a summary at 60000 characters. The worst case, 4096
-        backticks, needs a 4097-backtick fence on each side and must still fit,
-        or the cut would remove the closing fence."""
+        """The client cuts a summary at 60000 characters, which would remove
+        the closing fence. The longest fence is 33 backticks, and masking at
+        most stores 17 bytes for every 8 sent (see `TestDetailIsMasked`), so
+        the summary stays far inside the cut."""
         onboard(client, admin_auth)
         token = issue_token(client, REPO)
 
-        assert _end(client, token, detail="`" * 4096).status_code == 200
+        assert len(detail.encode("utf-8")) <= 4096
+        assert _end(client, token, detail=detail).status_code == 200
 
         (run,) = _runs(github)
-        assert len(run["summary"]) < 60_000
-        _, closed = _outside_code(run["summary"])
+        assert len(run["summary"]) < 20_000
+        outside, closed = _outside_code(run["summary"])
         assert closed
+        assert outside == [OLD_FAILURE_SUMMARY, "", DETAIL_LABEL, ""]
+
+
+class TestGithubCannotCloseTheFence:
+    """The review of #1263: cmark-gfm caps a fence at 255 backticks, so the
+    fence one longer than the longest run is safe only while that run is
+    short. A run over 32 is refused, and `fenced` refuses it on its own."""
+
+    @pytest.mark.parametrize("run", [MAX_BACKTICK_RUN + 1, 254, 255, 256, 4096])
+    def test_a_backtick_run_over_32_is_422_names_the_limit_and_posts_nothing(
+        self,
+        client: TestClient,
+        admin_auth: dict[str, str],
+        github: FakeGitHubClient,
+        run: int,
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        response = _end(client, token, detail="`" * run)
+
+        assert response.status_code == 422
+        assert f"a run of {run} backticks" in response.text
+        assert f"at most {MAX_BACKTICK_RUN}" in response.text
+        assert _runs(github) == []
+
+    def test_the_review_breakout_is_refused(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        response = _end(client, token, detail=REVIEW_BREAKOUT)
+
+        assert response.status_code == 422
+        assert f"at most {MAX_BACKTICK_RUN}" in response.text
+        assert _runs(github) == []
+
+    @pytest.mark.parametrize("run", [MAX_BACKTICK_RUN + 1, 254, 255, 1000])
+    def test_fenced_on_its_own_refuses_a_run_it_could_not_fence(self, run: int) -> None:
+        """`fenced` is public, so it is safe without the schema in front of it.
+        It refuses rather than alter the text: the label above it says the
+        text is shown as sent."""
+        with pytest.raises(ValueError, match=f"at most {MAX_BACKTICK_RUN}"):
+            fenced("tests/test_a.py::test_one\n" + "`" * run + "\n# injected")
+
+    def test_fenced_never_opens_a_fence_near_githubs_cap(self) -> None:
+        block = fenced("`" * MAX_BACKTICK_RUN + "\n# injected")
+
+        opener = re.match(r"`+", block)
+        assert opener is not None
+        assert len(opener.group()) == MAX_BACKTICK_RUN + 1 < GITHUB_FENCE_LENGTH_CAP
+        outside, closed = _outside_code(block + "\nafter")
+        assert closed
+        assert outside == ["after"]
+
+
+#: Synthetic credentials, each in a failing test's id as pytest writes one
+#: for a parametrized test, and the id once masked. Built from parts so no
+#: literal here looks like a live key.
+CREDENTIAL_IDS = [
+    pytest.param(
+        "tests/test_auth.py::test_login[{}]",
+        "ghp_" + "A" * 36,
+        "tests/test_auth.py::test_login[[redacted]]",
+        id="github token",
+    ),
+    pytest.param(
+        "tests/test_auth.py::test_login[{}]",
+        "github_pat_" + "B" * 30,
+        "tests/test_auth.py::test_login[[redacted]]",
+        id="github fine-grained token",
+    ),
+    pytest.param(
+        "tests/test_auth.py::test_login[{}]",
+        "mka_" + "c" * 20,
+        "tests/test_auth.py::test_login[[redacted]]",
+        id="mykronos token",
+    ),
+    pytest.param(
+        "tests/test_auth.py::test_login[{}]",
+        "hvs." + "D" * 24,
+        "tests/test_auth.py::test_login[[redacted]]",
+        id="vault token",
+    ),
+    pytest.param(
+        "tests/test_auth.py::test_login[{}]",
+        "sk-ant-" + "e" * 24,
+        "tests/test_auth.py::test_login[[redacted]]",
+        id="anthropic key",
+    ),
+    pytest.param(
+        "tests/test_auth.py::test_login[{}]",
+        "AKIA" + "F" * 16,
+        "tests/test_auth.py::test_login[[redacted]]",
+        id="aws access key id",
+    ),
+    pytest.param(
+        "tests/test_auth.py::test_login[{}]",
+        "eyJ" + "g" * 10 + "." + "h" * 10 + "." + "i" * 10,
+        "tests/test_auth.py::test_login[[redacted]]",
+        id="jwt",
+    ),
+    pytest.param(
+        "tests/test_clone.py::test_fetch[https://user:{}@git.example.test/x]",
+        "hunter22",
+        "tests/test_clone.py::test_fetch[https://[redacted]@git.example.test/x]",
+        id="url credentials",
+    ),
+    pytest.param(
+        "tests/test_cfg.py::test_load[api_key={}]",
+        "s3cr3t-value",
+        "tests/test_cfg.py::test_load[api_key=[redacted]",
+        id="key=value",
+    ),
+    pytest.param(
+        "tests/test_h.py::test_header[Bearer {}]",
+        "j" * 24,
+        "tests/test_h.py::test_header[Bearer [redacted]]",
+        id="bearer",
+    ),
+]
+
+
+class TestDetailIsMasked:
+    """F4 of the review: pytest writes a parametrize value into the test's id,
+    so a test fed a credential names it when it fails. `detail` goes through
+    the platform's CI masking (`ci_why`) before it is stored, audited or
+    shown."""
+
+    @pytest.mark.parametrize(("template", "secret", "masked"), CREDENTIAL_IDS)
+    def test_a_credential_in_a_failing_test_id_is_masked_everywhere_it_lands(
+        self,
+        client: TestClient,
+        admin_auth: dict[str, str],
+        github: FakeGitHubClient,
+        template: str,
+        secret: str,
+        masked: str,
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        detail = template.format(secret) + "\ntests/test_b.py::test_two"
+
+        assert _end(client, token, detail=detail).status_code == 200
+
+        (run,) = _runs(github)
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            (row,) = session.execute(select(CiCheckRun)).scalars().all()
+            (posted,) = session.execute(
+                select(AuditLogEntry).where(AuditLogEntry.action == "ci_check_run.posted")
+            ).scalars().all()
+        for landed in (run["summary"], row.detail, posted.detail["pipeline_detail"]):
+            assert secret not in landed
+            assert f"{masked}\ntests/test_b.py::test_two" in landed
+
+    def test_a_kept_failures_audit_is_masked_too(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        """A cancelled behind a stored failure is not shown, but it is audited."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        secret = "mka_" + "k" * 20
+
+        assert _end(client, token, detail=FAILING_IDS).status_code == 200
+        _end(client, token, job="containers", conclusion="cancelled", detail=f"push {secret}")
+
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            (kept,) = session.execute(
+                select(AuditLogEntry).where(AuditLogEntry.action == "ci_check_run.unchanged")
+            ).scalars().all()
+        assert kept.detail["pipeline_detail"] == "push [redacted]"
+
+    def test_the_bound_is_on_the_detail_as_sent_so_masking_may_grow_it(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        """`[redacted]` can be longer than what it replaces: `token=x` becomes
+        `token=[redacted]`. The 4096 bytes are checked on what the pipeline
+        sent, so the worst case stores 17 bytes for every 8 sent: 8704."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        assert _end(client, token, detail="token=x\n" * 512).status_code == 200
+
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            (row,) = session.execute(select(CiCheckRun)).scalars().all()
+        assert row.detail == "token=[redacted]\n" * 512
+        assert len(row.detail.encode("utf-8")) == 8704
 
 
 class TestDetailIsBounded:
-    """AC2: over 4 KB, on a start, or carrying control characters is a 422."""
+    """AC2: over 4 KB, on a start, or carrying a refused character is a 422."""
 
     def test_4096_bytes_is_accepted(
         self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
@@ -557,6 +807,39 @@ class TestDetailIsBounded:
         assert over.status_code == 422
         assert "4098 bytes" in over.text
 
+    def test_crlf_is_one_newline(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        """A pipeline on Windows ends its lines with CRLF. That is one line
+        break, folded to `\\n` before anything is counted or checked."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        response = _end(
+            client, token, detail="tests/test_a.py::test_one\r\ntests/test_b.py::test_two\r\n"
+        )
+
+        assert response.status_code == 200, response.text
+        (run,) = _runs(github)
+        assert "\r" not in run["summary"]
+        assert run["summary"].endswith(
+            "\n```text\ntests/test_a.py::test_one\ntests/test_b.py::test_two\n```"
+        )
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            (row,) = session.execute(select(CiCheckRun)).scalars().all()
+        assert row.detail == "tests/test_a.py::test_one\ntests/test_b.py::test_two\n"
+
+    def test_the_byte_bound_counts_a_folded_crlf_once(
+        self, client: TestClient, admin_auth: dict[str, str]
+    ) -> None:
+        """4098 bytes as sent with CRLF, 2732 once folded."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        response = _end(client, token, detail="a\r\n" * 1366)
+
+        assert response.status_code == 200, response.text
+
     def test_detail_on_a_start_is_422_and_posts_nothing(
         self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
     ) -> None:
@@ -570,27 +853,55 @@ class TestDetailIsBounded:
         assert _runs(github) == []
 
     @pytest.mark.parametrize(
-        ("char", "codepoint"),
+        ("char", "named"),
         [
-            ("\x00", "U+0000"),
-            ("\x07", "U+0007"),
-            ("\x1b", "U+001B"),  # starts an ANSI escape sequence
-            ("\r", "U+000D"),
-            ("\x7f", "U+007F"),
-            ("\x85", "U+0085"),  # C1 next-line
-            (" ", "U+2028"),  # line separator
-            (" ", "U+2029"),  # paragraph separator
-            ("‮", "U+202E"),  # right-to-left override (CVE-2021-42574)
-            ("⁦", "U+2066"),  # left-to-right isolate
+            # Cc: C0, DEL and C1.
+            ("\x00", "U+0000, a control character"),
+            ("\x07", "U+0007, a control character"),
+            ("\x1b", "U+001B, a control character"),  # starts an ANSI escape
+            ("\r", "U+000D, a control character"),  # a lone CR, not part of CRLF
+            ("\r\r\n", "U+000D, a control character"),  # folds to CR LF: the CR stays
+            ("\x7f", "U+007F, a control character"),
+            ("\x85", "U+0085, a control character"),  # C1 next-line
+            # Zl, Zp: line breaks the `\n` rule would never see.
+            ("\u2028", "U+2028, a line separator"),
+            ("\u2029", "U+2029, a paragraph separator"),
+            # Cf: bidi embeddings, overrides and isolates (CVE-2021-42574).
+            ("\u202a", "U+202A, a format character"),
+            ("\u202e", "U+202E, a format character"),
+            ("\u2066", "U+2066, a format character"),
+            ("\u2069", "U+2069, a format character"),
+            # Cf: invisible.
+            ("\u00ad", "U+00AD, a format character"),  # soft hyphen
+            ("\u061c", "U+061C, a format character"),  # Arabic letter mark
+            ("\u200b", "U+200B, a format character"),  # zero-width space
+            ("\u200c", "U+200C, a format character"),  # zero-width non-joiner
+            ("\u200d", "U+200D, a format character"),  # zero-width joiner
+            ("\u200e", "U+200E, a format character"),  # left-to-right mark
+            ("\u2060", "U+2060, a format character"),  # word joiner
+            ("\ufeff", "U+FEFF, a format character"),  # byte order mark
+            ("\U000e0001", "U+E0001, a format character"),  # language tag
+            ("\U000e0041", "U+E0041, a format character"),  # tag A: hidden ASCII
+            ("\U000e007f", "U+E007F, a format character"),  # cancel tag
+            # Co: private use, which every font draws differently or not at all.
+            ("\ue000", "U+E000, a private-use character"),
+            ("\U000f0000", "U+F0000, a private-use character"),
+            ("\U0010fffd", "U+10FFFD, a private-use character"),
+            # Cn: unassigned code points and noncharacters.
+            ("\u0378", "U+0378, an unassigned code point or a noncharacter"),
+            ("\ufdd0", "U+FDD0, an unassigned code point or a noncharacter"),
+            ("\ufffe", "U+FFFE, an unassigned code point or a noncharacter"),
+            ("\uffff", "U+FFFF, an unassigned code point or a noncharacter"),
+            ("\U0010ffff", "U+10FFFF, an unassigned code point or a noncharacter"),
         ],
     )
-    def test_control_characters_are_422_and_named(
+    def test_a_refused_character_is_422_and_named(
         self,
         client: TestClient,
         admin_auth: dict[str, str],
         github: FakeGitHubClient,
         char: str,
-        codepoint: str,
+        named: str,
     ) -> None:
         onboard(client, admin_auth)
         token = issue_token(client, REPO)
@@ -598,7 +909,31 @@ class TestDetailIsBounded:
         response = _end(client, token, detail=f"tests/test_a.py::ok{char}test_b")
 
         assert response.status_code == 422
-        assert "control character" in response.text and codepoint in response.text
+        assert named in response.text
+        assert _runs(github) == []
+
+    @pytest.mark.parametrize(
+        "only",
+        ["\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u200b", "\u00ad", "\ufeff", "\ue000"],
+    )
+    def test_a_detail_of_only_refused_characters_is_422_not_no_detail(
+        self,
+        client: TestClient,
+        admin_auth: dict[str, str],
+        github: FakeGitHubClient,
+        only: str,
+    ) -> None:
+        """Blank is decided with the same characters as refusal: only space,
+        tab and newline are blank. Python's `str.strip` would also drop CR,
+        form feed, the file separators, NEL and U+2028, and nothing would drop
+        the invisible ones, so either could pass as an empty box."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        response = _end(client, token, detail=only * 3 + "\n")
+
+        assert response.status_code == 422
+        assert f"U+{ord(only):04X}" in response.text
         assert _runs(github) == []
 
     def test_a_lone_surrogate_is_422_not_500(
@@ -685,7 +1020,9 @@ class TestAnOldClientIsUnchanged:
         assert [e.action for e in entries] == ["ci_check_run.posted", "ci_check_run.posted"]
         assert all("pipeline_detail" not in e.detail for e in entries)
 
-    @pytest.mark.parametrize("empty", [None, "", " \n\t"])
+    @pytest.mark.parametrize(
+        "empty", [None, "", " ", "\t", "\n", " \n\t", "\r\n", " \r\n\t\r\n"]
+    )
     def test_a_null_or_blank_detail_is_no_detail(
         self,
         client: TestClient,
@@ -694,7 +1031,8 @@ class TestAnOldClientIsUnchanged:
         empty: str | None,
     ) -> None:
         """A pipeline that always sends the key, empty when nothing failed,
-        must not 422 on its start or show an empty box on its end."""
+        must not 422 on its start or show an empty box on its end. Blank is
+        only space, tab and newline, CRLF folded to newline first."""
         onboard(client, admin_auth)
         token = issue_token(client, REPO)
 
