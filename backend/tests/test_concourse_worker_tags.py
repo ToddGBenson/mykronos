@@ -48,7 +48,10 @@ host (`linux-verdict`, post-merge's `report-verdict`).
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -126,6 +129,34 @@ REMOTE_COMPUTE: frozenset[tuple[str, str, str]] = frozenset(
         ("thehub", "unit", "pytest-on-linux"),
     }
 )
+
+# TheHub #62434 / #62442: linux-3 (the small laptop) carries `linux,small`,
+# so a `[linux]` step can land there, and Concourse has no negative tag.
+# linux-1 and linux-2 carry `linux,large` (WORKER_TAGS on their host), and
+# these remote tasks ask for both: the suites that gate a deploy or a pull
+# request, and the probe in front of each, which must ask for the same
+# worker its job's suite needs. A probe that took linux-3 would let the
+# suite wait out its whole wrapper (25m, 130m, 160m) for a large worker
+# that is not there, where the probe's own 5m was meant to say so.
+# Every other REMOTE_COMPUTE task carries exactly `[linux]`.
+LARGE_TAG = "large"
+REMOTE_LARGE: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("thehub", "pr-gates", "linux-worker-probe"),
+        ("thehub", "pr-gates", "gates"),
+        ("thehub", "gate-smoke", "gates"),
+        ("thehub", "container-tiers", "linux-worker-probe"),
+        ("thehub", "container-tiers", "tiers"),
+        ("thehub", "unit", "linux-worker-probe"),
+        ("thehub", "unit", "pytest-on-linux"),
+    }
+)
+
+
+def _remote_tags(where: tuple[str, str, str]) -> frozenset[str]:
+    """The exact tag set a declared remote task carries."""
+    return frozenset({REMOTE_TAG, LARGE_TAG}) if where in REMOTE_LARGE else frozenset({REMOTE_TAG})
+
 
 # The pipeline vars a remote step may carry, from vars/*.yml: none is a
 # credential and none names a host service. `thehub-branch` is #1178's: the
@@ -344,11 +375,16 @@ def _remote_tagged(pipeline: str) -> set[tuple[str, str, str]]:
     return found
 
 
-def _remote_task_faults(step: dict[str, Any], images: dict[str, str]) -> list[str]:
+def _remote_task_faults(
+    step: dict[str, Any],
+    images: dict[str, str],
+    tags: frozenset[str] = frozenset({REMOTE_TAG}),
+) -> list[str]:
     """Why `step` could not run on a host that reaches only the internet.
 
     Judged with its hooks, run.args and step-level `vars:` included: whatever
-    the step carries reaches the remote host's build plan.
+    the step carries reaches the remote host's build plan. `tags` is the exact
+    set the step must carry (`_remote_tags`).
     """
     faults = []
     if step.get("timeout"):
@@ -356,8 +392,8 @@ def _remote_task_faults(step: dict[str, Any], images: dict[str, str]) -> list[st
             "a task-level timeout starts after a worker is chosen, so it does not bound "
             "the wait for one: put the timeout on a wrapping do/try"
         )
-    if frozenset(step.get("tags") or []) != {REMOTE_TAG}:
-        faults.append(f"tags {sorted(step.get('tags') or [])}, not exactly [{REMOTE_TAG}]")
+    if frozenset(step.get("tags") or []) != tags:
+        faults.append(f"tags {sorted(step.get('tags') or [])}, not exactly {sorted(tags)}")
     for name in step.get("params") or {}:
         if CREDENTIAL_PARAM.search(str(name)):
             faults.append(f"param {name}: a credential would travel")
@@ -478,6 +514,183 @@ def test_exactly_the_declared_remote_tasks_carry_the_remote_tag() -> None:
     }
 
 
+def _tagged_anywhere(pipeline: str, tag: str) -> set[tuple[str, str, str]]:
+    """Every step of every job that names `tag`, hooks included."""
+    doc = _load(CONCOURSE / "pipelines" / f"{pipeline}.yml")
+    found = set()
+    for job in doc["jobs"]:
+        for step in _job_steps(job):
+            if tag not in (step.get("tags") or []):
+                continue
+            kind = next((k for k in ("task", "get", "put") if k in step), "step")
+            name = step["task"] if kind == "task" else f"{kind}:{step.get(kind)}"
+            found.add((pipeline, job["name"], name))
+    return found
+
+
+def test_exactly_the_declared_large_tasks_carry_the_large_tag() -> None:
+    """TheHub #62434 / #62442, pinned literally: `tiers`, unit's remote suite,
+    pr-gates' and gate-smoke's `gates`, and the three jobs' probes."""
+    want = {
+        ("thehub", "pr-gates", "linux-worker-probe"),
+        ("thehub", "pr-gates", "gates"),
+        ("thehub", "gate-smoke", "gates"),
+        ("thehub", "container-tiers", "linux-worker-probe"),
+        ("thehub", "container-tiers", "tiers"),
+        ("thehub", "unit", "linux-worker-probe"),
+        ("thehub", "unit", "pytest-on-linux"),
+    }
+    assert want == REMOTE_LARGE
+    assert REMOTE_LARGE <= REMOTE_COMPUTE, "a large task is a remote task first"
+    tagged = set().union(*(_tagged_anywhere(p, LARGE_TAG) for p in PIPELINES))
+    assert tagged == set(REMOTE_LARGE), {
+        "tagged, not declared": sorted(tagged - REMOTE_LARGE),
+        "declared, not tagged": sorted(REMOTE_LARGE - tagged),
+    }
+
+
+def test_no_worker_on_this_host_carries_the_large_tag() -> None:
+    """`large` names linux-1 and linux-2, which are remote: a compose worker
+    here with it could take a remote task, credentials and all."""
+    assert LARGE_TAG not in set().union(*_worker_tags().values())
+
+
+def test_the_reference_worker_env_says_which_host_carries_large() -> None:
+    """The host change goes first (TheHub #62434 AC1): the reference .env
+    names it, so a re-provisioned linux-1/linux-2 host does not drop it."""
+    example = (CONCOURSE / "linux-worker" / ".env.example").read_text(encoding="utf-8")
+    assert "WORKER_TAGS=linux,large" in example
+    assert "linux-1" in example and "linux-2" in example
+
+
+@pytest.mark.parametrize(
+    "where",
+    sorted(w for w in REMOTE_COMPUTE if w[2] == "linux-worker-probe"),
+    ids="/".join,
+)
+def test_a_probe_asks_for_the_worker_its_jobs_remote_tasks_need(
+    where: tuple[str, str, str],
+) -> None:
+    """The probe exists to fail in 5m when no worker can take the job's
+    suite. Tagged more loosely than the suite, it would pass on a worker the
+    suite cannot use, and the suite would wait out its whole wrapper."""
+    others = {w for w in REMOTE_COMPUTE if w[:2] == where[:2] and w != where}
+    assert others, f"{'/'.join(where)} probes for no remote task"
+    for other in sorted(others):
+        assert _remote_tags(other) == _remote_tags(where), (where, other)
+
+
+# ── a large step with no large worker: the fallback is unchanged ─────────
+
+
+def _holding_wrapper(steps: Any, task_name: str) -> dict[str, Any] | None:
+    """The innermost timed `do:` / `try:` that holds `task_name`."""
+    if isinstance(steps, dict):
+        steps = [steps]
+    for step in steps or []:
+        if not isinstance(step, dict):
+            continue
+        children: list[Any] = []
+        for key in ("do", "aggregate", "in_parallel"):
+            if key in step:
+                inner = step[key]
+                children.append(inner.get("steps", []) if isinstance(inner, dict) else inner)
+        if "try" in step:
+            children.append([step["try"]])
+        for child in children:
+            inner_hit = _holding_wrapper(child, task_name)
+            if inner_hit is not None:
+                return inner_hit
+            holds = any(isinstance(s, dict) and s.get("task") == task_name for s in child)
+            if holds and step.get("timeout") and ("do" in step or "try" in step):
+                return step
+    return None
+
+
+@pytest.mark.parametrize("where", sorted(REMOTE_LARGE), ids="/".join)
+def test_a_large_step_with_no_large_worker_ends_the_way_it_did(
+    where: tuple[str, str, str],
+) -> None:
+    """Concourse never places a tagged step on a worker missing one of its
+    tags, so with linux-1 and linux-2 off (or not yet tagged `large`) a
+    large step waits for a worker exactly as a `[linux]` one did with every
+    linux worker off. What ends that wait is untouched by the tag:
+
+    - a gating job: the timed wrapper fails, and its `linux_absent` hooks,
+      untagged so they run on this host, write an infrastructure reason
+      (errored / cancelled, never a red verdict);
+    - unit: the probe's 5m wrapper fails, and the suite runs on this host
+      under its old name and tag (TheHub #62325).
+    """
+    job = _job(where)
+    wrapper = _holding_wrapper(job["plan"], where[2])
+    assert wrapper is not None, f"{'/'.join(where)} is not in a timed wrapper"
+    if where[1] == "unit":
+        if where[2] == "linux-worker-probe":
+            assert wrapper.get("timeout") == "5m"
+            assert not any(h in wrapper for h in _HOOKS), "unit's probe falls back, not errors"
+        # The host copy: on linux-finished's on_error and on its try's
+        # on_failure (one anchor, two hooks), on this host's tag.
+        host = [s for s in _job_steps(job) if s.get("task") == "pytest"]
+        assert host and all(s.get("tags") == ["thehub"] for s in host), host
+        return
+    for hook in ("on_failure", "on_error"):
+        absent = wrapper.get(hook) or {}
+        assert absent.get("task") == "linux-worker-absent", (where, hook, absent.get("task"))
+        assert not absent.get("tags"), f"{'/'.join(where)} {hook}: linux_absent runs on this host"
+
+
+def _absent_script() -> str:
+    anchors = _load(CONCOURSE / "pipelines" / "thehub.yml")["anchors"]
+    return "\n".join(_strings(anchors["linux_absent"]["config"]["run"]["args"][1:]))
+
+
+def test_linux_absent_does_not_read_the_tags() -> None:
+    """It keys on the FILE ran/rc alone, so the tag that kept a worker away
+    cannot change what it decides."""
+    anchor = _load(CONCOURSE / "pipelines" / "thehub.yml")["anchors"]["linux_absent"]
+    assert not anchor.get("tags"), "linux_absent must run on this host"
+    script = _absent_script()
+    assert LARGE_TAG not in script and "tags" not in script
+
+
+def test_linux_absent_with_no_large_worker_writes_an_infrastructure_reason(
+    tmp_path: Path,
+) -> None:
+    """Executed: no worker took the step, so there is no ran/rc."""
+    sh = shutil.which("sh") or shutil.which("bash")
+    if sh is None:
+        pytest.skip("no sh on this host")
+    (tmp_path / "infra").mkdir()
+    proc = subprocess.run(
+        [sh, "-ec", _absent_script()],
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", ""), "LINUX_STEP": "pr-gates/gates"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    reason = (tmp_path / "infra" / "reason").read_text(encoding="utf-8")
+    assert reason.startswith("INFRASTRUCTURE, NOT A VERDICT"), reason
+    assert "pr-gates/gates" in reason and "linux-1 or linux-2" in reason
+
+    # A step that ran on a large worker and failed keeps its own verdict.
+    (tmp_path / "infra" / "reason").unlink()
+    (tmp_path / "ran").mkdir()
+    (tmp_path / "ran" / "rc").write_text("1\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sh, "-ec", _absent_script()],
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", "")},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (tmp_path / "infra" / "reason").exists()
+
+
 @pytest.mark.parametrize("where", sorted(REMOTE_COMPUTE), ids="/".join)
 def test_a_remote_task_is_compute_only(where: tuple[str, str, str]) -> None:
     pipeline, job_name, task_name = where
@@ -485,7 +698,7 @@ def test_a_remote_task_is_compute_only(where: tuple[str, str, str]) -> None:
     job = next(j for j in doc["jobs"] if j["name"] == job_name)
     steps = [s for s in _job_steps(job) if s.get("task") == task_name]
     assert len(steps) == 1, f"{job_name}/{task_name}: {len(steps)} steps by that name"
-    faults = _remote_task_faults(steps[0], _registry_images(doc))
+    faults = _remote_task_faults(steps[0], _registry_images(doc), _remote_tags(where))
     assert not faults, f"{job_name}/{task_name} cannot run on a remote worker: {faults}"
 
 
@@ -596,6 +809,14 @@ def test_the_compute_only_check_can_fail() -> None:
         assert _remote_task_faults(step, images) == [], step
     for step in bad:
         assert _remote_task_faults(step, images), step
+    # TheHub #62434 / #62442: the tag set is exact both ways. A large task
+    # that lost `large` could land on linux-3; a `[linux]` task that gained
+    # it could wait for linux-1/linux-2 when linux-3 would do.
+    large = frozenset({REMOTE_TAG, LARGE_TAG})
+    assert _remote_task_faults({**ok, "tags": [REMOTE_TAG, LARGE_TAG]}, images, large) == []
+    assert _remote_task_faults(ok, images, large)
+    assert _remote_task_faults({**ok, "tags": [LARGE_TAG]}, images, large)
+    assert _remote_task_faults({**ok, "tags": [REMOTE_TAG, LARGE_TAG]}, images)
 
 
 def test_no_two_pipelines_heavy_jobs_share_a_placement() -> None:
