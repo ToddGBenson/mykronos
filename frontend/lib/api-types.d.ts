@@ -6216,6 +6216,11 @@ export interface components {
             phase: "start" | "end";
             /** Conclusion */
             conclusion?: ("success" | "failure" | "cancelled") | null;
+            /**
+             * Detail
+             * @description Plain text for the check's summary, such as the failing test ids, one per line. At most 4096 bytes of UTF-8, only with phase `end`, and no control characters except newline and tab. Shown verbatim in a code block, never as markdown. Null, empty or blank means no detail.
+             */
+            detail?: string | null;
         };
         /** ChecksOut */
         ChecksOut: {
