@@ -925,7 +925,7 @@ anchors:
             # finished it (`unit`): no ran/rc means this host's run stopped in
             # its setup too, or hit its cap, so a re-run needs no linux worker.
             if [ -z "$rc" ] && [ -n "${HOST_FALLBACK:-}" ]; then
-              refuse "neither a linux worker nor this host's own run finished: this host's stopped in its setup (apt or pip) or was cut off at its cap, see the step before this one. A requirements file this commit broke fails setup every time: then fix the commit, not the run"
+              refuse "neither a linux worker nor this host's own run finished: this host's stopped in its setup (apt, pip or the pwsh download) or was cut off at its cap, see the step before this one. A requirements file this commit broke fails setup every time: then fix the commit, not the run"
             fi
             case "$rc" in ''|*[!0-9]*) refuse "ran/rc is not an exit code" ;; esac
             [ "${#rc}" -le 3 ] || refuse "ran/rc is not an exit code"
@@ -964,8 +964,8 @@ anchors:
   #   no worker was up   the probe times out, the `do:` stops, no ran/rc.
   #   the run hit its cap   Concourse sends SIGTERM and keeps the outputs;
   #       the script's TERM trap clears the EXIT trap first, so no ran/rc.
-  #   setup failed there   ran/rc is written only once apt and pip are done,
-  #       so a laptop's network fault costs a run here. A setup that fails
+  #   setup failed there   ran/rc is written only once apt, pip and the pwsh
+  #       download are done, so a laptop's network fault costs a run here. A setup that fails
   #       here too ERRORS the build (linux_verdict, HOST_FALLBACK) rather
   #       than failing it.
   #   the worker was lost   its outputs, `ran` with them, are on a worker
@@ -4075,6 +4075,8 @@ jobs:
                 PIP_CACHE_DIR: /pipcache
                 # #358: a missing node is a failure, not a skip (see the install).
                 REQUIRE_NODE: "1"
+                # [TheHub #62673] and a missing pwsh too (see the install).
+                REQUIRE_PWSH: "1"
                 # [#61106] The memory budget for each pytest tier, enforced by
                 # memory-guard because `container_limits.memory` is refused on these
                 # workers (see the anchor). [#61607] 2048, not post-merge's 2560:
@@ -4154,6 +4156,61 @@ jobs:
                       apt-get install -y -qq nodejs >/dev/null
                       echo "node $(node --version)"
 
+                      # [TheHub #62673] pwsh, because python:3.14-slim has none and
+                      # TheHub's PowerShell tests (the scheduled-task registrars, the
+                      # host-capacity and offsite scripts) skip on a missing pwsh - so
+                      # this lane reported green on tests it never ran, #358's defect
+                      # for node. Debian has no pwsh package, so it is Microsoft's own
+                      # release tarball (MIT), pinned by version and sha256 from the
+                      # release's hashes.sha256, and checked with sha256sum -c before
+                      # anything is unpacked. 7.5, the line the `pwsh` resource above
+                      # runs PSScriptAnalyzer on. TheHub #62438's thehub-ci image is to
+                      # carry the same version and hash. libicu for .NET's
+                      # globalization, by whatever version this Debian ships.
+                      # REQUIRE_PWSH=1 (params above) turns a missing pwsh into a
+                      # failure. All of this is setup, before the ran/rc trap below: a
+                      # download that fails here judged nothing, so this host runs the
+                      # suite, and if it fails here too linux-verdict ERRORS the build
+                      # (infra/reason), never a red verdict.
+                      PWSH_VERSION=7.5.13
+                      case "$(dpkg --print-architecture)" in
+                        amd64) PWSH_ARCH=x64;   PWSH_SHA256=e9256bfc6ac98fcbec97270e8a986577a7346a587837cc80d30595eef3c2546b ;;
+                        arm64) PWSH_ARCH=arm64; PWSH_SHA256=6a556353ccfb0a414b80322334eac29a540a398537d3cf8dcc3ecec9cd8abd66 ;;
+                        *) echo "::error::no pinned pwsh ${PWSH_VERSION} for $(dpkg --print-architecture)"; exit 1 ;;
+                      esac
+                      PWSH_TGZ="/tmp/powershell-${PWSH_VERSION}-linux-${PWSH_ARCH}.tar.gz"
+                      PWSH_DIR="/tmp/pwsh-${PWSH_VERSION}"
+                      ICU="$(apt-cache --names-only search '^libicu[0-9]+$' | cut -d' ' -f1 | sort -V | tail -1)"
+                      if [ -z "$ICU" ]; then
+                        echo "::error::no libicu package in this image's apt sources; pwsh needs one"
+                        exit 1
+                      fi
+                      apt-get install -y -qq "$ICU" >/dev/null
+                      python -c 'import sys, time, urllib.request
+                      url = "https://github.com/PowerShell/PowerShell/releases/download/v%s/%s" % (sys.argv[1], sys.argv[2].rsplit("/", 1)[-1])
+                      for attempt in (1, 2, 3):
+                          try:
+                              with urllib.request.urlopen(url, timeout=120) as r, open(sys.argv[2], "wb") as f:
+                                  while chunk := r.read(1 << 20):
+                                      f.write(chunk)
+                              sys.exit(0)
+                          except OSError as e:
+                              print("pwsh download attempt %d failed: %s" % (attempt, e), file=sys.stderr)
+                              time.sleep(10 * attempt)
+                      sys.exit(1)' "$PWSH_VERSION" "$PWSH_TGZ"
+                      echo "${PWSH_SHA256}  ${PWSH_TGZ}" | sha256sum -c -
+                      mkdir -p "$PWSH_DIR"
+                      tar -xzf "$PWSH_TGZ" -C "$PWSH_DIR"
+                      rm -f "$PWSH_TGZ"
+                      chmod +x "$PWSH_DIR/pwsh"
+                      export PATH="$PWSH_DIR:$PATH" POWERSHELL_TELEMETRY_OPTOUT=1 POWERSHELL_UPDATECHECK=Off
+                      PWSH_GOT="$(pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()')"
+                      if [ "$PWSH_GOT" != "$PWSH_VERSION" ]; then
+                        echo "::error::pwsh reports ${PWSH_GOT:-nothing}, not ${PWSH_VERSION}"
+                        exit 1
+                      fi
+                      echo "pwsh ${PWSH_GOT}"
+
                       # Searched one level down as well as at the root. TheHub keeps
                       # its dependencies in backend/requirements.txt and its tests in
                       # backend/tests, and the first version of this job looked only
@@ -4223,7 +4280,7 @@ jobs:
                       apt-get install -y -qq "postgresql-${PGVER}-pgvector" >/dev/null 2>&1                   || echo "note: pgvector unavailable - vector-typed models will not build"
 
                       # [TheHub #62325] rc on exit for linux-finished and linux-verdict,
-                      # from here on: apt and pip are done, so a setup that failed (a
+                      # from here on: apt, pip and pwsh (#62673) are done, so a setup that failed (a
                       # laptop's network) judged nothing and leaves no ran/rc, and this
                       # host runs the suite instead. A signal is not an exit (review of
                       # mykronos #1213): the wrapper timeout's SIGTERM would run the EXIT
