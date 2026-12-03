@@ -507,11 +507,18 @@ function Get-AutoDeployDecision {
         Add-Reason 'ratchet_refused' ("the deploy ratchet refused $(Get-Short $promoted) over " +
             "$(Get-Short $RunningSha): $said")
     }
+    # One attempt per sha, read before 2c: an attempted sha is a wait
+    # (already_attempted), so -Fast's questions about it are not asked.
+    # Otherwise a verdict that goes stale after the attempt would head the
+    # line with a refusal and count a false stuck streak.
+    $tried = $false
+    if ($promotedOk -and (Test-AutoDeployAttempted -Attempts $Attempts -Sha $promoted)) { $tried = $true }
     # 2c. Would deploy.ps1 -Fast refuse it before anything moves (TheHub
-    #     #62774)? Only about a sha that would replace what runs, and only
-    #     when the forward deploy takes -Fast. Fail closed, like the ratchet.
+    #     #62774)? Only about a sha that would replace what runs and was not
+    #     attempted, and only when the forward deploy takes -Fast. Fail
+    #     closed, like the ratchet.
     $candidate = ($promotedOk -and $RunningSha -and -not (Test-ShaMatch $promoted $RunningSha))
-    if ($Fast -and $candidate) {
+    if ($Fast -and $candidate -and -not $tried) {
         $hasState = ($null -ne $FastVerdict -and $FastVerdict -isnot [string] -and
             $null -ne $FastVerdict.PSObject.Properties['State'])
         $state = $(if ($hasState) { [string]$FastVerdict.State } else { '' })
@@ -536,8 +543,6 @@ function Get-AutoDeployDecision {
                 "the running containers use could not be read, so a fast deploy could not switch back")
         }
     }
-    $tried = $false
-    if ($promotedOk -and (Test-AutoDeployAttempted -Attempts $Attempts -Sha $promoted)) { $tried = $true }
     if ($tried) {
         Add-Reason 'already_attempted' "$(Get-Short $promoted) was attempted before; one attempt per sha (remove it from attempts.json to retry)"
     } else {

@@ -274,7 +274,11 @@ $ratchet = Get-RatchetAnswer -Sha $promote.Sha -Deployed $running `
     -EnvPath (Join-Path $repoRoot 'backend\.env')
 # [TheHub #62774] What deploy.ps1 -Fast would refuse before anything moves:
 # no clean stored verdict, or no way back. Asked by its own readers, read-only,
-# only about a sha that would replace what runs (the steady state asks nothing).
+# on every tick whose promoted sha differs from what runs. That is not rare: a
+# sha that was attempted and rolled back, or is still waiting on a gate, keeps
+# differing, so most ticks read the verdict.
+# Only a tick where production already runs the promoted sha asks nothing. The
+# decision ignores the answer for an attempted sha (already_attempted).
 $fastVerdict = $null
 $wayBack = $null
 if (-not $NoFast -and $promote.Sha -and $running -and -not (Test-ShaMatch $promote.Sha $running)) {
