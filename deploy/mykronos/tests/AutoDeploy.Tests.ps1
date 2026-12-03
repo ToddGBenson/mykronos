@@ -811,6 +811,32 @@ Describe 'deploy.ps1 -Fast''s own refusals are decided before it runs (TheHub #6
         @($d.Reasons | ForEach-Object { $_.Code }) | Should -Be @('verdict_unjudged', 'vm_memory_low', 'quiet_hours')
     }
 
+    It 'keeps already_attempted at the head when an attempted sha''s verdict goes stale or its way back goes' {
+        # One attempt per sha is a wait. A verdict that goes stale after the
+        # attempt (or a way back lost after a rollback) must not head the line
+        # with a refusal, or the watcher counts a stuck streak and alerts.
+        $answers = @(
+            @{ FastVerdict = (Get-FastVerdictAnswer -State 'unjudged' -Kind 'stale' -Detail $script:Stale); WayBack = $true },
+            @{ FastVerdict = (Get-FastVerdictAnswer -State 'unasked' -Kind 'unreadable' -Detail 'Concourse could not be read'); WayBack = $true },
+            @{ FastVerdict = (Get-FastVerdictAnswer); WayBack = $false }
+        )
+        foreach ($a in $answers) {
+            $in = Get-FastInput
+            $in.Attempts = @([pscustomobject]@{ sha = $script:H; result = 'rolled_back' })
+            $in.FastVerdict = $a.FastVerdict
+            $in.WayBack = $a.WayBack
+            $d = Get-AutoDeployDecision @in
+            $d.Action | Should -Be 'Skip'
+            $d.Reason | Should -Be 'already_attempted' -Because "verdict $($a.FastVerdict.State), way back $($a.WayBack)"
+            $codes = @($d.Reasons | ForEach-Object { $_.Code })
+            $codes | Should -Not -Contain 'verdict_unjudged'
+            $codes | Should -Not -Contain 'verdict_unread'
+            $codes | Should -Not -Contain 'no_way_back'
+            $s = $null
+            foreach ($i in 1..8) { $s = Step-AutoDeployStreak -Previous $s -Reason $d.Reason; $s.Alert | Should -BeFalse }
+        }
+    }
+
     It 'writes the skip and the reader''s reason on the decision line in decisions.jsonl' {
         $p = Join-Path $TestDrive 'decisions-62774.jsonl'
         $in = Get-FastInput
@@ -841,13 +867,41 @@ Describe 'deploy.ps1 -Fast''s own refusals are decided before it runs (TheHub #6
         $from | Should -BeGreaterThan 0
         $to = $deployPs1.IndexOf('if ($Restore) {', $from)
         $to | Should -BeGreaterThan $from
-        $kinds = @([regex]::Matches($deployPs1.Substring($from, $to - $from), 'Stop-BeforeMove -Kind "([a-z_]+)"') |
-                ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
-        $kinds | Should -Be @('digest_unverified', 'no_way_back')
+        # Every refusal in the -Fast block, pinned as "kind <= the if that guards
+        # it". A new kind, a second refusal of an old kind, or a new condition
+        # on an old kind changes this list, so the decision is revisited.
+        $lines = $deployPs1.Substring($from, $to - $from) -split '\r?\n'
+        $refusals = New-Object System.Collections.Generic.List[string]
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match 'Stop-BeforeMove -Kind "([a-z_]+)"') {
+                $kind = $Matches[1]
+                $guard = '(none)'
+                for ($j = $i - 1; $j -ge 0; $j--) {
+                    if ($lines[$j] -match '^\s*if \((.+)\) \{\s*$') { $guard = $Matches[1]; break }
+                }
+                $refusals.Add("$kind <= $guard")
+            }
+        }
+        @($refusals) | Should -Be @(
+            'digest_unverified <= $fastVerdict.State -ne "clean"',
+            'no_way_back <= -not $switchBack -or -not $previousSha'
+        )
+        # Nothing else in the block stops a deploy: no throw, no exit.
+        @($lines | Where-Object { $_ -match '^\s*(throw|exit)\b' }).Count | Should -Be 0
+        # Each condition, read by the decision. A state that is not clean is a
+        # skip (verdict_*); no switch-back image is no_way_back; no previous
+        # sha is running_unread (deploy.ps1 and Get-RunningSha both read
+        # MYKRONOS_BUILD_SHA by the same 7-40 hex pattern).
+        foreach ($s in @('pending', 'unjudged', 'unasked', 'anything-else')) {
+            $in = Get-FastInput; $in.FastVerdict = Get-FastVerdictAnswer -State $s -Kind 'missing'
+            (Get-AutoDeployDecision @in).Action | Should -Be 'Skip' -Because "state $s"
+        }
         $in = Get-FastInput; $in.FastVerdict = Get-FastVerdictAnswer -State 'unjudged' -Kind 'missing'
         (Get-AutoDeployDecision @in).Detail | Should -Match 'digest_unverified'
         $in = Get-FastInput; $in.WayBack = $false
         (Get-AutoDeployDecision @in).Detail | Should -Match 'no_way_back'
+        $in = Get-FastInput; $in.RunningSha = $null
+        (Get-AutoDeployDecision @in).Reason | Should -Be 'running_unread'
     }
 }
 
