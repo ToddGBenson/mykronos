@@ -1826,6 +1826,11 @@ class CiCheckRun(Base):
     conclusion: Mapped[str | None] = mapped_column(String(16), default=None)
     #: The job whose report last changed it.
     last_job: Mapped[str] = mapped_column(String(100), default="")
+    #: That report's `detail` (TheHub #62721): the pipeline's own text, such as
+    #: the failing test ids, as the summary shows it. None when it sent none.
+    #: Nullable, so a rollback to code that does not know the column still
+    #: inserts rows.
+    detail: Mapped[str | None] = mapped_column(Text, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

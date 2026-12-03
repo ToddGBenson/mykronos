@@ -26,12 +26,20 @@ replaces it.
 App credential, a repository with no installation, or a pipeline that never
 called means GitHub has nothing under this name, and a required check with
 nothing under its name blocks.
+
+**An end report's `detail` is the pull request's text, not the platform's
+(TheHub #62721).** It is the failing test ids, so a pull request decides what
+it says. It goes after the platform's verdict, under a label, in a code fence
+it cannot close, so it cannot add a heading, a link, a mention or HTML to the
+summary, or a line that reads as a verdict. The title and conclusion never
+depend on it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -71,7 +79,36 @@ class Posted:
     outcome: str
 
 
-def _render(job: str, phase: str, conclusion: str | None) -> tuple[str, str]:
+#: Says where the platform's words end and the pipeline's begin.
+DETAIL_LABEL = "The pipeline sent this with its report. It is shown as sent:"
+
+
+def fenced(text: str) -> str:
+    """`text` as a code block that no line of it can close (TheHub #62721).
+
+    Nothing in a fenced code block is interpreted: links, images, mentions,
+    headings, HTML and autolinks are shown as text, and entities are not
+    decoded, so nothing inside needs escaping. A backtick fence closes only on
+    a line of at least as many backticks (CommonMark §4.5), so a fence one
+    longer than the longest backtick run in `text` cannot be closed by it, and
+    tildes never close a backtick fence.
+    """
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    body = text.rstrip("\n")
+    return f"{fence}text\n{body}\n{fence}"
+
+
+def _render(
+    job: str, phase: str, conclusion: str | None, detail: str | None = None
+) -> tuple[str, str]:
+    title, summary = _render_verdict(job, phase, conclusion)
+    if detail:
+        summary = f"{summary}\n\n{DETAIL_LABEL}\n\n{fenced(detail)}"
+    return title, summary
+
+
+def _render_verdict(job: str, phase: str, conclusion: str | None) -> tuple[str, str]:
     if phase == "start":
         return (
             f"Verifying: {job} started",
@@ -112,6 +149,7 @@ async def report(
     phase: str,
     conclusion: str | None,
     timeout: float,
+    detail: str | None = None,
 ) -> Posted:
     """Create or update this commit's check run, and audit what happened.
 
@@ -119,11 +157,15 @@ async def report(
     row and each create a check run. One lock for the app is enough: the
     platform runs one uvicorn worker, a build sends a handful of these, and the
     table's unique constraint is the backstop.
+
+    `detail` arrives checked by `CheckRunReport`: bounded, an end's only, and
+    free of control characters. It is rendered here and nowhere else.
     """
     name = check_name_for(repo_full_name)
     async with lock:
         return await _report_locked(
-            db, github, name, repo_full_name, commit_sha, job, phase, conclusion, timeout
+            db, github, name, repo_full_name, commit_sha, job, phase, conclusion, timeout,
+            detail,
         )
 
 
@@ -137,7 +179,11 @@ async def _report_locked(
     phase: str,
     conclusion: str | None,
     timeout: float,
+    detail: str | None,
 ) -> Posted:
+    # Only when sent, so an old client's audit entries are exactly as before.
+    reported = {"pipeline_detail": detail} if detail is not None else {}
+
     with db.session() as session:
         row = session.execute(
             select(CiCheckRun).where(
@@ -150,7 +196,7 @@ async def _report_locked(
         existing_status = row.status if row is not None else None
         existing_conclusion = row.conclusion if row is not None else None
 
-    def audit(action: str, **detail: Any) -> None:
+    def audit(action: str, **extra: Any) -> None:
         with db.session() as session:
             db.audit(
                 session,
@@ -162,7 +208,8 @@ async def _report_locked(
                 job=job,
                 phase=phase,
                 conclusion=conclusion,
-                **detail,
+                **reported,
+                **extra,
             )
 
     if github is None:
@@ -194,7 +241,7 @@ async def _report_locked(
         return Posted(name, existing_id, existing_status or "", existing_conclusion, "unchanged")
 
     target = None if phase == "start" else conclusion
-    title, summary = _render(job, phase, conclusion)
+    title, summary = _render(job, phase, conclusion, detail)
     try:
         external_id, outcome = await asyncio.wait_for(
             _post(github, repo, sha, name, existing_id, target, title, summary),
@@ -227,6 +274,9 @@ async def _report_locked(
         row.status = status
         row.conclusion = target
         row.last_job = job
+        # The summary is the latest report's, so is its detail: a passing
+        # re-run must not keep the ids of the run it replaced.
+        row.detail = detail
         row.updated_at = now
         db.audit(
             session,
@@ -240,6 +290,7 @@ async def _report_locked(
             conclusion=conclusion,
             check_run_id=external_id,
             outcome=outcome,
+            **reported,
         )
     return Posted(name, external_id, status, target, outcome)
 

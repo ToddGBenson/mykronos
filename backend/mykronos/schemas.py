@@ -8,6 +8,7 @@ client must not control: `finding_id`, `fingerprint_version`, `first_seen_*`,
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -984,6 +985,35 @@ class LaneFailureAccepted(BaseModel):
     detail: str
 
 
+#: The most `CheckRunReport.detail` may carry, in UTF-8 bytes (TheHub #62721).
+#: Bytes, not characters: "4 KB" is a size, and a character bound would let
+#: 4096 four-byte characters through as 16 KB.
+CHECK_RUN_DETAIL_MAX_BYTES = 4096
+
+#: Bidirectional embeddings, overrides and isolates. Each reorders the text
+#: around it as displayed, so a line can read as something it is not
+#: (CVE-2021-42574). Unicode files them as format characters (Cf), so the
+#: category check below would let them through on its own.
+_BIDI_CONTROLS = frozenset("‪‫‬‭‮⁦⁧⁨⁩")
+
+#: Cc is C0, DEL and C1: NUL, the ANSI escape, CR (which overwrites a line on
+#: a terminal and forges one in a log). Cs is a lone surrogate, which JSON can
+#: spell and UTF-8 cannot encode. Zl and Zp are line breaks the `\n` rule
+#: would never see.
+_REFUSED_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})
+
+
+def _refused_character(value: str) -> str | None:
+    """The first character `detail` may not carry. Newline and tab are text:
+    one failing test id per line, and a tab before its reason."""
+    for char in value:
+        if char in "\n\t":
+            continue
+        if char in _BIDI_CONTROLS or unicodedata.category(char) in _REFUSED_CATEGORIES:
+            return char
+    return None
+
+
 class CheckRunReport(BaseModel):
     """A CI job's start or end, to be shown as one check run per commit (D-136).
 
@@ -1006,6 +1036,40 @@ class CheckRunReport(BaseModel):
     #: GitHub still treats it as not passing. `neutral` and `skipped` stay
     #: refused: GitHub counts both as passing a required check.
     conclusion: Literal["success", "failure", "cancelled"] | None = None
+    #: TheHub #62721: what the pipeline has to say about its verdict, such as
+    #: the failing test ids. A pull request controls this text, so it is
+    #: bounded and checked here, and `ci_check_run` shows it in a code fence it
+    #: cannot close, after the platform's own verdict.
+    detail: str | None = Field(
+        default=None,
+        description=(
+            "Plain text for the check's summary, such as the failing test ids, one "
+            "per line. At most 4096 bytes of UTF-8, only with phase `end`, and no "
+            "control characters except newline and tab. Shown verbatim in a code "
+            "block, never as markdown. Null, empty or blank means no detail."
+        ),
+    )
+
+    @field_validator("detail")
+    @classmethod
+    def _detail_is_bounded_plain_text(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        # `surrogatepass` so a lone surrogate is counted here and refused by
+        # name below, rather than raising out of the count.
+        size = len(value.encode("utf-8", "surrogatepass"))
+        if size > CHECK_RUN_DETAIL_MAX_BYTES:
+            raise ValueError(
+                f"detail is {size} bytes of UTF-8; at most "
+                f"{CHECK_RUN_DETAIL_MAX_BYTES} are accepted."
+            )
+        refused = _refused_character(value)
+        if refused is not None:
+            raise ValueError(
+                f"detail carries the control character U+{ord(refused):04X}; "
+                "only newline and tab are accepted."
+            )
+        return value
 
     @model_validator(mode="after")
     def _conclusion_matches_phase(self) -> CheckRunReport:
@@ -1013,6 +1077,10 @@ class CheckRunReport(BaseModel):
             raise ValueError("a start has no conclusion yet")
         if self.phase == "end" and self.conclusion is None:
             raise ValueError("an end must say success, failure or cancelled")
+        if self.phase != "end" and self.detail is not None:
+            raise ValueError(
+                "detail is accepted only with phase 'end': a start has no result to describe"
+            )
         return self
 
 
