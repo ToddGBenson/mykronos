@@ -6218,7 +6218,7 @@ export interface components {
             conclusion?: ("success" | "failure" | "cancelled") | null;
             /**
              * Detail
-             * @description Plain text for the check's summary, such as the failing test ids, one per line. At most 4096 bytes of UTF-8, only with phase `end`, and no control characters except newline and tab. Shown verbatim in a code block, never as markdown. Null, empty or blank means no detail.
+             * @description Plain text for the check's summary, such as the failing test ids, one per line, only with phase `end`. At most 4096 bytes of UTF-8 as sent, CRLF counted as one newline. Refused with a 422 that names the code point or the limit: control characters other than newline and tab, format characters (bidi controls, zero-width and other invisible characters), private-use and unassigned code points, U+2028 and U+2029, and a run of more than 32 backticks. Values shaped like credentials are masked before it is stored or shown. It is shown after the platform's verdict, in a code block that GitHub's renderer cannot close, so no heading, link, image, mention or HTML in it is rendered. Null, empty, or only spaces, tabs and newlines means no detail.
              */
             detail?: string | null;
         };
