@@ -611,8 +611,8 @@ class DeployGateReason(BaseModel):
         description=(
             "Stable. Refusals: `no_decision`, `not_assessed`, `baseline_unknown`, "
             "`baseline_disagrees`, `evaluation_failed`, `introduced_blocking`, "
-            "`score_raised`, `latched_no_go`, `not_enforceable`. Allows: `not_raised`, `lowered`, "
-            "`unchanged_while_no_go`, `lowered_while_no_go`, `lowered_while_latched`."
+            "`score_raised`, `not_enforceable`. Allows: `not_raised`, `lowered`, "
+            "`unchanged_while_no_go`, `lowered_while_no_go`, `no_worse_while_latched`."
         )
     )
     message: str
@@ -622,7 +622,7 @@ class DeployGateLatch(BaseModel):
     latched: bool = Field(
         description=(
             "Whether the repository's score has ever been below the No-Go threshold. "
-            "Once true, a No-Go deploy is a hard refusal (D-183 (b))."
+            "Once true, a No-Go deploy must be no worse than what runs (D-183 (b), D-185)."
         )
     )
     latched_at: str | None = None
@@ -720,23 +720,34 @@ class DeployGateOut(BaseModel):
     evaluated_at: str
 
 
+_RepoQuery = Annotated[
+    str, Query(min_length=3, max_length=255, pattern=r"^[\w.-]+/[\w.-]+$")
+]
+_CommitQuery = Annotated[str, Query(pattern=r"^[0-9a-fA-F]{7,40}$")]
+_DeployedQuery = Annotated[str | None, Query(max_length=64)]
+
+
 @router.get("/deploy-gate", response_model=DeployGateOut)
 async def deploy_gate_check(
     request: Request,
     principal: PrincipalDep,
-    repo: Annotated[str, Query(min_length=3, max_length=255, pattern=r"^[\w.-]+/[\w.-]+$")],
-    commit: Annotated[str, Query(pattern=r"^[0-9a-fA-F]{7,40}$")],
-    deployed: Annotated[str | None, Query(max_length=64)] = None,
+    repo: _RepoQuery,
+    commit: _CommitQuery,
+    deployed: _DeployedQuery = None,
 ) -> DeployGateOut:
     """May this commit be deployed over what the repository runs now? (D-183)
 
     The deploy ratchet. Refuses a deploy that raises the repository's risk
     score beyond a 0.5 tolerance (summed across deploys) or brings an open
     critical or high the running commit lacks (by severity, KEV boost or a
-    toxic combination); once the repository has been below No-Go, refuses a
-    No-Go unless it lowers the score by more than the tolerance and brings no
-    critical or high; allows a fix that lowers the score while it is still
-    No-Go.
+    toxic combination). Once the repository has been below No-Go it is
+    latched, and a deploy must be no worse than what runs: the same two
+    refusals, nothing more (D-185, operator decision 2026-12-03). Allows a
+    fix that lowers the score while it is still No-Go.
+
+    **Read-only** (TheHub #62760): it sets no latch and writes nothing to the
+    creep ledger; `accepted_creep` is what the next recorded deploy would
+    settle. The deploy itself asks `POST` on this path, which does the writes.
 
     **MyKronos only, for now.** Any other repository is refused
     `not_enforceable`: its baseline would be the caller's word, and its scan
@@ -751,10 +762,7 @@ async def deploy_gate_check(
     Both scores are measured over one findings snapshot, now, so a CVE
     published since the deployed commit was scanned moves both equally.
 
-    Readable by viewers as `/decisions/by-commit` is (the deploy host holds a
-    viewer token). Can set the repository's latch as a side effect, which is
-    monotonic and idempotent, and records an allowed rise in the creep ledger
-    until the commit is seen running.
+    Readable by viewers as `/decisions/by-commit` is.
 
     An answer is reused for a few seconds while nothing it read has changed
     (the lake's files, the latch, the creep ledger), so a caller polling it
@@ -768,6 +776,42 @@ async def deploy_gate_check(
     hit = cache.get(key) if key is not None else None
     if hit is not None and hit[0] > time.monotonic():
         return hit[1]
+    out = await _deploy_gate(request, repo, commit, deployed, record=False)
+    if key is not None:
+        for stale in [k for k, (until, _) in cache.items() if until <= time.monotonic()]:
+            cache.pop(stale, None)
+        if len(cache) < _DEPLOY_GATE_CACHE_MAX:
+            cache[key] = (time.monotonic() + _DEPLOY_GATE_TTL_SECONDS, out)
+    return out
+
+
+@router.post("/deploy-gate", response_model=DeployGateOut)
+async def deploy_gate_record(
+    request: Request,
+    principal: HumanDep,
+    repo: _RepoQuery,
+    commit: _CommitQuery,
+    deployed: _DeployedQuery = None,
+) -> DeployGateOut:
+    """The deploy's own question: the GET's answer, recorded (TheHub #62760).
+
+    Judged exactly as `GET` on this path, and then written: the repository's
+    latch is set if this measurement is its first below No-Go, the creep
+    ledger is settled against the running commit, and an allowed rise is
+    recorded as pending until that commit is seen running. `deploy.ps1` asks
+    this before it pulls anything; a watch, a dashboard or a readiness check
+    asks the GET.
+
+    The admin token only (`HumanDep`), as `POST /api/releases` is: it is held
+    by the deploy host, and an agent credential may read the gate but not
+    move its ledger. Never cached: every call is evaluated and recorded.
+    """
+    return await _deploy_gate(request, repo, commit, deployed, record=True)
+
+
+async def _deploy_gate(
+    request: Request, repo: str, commit: str, deployed: str | None, *, record: bool
+) -> DeployGateOut:
     service = _service(request)
     # Off the event loop: a full evaluation reads the lake for seconds.
     gate = await asyncio.to_thread(
@@ -779,8 +823,9 @@ async def deploy_gate_check(
         commit,
         deployed,
         self_build_sha=str(getattr(request.app.state.settings, "build_sha", "") or ""),
+        record=record,
     )
-    out = DeployGateOut(
+    return DeployGateOut(
         repo_full_name=gate.repo_full_name,
         commit_sha=gate.commit_sha,
         deployed_sha=gate.deployed_sha,
@@ -809,16 +854,6 @@ async def deploy_gate_check(
         latch=DeployGateLatch(**gate.latch.to_json()),
         evaluated_at=gate.evaluated_at.isoformat(),
     )
-    if key is not None:
-        for stale in [k for k, (until, _) in cache.items() if until <= time.monotonic()]:
-            cache.pop(stale, None)
-        if len(cache) < _DEPLOY_GATE_CACHE_MAX:
-            # Keyed on what it read after this call's own writes (a latch, a
-            # pending rise), so the next identical question is a hit.
-            after = _deploy_gate_key(request, repo, commit, deployed)
-            if after is not None:
-                cache[after] = (time.monotonic() + _DEPLOY_GATE_TTL_SECONDS, out)
-    return out
 
 
 #: How long a deploy-gate answer is reused while nothing it read changed.

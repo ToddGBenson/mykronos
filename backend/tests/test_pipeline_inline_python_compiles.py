@@ -92,8 +92,11 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # runs in the commit's own image the way container-tiers does.
 # thehub 59 -> 60 (TheHub #62487, Fable on #803): memory-guard around the
 # api-inventory backend in `check-inventory`.
-# thehub 60 -> 61 (TheHub #62438): gate-smoke's `thehub-ci-drift`.
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 61, "personal-soc": 6}
+# thehub 60 -> 63 (TheHub #62673): unit's pwsh download, once in
+# `pytest-on-linux` and twice in its alias `pytest` on this host (the walker
+# reaches it under on_error and on_failure, as for #62325 above).
+# thehub 63 -> 64 (TheHub #62438): gate-smoke's `thehub-ci-drift`.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 64, "personal-soc": 6}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:

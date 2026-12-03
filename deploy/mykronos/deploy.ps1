@@ -48,11 +48,14 @@
     THE RATCHET, AND IT FAILS CLOSED (D-183, operator decision 2026-11-15).
     Since D-183 the question is not "what did the gate decide about this sha"
     but "may this sha replace the one running", asked of
-    GET /api/oracle/deploy-gate with the running image's MYKRONOS_BUILD_SHA as
-    the baseline. The platform refuses a deploy that raises the risk score
-    beyond a 0.5 tolerance or brings an open critical or high the running
-    commit lacks; once the repository has been below No-Go it refuses any
-    No-Go; and it allows a fix that lowers the score while still No-Go. Both
+    POST /api/oracle/deploy-gate with the running image's MYKRONOS_BUILD_SHA as
+    the baseline; the POST also records the answer in the platform's creep
+    ledger, and the GET on that path is the read-only question (TheHub
+    #62760). The platform refuses a deploy that raises the risk score beyond
+    a 0.5 tolerance or brings an open critical or high the running commit
+    lacks; once the repository has been below No-Go a deploy must be no worse
+    than what runs (D-185, operator decision 2026-12-03); and it allows a fix
+    that lowers the score while still No-Go. Both
     scores are measured over one findings snapshot, so a CVE published since
     the running commit was scanned moves both equally and refuses nothing.
 
@@ -606,11 +609,13 @@ function Format-Short {
 
 function Get-RatchetVerdict {
     <#
-        THE DEPLOY RATCHET (D-183). Asks GET /api/oracle/deploy-gate whether
-        $Sha may replace $Deployed, and returns one of four states:
+        THE DEPLOY RATCHET (D-183). Asks POST /api/oracle/deploy-gate whether
+        $Sha may replace $Deployed, which also records the question in the
+        creep ledger (TheHub #62760: the GET is read-only, and needs the admin
+        token), and returns one of four states:
           allow    - the platform answered allow: true, verdict "allow"
           refused  - it answered, and refused (score raised, an introduced
-                     critical or high, a latched No-Go, a disputed baseline)
+                     critical or high, a disputed baseline)
           unjudged - it answered no_decision and nothing else: the gate has
                      not scored $Sha yet, so the caller may wait for it
           unasked  - it could not be asked, or answered something that is not
@@ -632,7 +637,7 @@ function Get-RatchetVerdict {
     $query = "repo=$([uri]::EscapeDataString($Repo))&commit=$Sha"
     if ($Deployed) { $query += "&deployed=$Deployed" }
     try {
-        $answer = Invoke-RestMethod `
+        $answer = Invoke-RestMethod -Method Post `
             -Uri "$BaseUrl/api/oracle/deploy-gate?$query" `
             -Headers @{ Authorization = "Bearer $Token" } `
             -TimeoutSec 60

@@ -32,11 +32,10 @@ from mykronos.oracle.deploy_gate import (
     BASELINE_UNKNOWN,
     EVALUATION_FAILED,
     INTRODUCED_BLOCKING,
-    LATCHED_NO_GO,
     LOWERED,
-    LOWERED_WHILE_LATCHED,
     LOWERED_WHILE_NO_GO,
     NO_DECISION,
+    NO_WORSE_WHILE_LATCHED,
     NOT_ASSESSED,
     NOT_ENFORCEABLE,
     NOT_RAISED,
@@ -108,11 +107,12 @@ class TestTheRule:
         assert _codes(outcome) == [INTRODUCED_BLOCKING]
         assert "f-1" in outcome.reasons[0].message
 
-    def test_latched_no_go_is_a_hard_refusal_even_when_unchanged(self) -> None:
+    def test_latched_no_go_unchanged_is_allowed_as_no_worse(self) -> None:
+        """D-185 (operator decision 2026-12-03) replaced the 2026-11-15 rule
+        that refused this: a latched deploy only has to be no worse."""
         outcome = _judge(candidate_score=80.0, baseline_score=80.0, latched=True)
-        assert not outcome.allow
-        assert _codes(outcome) == [LATCHED_NO_GO]
-        assert "the No-Go is the backlog" in outcome.reasons[0].message
+        assert outcome.allow
+        assert _codes(outcome) == [NO_WORSE_WHILE_LATCHED]
 
     def test_latched_below_no_go_is_allowed(self) -> None:
         assert _judge(candidate_score=69.9, baseline_score=69.9, latched=True).allow
@@ -135,29 +135,33 @@ class TestTheRule:
         outcome = _judge(
             candidate_score=90.0, baseline_score=60.0, blocking_ids=["f"], latched=True
         )
-        assert _codes(outcome) == [INTRODUCED_BLOCKING, SCORE_RAISED, LATCHED_NO_GO]
-
-    def test_latched_no_go_that_lowers_by_more_than_the_tolerance_is_allowed(self) -> None:
-        """Operator decision 2026-11-15, replacing (b) as literally applied:
-        while latched, a No-Go candidate that lowers the score by more than
-        the tolerance and introduces no critical or high ships."""
-        outcome = _judge(candidate_score=150.0, baseline_score=165.2, latched=True)
-        assert outcome.allow
-        assert _codes(outcome) == [LOWERED_WHILE_LATCHED]
+        assert _codes(outcome) == [INTRODUCED_BLOCKING, SCORE_RAISED]
 
     @pytest.mark.parametrize(
-        ("candidate", "blocking"),
-        [(165.2 - TOLERANCE, []), (165.0, []), (150.0, ["f-1"])],
-        ids=["lowered-by-exactly-the-tolerance", "lowered-within-it", "lowered-but-a-high"],
+        ("candidate", "blocking", "allow"),
+        [
+            (150.0, [], True),
+            (165.2 - TOLERANCE, [], True),
+            (165.2 + TOLERANCE, [], True),
+            (165.2 + TOLERANCE + 0.01, [], False),
+            (150.0, ["f-1"], False),
+        ],
+        ids=["lowered", "lowered-by-the-tolerance", "raised-by-the-tolerance",
+             "raised-past-it", "lowered-but-a-high"],
     )
-    def test_latched_no_go_is_refused_unless_it_lowers_cleanly(
-        self, candidate: float, blocking: list[str]
+    def test_latched_no_go_must_be_no_worse(
+        self, candidate: float, blocking: list[str], allow: bool
     ) -> None:
+        """D-185 (operator decision 2026-12-03) replaced the 2026-11-15 rule
+        that a latched No-Go must lower the score by more than the tolerance."""
         outcome = _judge(
             candidate_score=candidate, baseline_score=165.2, latched=True, blocking_ids=blocking
         )
-        assert not outcome.allow
-        assert LATCHED_NO_GO in _codes(outcome)
+        assert outcome.allow is allow
+        if allow:
+            assert _codes(outcome) == [NO_WORSE_WHILE_LATCHED]
+        else:
+            assert _codes(outcome) in ([SCORE_RAISED], [INTRODUCED_BLOCKING])
 
     def test_creep_earlier_deploys_spent_counts_against_this_one(self) -> None:
         """Three +0.3 deploys are +0.9, not three rises under 0.5 (B4)."""
@@ -314,6 +318,20 @@ def _gate(
     if deployed is not None:
         params["deployed"] = deployed
     response = client.get("/api/oracle/deploy-gate", params=params, headers=viewer_auth)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _deploy(
+    client: TestClient, admin_auth: dict[str, str], commit: str, deployed: str = D
+) -> dict[str, Any]:
+    """The deploy's own question: the POST, which records it in the creep
+    ledger (TheHub #62760). The GET writes nothing."""
+    response = client.post(
+        "/api/oracle/deploy-gate",
+        params={"repo": REPO, "commit": commit, "deployed": deployed},
+        headers=admin_auth,
+    )
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -680,7 +698,7 @@ class TestTheRatchetOverALake:
         assert body["candidate_score"] < body["baseline_score"]
         assert body["candidate_score"] >= NO_GO
 
-    def test_unchanged_no_go_is_allowed_until_latched_then_refused(
+    def test_unchanged_no_go_is_allowed_latched_or_not(
         self, client, run_compaction, oracle_auth, viewer_auth
     ) -> None:
         crits = [_sast(f"K{i}", "critical") for i in range(3)]
@@ -694,8 +712,8 @@ class TestTheRatchetOverALake:
 
         assert before["allow"] is True and _codes_of(before) == [UNCHANGED_WHILE_NO_GO]
         assert before["latch"]["latched"] is False
-        assert after["allow"] is False
-        assert _codes_of(after) == [LATCHED_NO_GO]
+        assert after["allow"] is True, after
+        assert _codes_of(after) == [NO_WORSE_WHILE_LATCHED]
         assert after["latch"]["latched"] is True
 
     def test_a_rollback_past_a_security_fix_is_refused(
@@ -1062,7 +1080,7 @@ class TestTheCreepLedger:
     """B4: the tolerance was per deploy, so a rise could creep without limit."""
 
     def test_small_rises_that_shipped_add_up(
-        self, client, run_compaction, oracle_auth, viewer_auth
+        self, client, run_compaction, oracle_auth, admin_auth
     ) -> None:
         lows = [_sast(f"L{i}", "low") for i in range(5)]
         _push_scan(client, run_compaction, "run-d", D, "2026-11-13T04:00:00", lows[:3])
@@ -1071,10 +1089,10 @@ class TestTheCreepLedger:
         _decide(client, oracle_auth, C1)
         _decide(client, oracle_auth, C)
 
-        first = _gate(client, viewer_auth, C1, deployed=D)
-        again = _gate(client, viewer_auth, C1, deployed=D)
-        # C1 is deployed; the next check names it as what runs.
-        second = _gate(client, viewer_auth, C, deployed=C1)
+        first = _deploy(client, admin_auth, C1, deployed=D)
+        again = _deploy(client, admin_auth, C1, deployed=D)
+        # C1 is deployed; the next deploy names it as what runs.
+        second = _deploy(client, admin_auth, C, deployed=C1)
 
         assert first["allow"] is True, first
         assert 0 < first["score_delta"] <= TOLERANCE
@@ -1354,16 +1372,16 @@ class TestNoDeployPathEscapesTheLedger:
             _decide(client, oracle_auth, sha)
 
     def test_an_evicted_pending_entry_is_measured_instead(
-        self, client, run_compaction, oracle_auth, viewer_auth
+        self, client, run_compaction, oracle_auth, admin_auth
     ) -> None:
         self._lows(client, run_compaction, oracle_auth)
-        first = _gate(client, viewer_auth, C1, deployed=D)
+        first = _deploy(client, admin_auth, C1, deployed=D)
         db = client.app.state.db
         for i in range(60):  # any viewer can ask about other scored commits
             deploy_gate.record_pending(
                 db, REPO, candidate=f"{i:040x}", baseline=D, delta=0.0
             )
-        second = _gate(client, viewer_auth, C, deployed=C1)
+        second = _deploy(client, admin_auth, C, deployed=C1)
 
         assert first["allow"] is True, first
         assert second["allow"] is False, second
@@ -1371,14 +1389,14 @@ class TestNoDeployPathEscapesTheLedger:
         assert second["accepted_creep"] == pytest.approx(first["score_delta"], abs=0.01)
 
     def test_a_deploy_the_gate_never_allowed_is_counted(
-        self, client, run_compaction, oracle_auth, viewer_auth
+        self, client, run_compaction, oracle_auth, admin_auth
     ) -> None:
         self._lows(client, run_compaction, oracle_auth)
-        start = _gate(client, viewer_auth, D, deployed=D)  # D runs; the ledger starts
-        rise = _gate(client, viewer_auth, C1, deployed=D)["score_delta"]
+        start = _deploy(client, admin_auth, D, deployed=D)  # D runs; the ledger starts
+        rise = _deploy(client, admin_auth, C1, deployed=D)["score_delta"]
         with client.app.state.db.session() as session:  # forgotten: forced or by hand
             session.get(OracleRatchetCreep, REPO).pending_json = "{}"
-        after = _gate(client, viewer_auth, C, deployed=C1)
+        after = _deploy(client, admin_auth, C, deployed=C1)
 
         assert start["allow"] is True, start
         assert after["allow"] is False, after

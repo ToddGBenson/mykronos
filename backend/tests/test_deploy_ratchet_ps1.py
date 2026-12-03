@@ -114,6 +114,7 @@ function Invoke-RestMethod {{
     return [pscustomobject]@{{ found = $false }}
   }}
   Add-Content -Path '{asked}' -Value $Uri
+  Add-Content -Path '{asked}.method' -Value "method=$Method"
   $i = [Math]::Min($global:Asked, $global:Answers.Count - 1)
   $global:Asked++
   $a = $global:Answers[$i]
@@ -200,6 +201,15 @@ class TestTheRatchetDecides:
         assert "repo=ToddGBenson%2Fmykronos" in urls[0]
         assert f"commit={TAG}" in urls[0]
         assert f"deployed={RUNNING}" in urls[0]
+
+    def test_it_asks_with_a_post_which_records_the_deploy(self, tmp_path: Path) -> None:
+        """TheHub #62760: the GET is read-only; the deploy's own question is
+        the POST that settles the creep ledger and records this deploy's rise."""
+        _, _, _, urls = deploy(tmp_path, [ALLOW])
+        methods = (tmp_path / "asked.txt.method").read_text(encoding="utf-8").split()
+
+        assert len(urls) == 1
+        assert methods == ["method=Post"]
 
     def test_with_nothing_running_it_asks_without_a_baseline(self, tmp_path: Path) -> None:
         """The platform answers baseline_unknown, or uses its own stamp."""
