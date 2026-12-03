@@ -683,3 +683,222 @@ Describe 'the forward deploy takes the fast path (TheHub #62424)' {
         $script:DeployPs1Fast | Should -Not -Match '\[switch\]\$Fast\s*=\s*\$true'
     }
 }
+
+Describe 'deploy.ps1 -Fast''s own refusals are decided before it runs (TheHub #62774)' {
+    # The forward deploy takes -Fast, which refuses before anything moves when the
+    # stored verdict is not clean (digest_unverified) or the running image ids cannot
+    # be kept as its way back (no_way_back). The decision asks the same questions,
+    # so it never says Deploy for a sha -Fast would refuse.
+    BeforeAll {
+        function Get-FastVerdictAnswer {
+            param([string]$State = 'clean', [string]$Kind = 'green',
+                [string]$Detail = 'promote #233 (deploy-verdict) for fcdfff150ad0: backend sha256:aa, frontend sha256:bb')
+            return [pscustomobject]@{ State = $State; Kind = $Kind; Detail = $Detail; Backend = $null; Frontend = $null; Build = 'promote #233' }
+        }
+        function Get-FastInput {
+            $in = Get-GreenInput
+            $in.Fast = $true
+            $in.FastVerdict = Get-FastVerdictAnswer
+            $in.WayBack = $true
+            return $in
+        }
+        $script:Stale = 'oracle-gate #88 for fcdfff150ad0 ended 2026-11-12T10:00:00Z, more than 24 h ago'
+    }
+
+    It 'deploys when the stored verdict is clean and the running images can be kept as the way back' {
+        $in = Get-FastInput
+        $d = Get-AutoDeployDecision @in
+        $d.Action | Should -Be 'Deploy'
+        $d.Execute | Should -BeTrue
+        $d.Checks | Should -Contain 'verdict_clean'
+        $d.Checks | Should -Contain 'way_back'
+    }
+
+    It 'skips a sha whose stored verdict is still being computed, and says what -Fast would do' {
+        $in = Get-FastInput
+        $in.FastVerdict = Get-FastVerdictAnswer -State 'pending' -Kind 'running' -Detail 'promote #234 is still running for fcdfff150ad0'
+        $d = Get-AutoDeployDecision @in
+        $d.Action | Should -Be 'Skip'
+        $d.Reason | Should -Be 'verdict_pending'
+        $d.Detail | Should -Match 'promote #234'
+        $d.Detail | Should -Match 'digest_unverified'
+        $d.Execute | Should -BeFalse
+    }
+
+    It 'skips a sha whose stored verdict is not clean, for every kind the reader gives' {
+        foreach ($k in @('missing', 'not-promoted', 'not-judged', 'inconsistent', 'stale', 'not-built-by-ci')) {
+            $in = Get-FastInput
+            $in.FastVerdict = Get-FastVerdictAnswer -State 'unjudged' -Kind $k -Detail "the reader's words for $k"
+            $d = Get-AutoDeployDecision @in
+            $d.Action | Should -Be 'Skip' -Because $k
+            $d.Reason | Should -Be 'verdict_unjudged' -Because $k
+            $d.Detail | Should -Match ([regex]::Escape($k))
+            $d.Detail | Should -Match ([regex]::Escape("the reader's words for $k"))
+        }
+    }
+
+    It 'fails closed: a verdict that could not be read is a skip, never a pass' {
+        $unread = @(
+            (Get-FastVerdictAnswer -State 'unasked' -Kind 'unreadable' -Detail 'Concourse at http://127.0.0.1:8080 could not be read'),
+            $null,
+            [pscustomobject]@{ verdict = 'green' },
+            'clean'
+        )
+        foreach ($v in $unread) {
+            $in = Get-FastInput
+            $in.FastVerdict = $v
+            $d = Get-AutoDeployDecision @in
+            $d.Action | Should -Be 'Skip' -Because "$v"
+            $d.Reason | Should -Be 'verdict_unread' -Because "$v"
+            $d.Execute | Should -BeFalse
+        }
+    }
+
+    It 'skips when the running images cannot be kept as the way back (no_way_back)' {
+        foreach ($w in @($false, $null, 'True', 1)) {
+            $in = Get-FastInput
+            $in.WayBack = $w
+            $d = Get-AutoDeployDecision @in
+            $d.Action | Should -Be 'Skip' -Because "WayBack '$w'"
+            $d.Reason | Should -Be 'no_way_back' -Because "WayBack '$w'"
+            $d.Detail | Should -Match 'switch back'
+        }
+    }
+
+    It 'asks neither question when the forward deploy does not take -Fast (-NoFast)' {
+        $in = Get-GreenInput
+        $in.Fast = $false
+        $in.FastVerdict = $null
+        $in.WayBack = $null
+        $d = Get-AutoDeployDecision @in
+        $d.Action | Should -Be 'Deploy'
+        @($d.Reasons).Count | Should -Be 0
+    }
+
+    It 'requires both answers when the caller does not say (fails closed by default)' {
+        $in = Get-GreenInput
+        foreach ($k in @('Fast', 'FastVerdict', 'WayBack')) { $in.Remove($k) }
+        $d = Get-AutoDeployDecision @in
+        $d.Action | Should -Be 'Skip'
+        @($d.Reasons | ForEach-Object { $_.Code }) | Should -Contain 'verdict_unread'
+        @($d.Reasons | ForEach-Object { $_.Code }) | Should -Contain 'no_way_back'
+    }
+
+    It 'does not ask about a sha production already runs' {
+        $in = Get-FastInput
+        $in.RunningSha = $script:H
+        $in.FastVerdict = $null
+        $in.WayBack = $null
+        $d = Get-AutoDeployDecision @in
+        $d.Reason | Should -Be 'already_running'
+        $codes = @($d.Reasons | ForEach-Object { $_.Code })
+        $codes | Should -Not -Contain 'verdict_unread'
+        $codes | Should -Not -Contain 'no_way_back'
+    }
+
+    It 'heads the line with the refused verdict, ahead of the host checks, so the line says why' {
+        $in = Get-FastInput
+        $in.FastVerdict = Get-FastVerdictAnswer -State 'unjudged' -Kind 'stale' -Detail $script:Stale
+        $in.VmFreeMB = 100
+        $in.NowUtc = [DateTime]::SpecifyKind([DateTime]'2026-11-14T06:30:00', 'Utc')
+        $d = Get-AutoDeployDecision @in
+        $d.Reason | Should -Be 'verdict_unjudged'
+        @($d.Reasons | ForEach-Object { $_.Code }) | Should -Be @('verdict_unjudged', 'vm_memory_low', 'quiet_hours')
+    }
+
+    It 'writes the skip and the reader''s reason on the decision line in decisions.jsonl' {
+        $p = Join-Path $TestDrive 'decisions-62774.jsonl'
+        $in = Get-FastInput
+        $in.FastVerdict = Get-FastVerdictAnswer -State 'unjudged' -Kind 'stale' -Detail $script:Stale
+        $d = Get-AutoDeployDecision @in
+        Write-AutoDeployJsonl -Path $p -Entry @{ event = 'decision'; mode = 'Live'; action = $d.Action; reason = $d.Reason
+            detail = $d.Detail; reasons = @($d.Reasons | ForEach-Object { $_.Code }); checks = @($d.Checks); sha = $d.Sha }
+        $line = Get-Content -LiteralPath $p | Select-Object -Last 1 | ConvertFrom-Json
+        $line.action | Should -Be 'Skip'
+        $line.reason | Should -Be 'verdict_unjudged'
+        $line.sha | Should -Be $script:H
+        $line.detail | Should -Match 'more than 24 h ago'
+    }
+
+    It 'reports a refused or unread verdict and a missing way back as stuck; a pending verdict is a wait' {
+        foreach ($r in @('verdict_unjudged', 'verdict_unread', 'no_way_back')) {
+            $s = $null; $alerts = 0
+            foreach ($i in 1..8) { $s = Step-AutoDeployStreak -Previous $s -Reason $r; if ($s.Alert) { $alerts++ } }
+            $alerts | Should -Be 1 -Because $r
+        }
+        $s = $null
+        foreach ($i in 1..8) { $s = Step-AutoDeployStreak -Previous $s -Reason 'verdict_pending'; $s.Alert | Should -BeFalse }
+    }
+
+    It 'decides every refusal deploy.ps1 -Fast makes from what it reads before the pull' {
+        $deployPs1 = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\deploy.ps1') -Raw
+        $from = $deployPs1.IndexOf('$fastVerdict = Get-DeployVerdict -Sha $Tag')
+        $from | Should -BeGreaterThan 0
+        $to = $deployPs1.IndexOf('if ($Restore) {', $from)
+        $to | Should -BeGreaterThan $from
+        $kinds = @([regex]::Matches($deployPs1.Substring($from, $to - $from), 'Stop-BeforeMove -Kind "([a-z_]+)"') |
+                ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        $kinds | Should -Be @('digest_unverified', 'no_way_back')
+        $in = Get-FastInput; $in.FastVerdict = Get-FastVerdictAnswer -State 'unjudged' -Kind 'missing'
+        (Get-AutoDeployDecision @in).Detail | Should -Match 'digest_unverified'
+        $in = Get-FastInput; $in.WayBack = $false
+        (Get-AutoDeployDecision @in).Detail | Should -Match 'no_way_back'
+    }
+}
+
+Describe 'the -Fast collectors ask deploy.ps1''s own readers and never throw (TheHub #62774)' {
+    It 'returns the stored verdict the reader gives' {
+        function Get-DeployVerdict {
+            param([string]$Sha, [double]$NowEpoch = 0)
+            return [pscustomobject]@{ State = 'clean'; Kind = 'green'; Detail = "read for $Sha $NowEpoch"; Build = 'promote #1' }
+        }
+        $v = Get-AutoDeployFastVerdict -Sha $script:H
+        $v.State | Should -Be 'clean'
+        $v.Detail | Should -Match ([regex]::Escape($script:H))
+    }
+    It 'is unasked, never a throw, when the reader fails or answers nothing' {
+        function Get-DeployVerdict { param([string]$Sha) throw "Concourse is down for $Sha" }
+        $v = Get-AutoDeployFastVerdict -Sha $script:H
+        $v.State | Should -Be 'unasked'
+        $v.Detail | Should -Match 'Concourse is down'
+        function Get-DeployVerdict { param([string]$Sha) if ($Sha) { return $null } }
+        (Get-AutoDeployFastVerdict -Sha $script:H).State | Should -Be 'unasked'
+    }
+    It 'reads the way back as deploy.ps1 -Fast does: both running image ids, or none' {
+        function Get-SwitchBackImage { return [pscustomobject]@{ Backend = 'sha256:' + ('a' * 64); Frontend = 'sha256:' + ('b' * 64) } }
+        Get-AutoDeployWayBack | Should -BeTrue
+        function Get-SwitchBackImage { return $null }
+        Get-AutoDeployWayBack | Should -BeFalse
+        function Get-SwitchBackImage { throw 'docker is down' }
+        Get-AutoDeployWayBack | Should -BeFalse
+    }
+}
+
+Describe 'the watcher asks -Fast''s questions before it decides, and logs the answers (TheHub #62774)' {
+    BeforeAll {
+        $script:WatchPs1Ready = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Watch-AutoDeploy.ps1') -Raw
+    }
+    It 'loads deploy.ps1 -Fast''s own readers' {
+        $script:WatchPs1Ready | Should -Match "\. \(Join-Path \`$here 'DeployVerdict\.ps1'\)"
+        $script:WatchPs1Ready | Should -Match "\. \(Join-Path \`$here 'DeployWatch\.ps1'\)"
+    }
+    It 'asks only about a sha that would replace what runs, and never under -NoFast' {
+        $script:WatchPs1Ready | Should -Match 'if \(-not \$NoFast -and \$promote\.Sha -and \$running -and -not \(Test-ShaMatch \$promote\.Sha \$running\)\)'
+        $script:WatchPs1Ready | Should -Match '\$fastVerdict = Get-AutoDeployFastVerdict -Sha \$promote\.Sha'
+        $script:WatchPs1Ready | Should -Match '\$wayBack = Get-AutoDeployWayBack'
+    }
+    It 'hands the answers to the decision, which comes before deploy.ps1 runs' {
+        $script:WatchPs1Ready | Should -Match '-Fast \(-not \$NoFast\) -FastVerdict \$fastVerdict -WayBack \$wayBack'
+        $ask = $script:WatchPs1Ready.IndexOf('Get-AutoDeployFastVerdict -Sha')
+        $decide = $script:WatchPs1Ready.IndexOf('$decision = Get-AutoDeployDecision')
+        $run = $script:WatchPs1Ready.IndexOf('Invoke-DeployScript -Tag $sha')
+        $ask | Should -BeGreaterThan 0
+        $ask | Should -BeLessThan $decide
+        $decide | Should -BeLessThan $run
+    }
+    It 'logs what the readers said beside the decision' {
+        $script:WatchPs1Ready | Should -Match 'fast_verdict_state = '
+        $script:WatchPs1Ready | Should -Match 'fast_verdict_kind = '
+        $script:WatchPs1Ready | Should -Match 'way_back = \$wayBack'
+    }
+}
