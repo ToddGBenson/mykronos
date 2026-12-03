@@ -132,6 +132,46 @@ def test_the_dockerfile_bakes_develops_unit_environment() -> None:
         "develop's unit lane has no PowerShell; the image must not judge more than it")
 
 
+CONSTRAINTS = DOCKERFILE.parent / "test-constraints.txt"
+
+
+def test_every_pip_install_in_the_dockerfile_is_pinned() -> None:
+    """TheHub's requirements.txt is pinned by its hash; everything the image
+    adds over it (the pytest stack) is pinned exactly by test-constraints.txt."""
+    code = " ".join(ln for ln in DOCKERFILE.read_text(encoding="utf-8").splitlines()
+                    if not ln.lstrip().startswith("#"))
+    installs = re.findall(r"pip3? install ([^&]*)", code)
+    assert installs, "the image installs TheHub's requirements"
+    for args in installs:
+        words = [w for w in args.split() if w != "\\"]
+        assert words == ["--no-cache-dir", "-c", "test-constraints.txt", "-r", "requirements.txt"]
+    pins = [ln.strip() for ln in CONSTRAINTS.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")]
+    assert all(re.fullmatch(r"[A-Za-z0-9_.-]+==[0-9][0-9A-Za-z.+-]*", p) for p in pins), pins
+    names = {p.split("==")[0].lower() for p in pins}
+    assert {"pytest", "pluggy", "iniconfig", "packaging", "pygments"} <= names
+    assert "pytest==9.2.0" in pins, "what develop's unit lane resolved"
+
+
+def test_the_containers_lane_scores_it_as_a_tool(tmp_path: Path) -> None:
+    """Its findings stay listed but out of the risk score (#666): estate_images
+    derives the compose role, annotate_reports stamps `mykronosRole: tool` on
+    the image's Trivy report, the adapter carries it onto every finding, and
+    the Oracle's `exclude_tool_images` leaves them out. No image label is read."""
+    from mykronos import estate_images
+
+    derivation = estate_images.derive(ROOT, {"REGISTRY": "reg:5000"})
+    pin = _anchor()
+    ref = f"reg:5000/{pin['THEHUB_CI_REPOSITORY']}:{pin['THEHUB_CI_TAG']}@{pin['THEHUB_CI_DIGEST']}"
+    roles = {i["reference"]: i.get("role") for i in derivation.as_dict()["images"]}
+    assert roles.get(ref) == "tool", roles.get(ref)
+    report = tmp_path / "thehub-ci.sarif"
+    report.write_text(json.dumps({"runs": [{"properties": {"imageName": ref}}]}))
+    assert estate_images.annotate_reports(derivation, tmp_path)["tool_reports"] == 1
+    run = json.loads(report.read_text())["runs"][0]
+    assert run["properties"]["mykronosRole"] == "tool"
+
+
 # -- the drift check --------------------------------------------------------
 
 

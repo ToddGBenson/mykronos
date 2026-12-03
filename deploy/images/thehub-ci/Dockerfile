@@ -2,10 +2,10 @@
 # lane spends ~200 s of every run on apt, pip and Postgres before a test
 # starts (62416); a pull request's unit run (62722) starts from this instead.
 #
-# The build context is a TheHub checkout's backend/, not this repository:
-#   docker build -f <mykronos>/deploy/images/thehub-ci/Dockerfile <thehub>/backend
-# so TheHub's requirements.txt is the one the image carries, and nothing from
-# TheHub other than that file is copied in. Nothing secret goes in.
+# The build context is a directory holding exactly two files: TheHub's
+# backend/requirements.txt and this directory's test-constraints.txt (the
+# pytest stack, pinned exactly). Delivery's command in the PR assembles it, so
+# nothing else from TheHub is copied in. Nothing secret goes in.
 #
 # The same environment as develop's unit lane, not more: TheHub's own backend
 # base, Debian's postgresql with the pgvector that matches it, nodejs (#358),
@@ -36,10 +36,9 @@ RUN echo "apt refresh: ${APT_REFRESH}" \
     && apt-get install -y --no-install-recommends "postgresql-${PGVER}-pgvector" \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/thehub-ci
-COPY requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt \
-    && pip install --no-cache-dir pytest \
+COPY requirements.txt test-constraints.txt ./
+RUN pip install --no-cache-dir -c test-constraints.txt -r requirements.txt \
     && sha256sum requirements.txt | cut -d' ' -f1 > /opt/thehub-ci/requirements.sha256 \
-    && git --version && node --version && python -c "import pytest, sqlalchemy" \
+    && git --version && node --version && python -c "import pytest, sqlalchemy" && pip check \
     && echo "requirements.txt sha256 $(cat /opt/thehub-ci/requirements.sha256)"
 WORKDIR /

@@ -1,0 +1,12 @@
+# The test runner the thehub-ci image installs, pinned exactly (TheHub #62438).
+# Applied as `pip install -c` over TheHub's requirements.txt, which asks for
+# pytest>=9.1.1 and its plugins; these are what develop's unit lane resolved
+# (pytest 9.2.0) and pytest's own requirements. Exact versions, no hashes:
+# --require-hashes would need every package in requirements.txt hashed too,
+# and that file is TheHub's. backend/tests/test_thehub_ci_image.py holds the
+# format. A bump is a reviewed edit here, then Delivery's rebuild and a pin.
+pytest==9.2.0
+pluggy==1.7.0
+iniconfig==2.3.1
+packaging==26.3
+pygments==2.21.0
