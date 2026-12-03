@@ -334,7 +334,7 @@ function Invoke-DeployRecorder {
     }
 }
 
-function Invoke-ReleaseNotes {
+function Invoke-ReleaseNote {
     # TheHub #61703. Ask the backend, now confirmed running $Sha, to write
     # this release's HTML notes (PREVIOUS..SHA, by pull request) and show
     # them in the dashboard. Called only on a confirmed deploy that is not a
@@ -369,7 +369,7 @@ function Complete-ConfirmedDeploy {
     # -Fast refuses -Restore before anything moves.
     param([string]$Sha, [string]$PreviousSha)
     Invoke-DeployRecorder -Sha $Sha -PreviousSha $PreviousSha
-    Invoke-ReleaseNotes -Sha $Sha -PreviousSha $PreviousSha -Answer $answer
+    Invoke-ReleaseNote -Sha $Sha -PreviousSha $PreviousSha -Answer $answer
 }
 
 # ---------------------------------------------------------------------------
@@ -1410,7 +1410,7 @@ try {
         # [TheHub #61046] Only a confirmed deploy is recorded: on a mismatch
         # the stories in the range are not what is running.
         Invoke-DeployRecorder -Sha $running -PreviousSha $previousSha
-        if (-not $Restore) { Invoke-ReleaseNotes -Sha $running -PreviousSha $previousSha -Answer $answer }
+        if (-not $Restore) { Invoke-ReleaseNote -Sha $running -PreviousSha $previousSha -Answer $answer }
     } else {
         # Not a throw. The stack is up and healthy; what failed is the
         # deploy's intent, and the operator needs both facts.

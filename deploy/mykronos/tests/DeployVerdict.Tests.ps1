@@ -101,7 +101,7 @@ BeforeAll {
             -NowEpoch $script:Now @ageArg
     }
 
-    function Set-WorldAge {
+    function Initialize-WorldAge {
         # The judgement (oracle-gate #20) ended -Seconds ago, and promote #30,
         # which follows it, five minutes later.
         param([hashtable]$World, [double]$Seconds)
@@ -231,7 +231,7 @@ Describe 'Get-DeployVerdictClassification: a block that is not this verdict' {
 
     It 'is stale when the judgement (oracle-gate) and the promote after it ended more than the max age ago' {
         $w = Get-World
-        Set-WorldAge -World $w -Seconds (8 * 86400)
+        Initialize-WorldAge -World $w -Seconds (8 * 86400)
         $v = Invoke-Classify $w
         $v.State | Should -Be 'unjudged'
         $v.Kind | Should -Be 'stale'
@@ -253,7 +253,7 @@ Describe 'The verdict age as shipped: 24 hours (PO ruling 2026-12-02, review B1)
 
     It 'Get-DeployVerdict, as shipped, deploys a verdict judged 23 hours ago' {
         $script:W = Get-World
-        Set-WorldAge -World $script:W -Seconds (23 * 3600)
+        Initialize-WorldAge -World $script:W -Seconds (23 * 3600)
         Mock Read-ConcourseJson {
             param($Path)
             if ($Path -like '*/versions?filter=ref:*') { return @([pscustomobject]@{ id = 7; version = @{ ref = $script:Sha } }) }
@@ -268,7 +268,7 @@ Describe 'The verdict age as shipped: 24 hours (PO ruling 2026-12-02, review B1)
 
     It 'Get-DeployVerdict, as shipped, refuses a verdict judged 25 hours ago, and says so in hours' {
         $script:W = Get-World
-        Set-WorldAge -World $script:W -Seconds (25 * 3600)
+        Initialize-WorldAge -World $script:W -Seconds (25 * 3600)
         Mock Read-ConcourseJson {
             param($Path)
             if ($Path -like '*/versions?filter=ref:*') { return @([pscustomobject]@{ id = 7; version = @{ ref = $script:Sha } }) }
@@ -286,9 +286,9 @@ Describe 'The verdict age as shipped: 24 hours (PO ruling 2026-12-02, review B1)
 
     It 'the classifier, with no -MaxAgeSeconds, is clean at 23 hours and stale at 25 hours' {
         $w = Get-World
-        Set-WorldAge -World $w -Seconds (23 * 3600)
+        Initialize-WorldAge -World $w -Seconds (23 * 3600)
         (Invoke-Classify $w).State | Should -Be 'clean'
-        Set-WorldAge -World $w -Seconds (25 * 3600)
+        Initialize-WorldAge -World $w -Seconds (25 * 3600)
         (Invoke-Classify $w).Kind | Should -Be 'stale'
     }
 }
@@ -297,7 +297,7 @@ Describe 'Get-DeployVerdictClassification: the verdict stands on the judgement, 
 
     It 'a promote re-run does not reset the clock: judged 25 hours ago, promote re-run a minute ago, is stale' {
         $w = Get-World
-        Set-WorldAge -World $w -Seconds (25 * 3600)
+        Initialize-WorldAge -World $w -Seconds (25 * 3600)
         $w.Builds += (Get-FakeBuild -Id 50 -Job 'promote' -Ended ($script:Now - 60))
         $w.Plans[50] = Get-FakePlan @('resolve-sha', 'promote-tags', 'deploy-verdict') 'pr2'
         $w.Events[50] = Get-FakeEventStream @(, @('pr2-deploy-verdict', (Get-FakeBlock)))
