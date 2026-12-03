@@ -3502,7 +3502,12 @@ jobs:
                     # linux_absent let the timeout stand as a red verdict.
                     # With no ran/rc it reads as infrastructure: the check
                     # says cancelled, and `pick` asks once more.
-                    trap 'trap - EXIT; exit 143' TERM INT HUP
+                    # [TheHub #62719, #62735] PIPE too: this shell's stderr is the
+                    # tee above. A group signal ends the tee, the shell's
+                    # "Terminated" line meets the dead pipe, and bash 5.3 runs the
+                    # EXIT trap on that SIGPIPE ($? 143) before the TERM trap.
+                    # Trapped, not ignored: `trap '' PIPE` is inherited by children.
+                    trap 'trap - EXIT; exit 143' TERM INT HUP PIPE
                     trap 'rc=$?; echo "$rc" > "$HUB_LOG_DIR/exit_code"; echo "$rc" > "$RAN_DIR/rc"; exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true; exit "$rc"' EXIT
 
                     if [ ! -f pr/.git/HEAD ]; then
@@ -3801,9 +3806,12 @@ jobs:
                   # and hub_report already sends this row as errored with that
                   # reason first. Its last line said "a real finding on the
                   # branch head" all the same (review of mykronos #1251, C).
+                  # The same test as hub_report's, `-s` (review of mykronos
+                  # #1256, N3): a marker with no text is still a marker, so
+                  # the row is errored and this line says NO VERDICT with it.
                   INFRA=$(head -c 1000 infra/reason 2>/dev/null | tr -d '\000-\037' || true)
-                  if [ -n "$INFRA" ]; then
-                    KIND=infra; WHY="$INFRA"
+                  if [ -s infra/reason ]; then
+                    KIND=infra; WHY="${INFRA:-The step left infra/reason with no text.}"
                   elif [ ! -s "$LOG" ]; then
                     KIND=gate; WHY="it produced no output"
                   elif [ -n "$RC" ] && [ "$RC" != "0" ] && [ "$RC" != "1" ]; then
@@ -3814,7 +3822,10 @@ jobs:
                     KIND=finding; WHY="no gate fault was recognised"
                   fi
                   if [ "$KIND" = infra ]; then
-                    VERDICT="GATE SMOKE: NO VERDICT. $WHY This is neither a finding on the head nor gate breakage; re-run the job."
+                    # Only what the reason proves (review of mykronos #1256,
+                    # N2): a gates step cut off at its cap every night IS gate
+                    # breakage, and a refused result is not cured by a re-run.
+                    VERDICT="GATE SMOKE: NO VERDICT. $WHY Nothing was judged, so this is not a finding on the head. The reason says what stopped it; a gates step cut off at its cap night after night is gate breakage."
                   elif [ "$KIND" = gate ]; then
                     VERDICT="GATE SMOKE (heuristic: $WHY): THE GATE ITSELF FAILED. Fix the gate; this is not a finding on the head."
                   else

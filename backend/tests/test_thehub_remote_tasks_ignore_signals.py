@@ -154,9 +154,11 @@ def test_a_guarded_task_that_tees_its_output_also_traps_pipe(pipeline: str) -> N
     teed = [(name, s) for name, s in _task_scripts(doc) if TEE in s]
     guarded = [(name, s) for name, s in teed if "trap 'trap - EXIT; exit 143'" in s]
     for name, script in guarded:
-        lines = [ln.strip() for ln in script.splitlines()]
+        lines = [ln.strip() for ln in script.splitlines() if not ln.strip().startswith("#")]
         assert GUARD_PIPE in lines, f"{pipeline} {name}: a teed task's guard must be {GUARD_PIPE!r}"
-        assert "trap '' PIPE" not in script, f"{pipeline} {name}: an ignored PIPE is inherited"
+        assert not any(ln.startswith("trap '' ") and "PIPE" in ln for ln in lines), (
+            f"{pipeline} {name}: an ignored PIPE is inherited by every child"
+        )
     if pipeline == "thehub.yml":
         assert any(name.endswith("/gates") for name, _ in guarded), "pr-gates' gates was not found"
 
