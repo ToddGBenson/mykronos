@@ -3495,8 +3495,15 @@ jobs:
                     # linux_absent let the timeout stand as a red verdict.
                     # With no ran/rc it reads as infrastructure: the check
                     # says cancelled, and `pick` asks once more.
+                    # [TheHub #62735] The TERM trap is not enough on its own:
+                    # when the deploy gates die of the signal before this bash
+                    # acts on its own, their 143 reaches `exit "$DEPLOY_RC"`
+                    # and the EXIT trap wrote it as the verdict (the hosted
+                    # runner's ran/rc='143'). So the EXIT trap writes no ran/rc
+                    # for 129, 130 or 143 (HUP, INT, TERM), whoever heard the
+                    # signal first. exit_code is telemetry and still says 143.
                     trap 'trap - EXIT; exit 143' TERM INT HUP
-                    trap 'rc=$?; echo "$rc" > "$HUB_LOG_DIR/exit_code"; echo "$rc" > "$RAN_DIR/rc"; exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true; exit "$rc"' EXIT
+                    trap 'rc=$?; echo "$rc" > "$HUB_LOG_DIR/exit_code"; case "$rc" in 129|130|143) ;; *) echo "$rc" > "$RAN_DIR/rc" ;; esac; exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true; exit "$rc"' EXIT
 
                     if [ ! -f pr/.git/HEAD ]; then
                       echo "No pull request head needs judging on this run."
@@ -4153,9 +4160,13 @@ jobs:
                       # laptop's network) judged nothing and leaves no ran/rc, and this
                       # host runs the suite instead. A signal is not an exit (review of
                       # mykronos #1213): the wrapper timeout's SIGTERM would run the EXIT
-                      # trap with `$?` 0, so a signal clears it first.
+                      # trap with `$?` 0, so a signal clears it first. [TheHub #62735]
+                      # And when pytest dies of that signal before this bash acts on
+                      # its own, its 143 reaches `exit "$rc"`: the EXIT trap writes
+                      # no ran/rc for 129, 130 or 143 (HUP, INT, TERM) either way.
+                      # 137 is not among them: memory-guard's kill keeps its ran/rc.
                       trap 'trap - EXIT; exit 143' TERM INT HUP
-                      trap 'printf "%s\n" "$?" > "$RAN_DIR/rc"' EXIT
+                      trap 'ec=$?; case "$ec" in 129|130|143) ;; *) printf "%s\n" "$ec" > "$RAN_DIR/rc" ;; esac' EXIT
 
                       service postgresql start >/dev/null 2>&1                   || pg_ctlcluster "$PGVER" main start || true
 
