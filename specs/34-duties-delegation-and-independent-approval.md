@@ -303,6 +303,8 @@ delegations:
   platform asks again with the tier computed from the new diff; until then the check is in
   progress or failed, never green. A base that only moves forward leaves the merge base, and so
   the diff, unchanged: the approval carries, and the carry is recorded on its chain (TheHub #62675).
+  A retarget is acted on when GitHub's `pull_request.edited` delivery names the base, not on the
+  next pass; the delivery is a trigger and the pull request is read again (TheHub #62710).
 - **GitHub's own review approvals are not used**, because with one account (§1.2) a GitHub
   "approve" cannot distinguish reviewer from author — GitHub refuses self-approval, and there is
   no second account to give. The check run is where separation lives; its summary names the
