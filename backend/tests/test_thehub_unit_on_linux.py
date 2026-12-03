@@ -415,7 +415,8 @@ def test_upload_unit_sends_only_a_checked_report(
 
 _STUB_HEAD = (
     "#!/bin/sh\n"
-    '_long() { [ "$STUB_MODE" = hang ] || return 0; : > "$STUB_STARTED"; exec sleep 120; }\n'
+    '_long() { [ "$STUB_MODE" = hang ] || return 0\n'
+    '  : > "$STUB_STARTED"; exec sleep "$STUB_SLEEP"; }\n'
 )
 _STUBS = {
     "apt-get": "exit 0",
@@ -450,7 +451,13 @@ def _signal_group(pgid: int, sig: int) -> None:
         os.kill(-pgid, sig)
 
 
-def _run_unit(tmp_path: Path, mode: str, **extra: str) -> tuple[Path, str]:
+def _run_unit(
+    tmp_path: Path, mode: str, target: str = "group", **extra: str,
+) -> tuple[Path, str]:
+    """`target`: `group` signals every process; `root` and `root-kill` only
+    the root bash, as Concourse does (TheHub #62719), with a child that ends
+    inside the 10 s grace (`root`) or outlives it, so SIGKILL follows.
+    `extra`: more environment for the stubs (TheHub #62673)."""
     if not hasattr(os, "killpg") or shutil.which("bash") is None:
         pytest.skip("needs bash and POSIX process groups (CI runs this on linux)")
     stubs, work, scratch = tmp_path / "bin", tmp_path / "task", tmp_path / "scratch"
@@ -477,6 +484,7 @@ def _run_unit(tmp_path: Path, mode: str, **extra: str) -> tuple[Path, str]:
         "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
         "STUB_MODE": mode,
         "STUB_STARTED": str(started),
+        "STUB_SLEEP": "3" if target == "root" else "120",
         "STUB_PWSH_VERSION": _pinned_pwsh()["version"],
         **extra,
     }
@@ -490,11 +498,24 @@ def _run_unit(tmp_path: Path, mode: str, **extra: str) -> tuple[Path, str]:
             while not started.exists() and proc.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.05)
             assert started.exists(), "the script never reached pytest"
-            _signal_group(proc.pid, signal.SIGTERM)  # the wrapper timeout
-            try:
-                out = proc.communicate(timeout=10)[0]
-            except subprocess.TimeoutExpired:
-                _signal_group(proc.pid, _SIGKILL)
+            if target == "group":
+                _signal_group(proc.pid, signal.SIGTERM)  # the wrapper timeout
+                try:
+                    out = proc.communicate(timeout=10)[0]
+                except subprocess.TimeoutExpired:
+                    _signal_group(proc.pid, _SIGKILL)
+                    out = proc.communicate(timeout=10)[0]
+            else:
+                # The root bash only, then SIGKILL to it after the grace.
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(proc.pid, _SIGKILL)
+                    proc.wait(timeout=10)
+                _signal_group(proc.pid, _SIGKILL)  # a child the root's end left behind
                 out = proc.communicate(timeout=10)[0]
         else:
             out = proc.communicate(timeout=60)[0]
@@ -520,6 +541,19 @@ def test_a_suite_cut_off_at_its_cap_leaves_no_ran_rc_so_this_host_runs_it(
     rc_file = work / "ran" / "rc"
     rc = rc_file.read_text(encoding="ascii").strip() if rc_file.exists() else None
     assert rc is None, f"unit/pytest wrote ran/rc={rc!r} on SIGTERM:\n{out}"
+    assert _linux_finished(work) == 1, "linux-finished must fall back to this host"
+
+
+@pytest.mark.parametrize("target", ["root", "root-kill"])
+def test_a_suite_whose_root_bash_alone_is_signalled_leaves_no_ran_rc(
+    tmp_path: Path, target: str,
+) -> None:
+    """Concourse's containerd killer signals only the task's root bash, then
+    SIGKILLs it after 10 s (review of mykronos #1251, A; TheHub #62719)."""
+    work, out = _run_unit(tmp_path, "hang", target)
+    rc_file = work / "ran" / "rc"
+    rc = rc_file.read_text(encoding="ascii").strip() if rc_file.exists() else None
+    assert rc is None, f"unit/pytest wrote ran/rc={rc!r} on SIGTERM ({target}):\n{out}"
     assert _linux_finished(work) == 1, "linux-finished must fall back to this host"
 
 

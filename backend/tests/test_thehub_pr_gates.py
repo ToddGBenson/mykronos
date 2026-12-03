@@ -180,10 +180,22 @@ def _unchanged(status: str, conclusion: str | None) -> dict[str, Any]:
     return {"outcome": "unchanged", "status": status, "conclusion": conclusion}
 
 
-def _pick(tmp_path: Path, url: str) -> tuple[str, str]:
+# [TheHub #62599] The heads' committer times, as the pick's "head times" block
+# writes them. In the shared fixture #12's head is the older one: #10 was
+# pushed to again after #12 was opened, so #12 has waited longer.
+TIMES: dict[str, int] = {OPEN_HEAD: 1_764_000_000, OLDER_HEAD: 1_764_000_600}
+
+
+def _pick(tmp_path: Path, url: str, times: dict[str, int] | None = TIMES,
+          refs: str = REFS) -> tuple[str, str]:
     (tmp_path / "memo").mkdir(exist_ok=True)
-    (tmp_path / "refs").write_text(REFS, encoding="utf-8")
+    (tmp_path / "refs").write_text(refs, encoding="utf-8")
+    (tmp_path / "times").unlink(missing_ok=True)
+    if times is not None:
+        (tmp_path / "times").write_text("".join(f"{s} {t}\n" for s, t in times.items()),
+                                        encoding="utf-8")
     env = {**os.environ, "PR_REFS": str(tmp_path / "refs"), "PR_PICK": str(tmp_path / "pick"),
+           "PR_TIMES": str(tmp_path / "times"),
            "THEHUB_BRANCH": "develop", "MYKRONOS_URL": url, "MYKRONOS_TOKEN": "tok",
            "REPO_FULL_NAME": "ToddGBenson/TheHub"}
     r = subprocess.run([sys.executable, "-I", "-c", _pick_script()], env=env, cwd=tmp_path,
@@ -192,7 +204,7 @@ def _pick(tmp_path: Path, url: str) -> tuple[str, str]:
     return (tmp_path / "pick").read_text(encoding="utf-8"), r.stdout
 
 
-def test_the_newest_open_same_repo_head_is_judged_first(tmp_path, mykronos) -> None:
+def test_the_longest_waiting_open_same_repo_head_is_judged_first(tmp_path, mykronos) -> None:
     url, server = mykronos
     pick, out = _pick(tmp_path, url)
 
@@ -242,6 +254,121 @@ def test_a_run_that_died_mid_judgement_is_resumed(tmp_path, mykronos) -> None:
     server.answers = {OPEN_HEAD: _unchanged("in_progress", None)}
     pick, _ = _pick(tmp_path, url)
     assert pick == f"12 {OPEN_HEAD}\n"
+
+
+# -- oldest first (TheHub #62599) ---------------------------------------------
+
+
+def test_an_older_head_is_judged_before_a_newer_higher_numbered_one(tmp_path, mykronos) -> None:
+    """#A (#10) pushed first, then #B (#12): #A is judged first, and #B is not
+    even asked about on this tick. Newest-number-first starved #830 and #835
+    behind #836-#839 on 2026-11-30."""
+    url, server = mykronos
+    pick, _ = _pick(tmp_path, url, times={OLDER_HEAD: 1_764_000_000, OPEN_HEAD: 1_764_000_600})
+
+    assert pick == f"10 {OLDER_HEAD}\n"
+    assert [p["commit_sha"] for p in server.posted] == [OLDER_HEAD]
+
+
+def test_without_commit_times_the_lowest_pull_request_number_goes_first(tmp_path, mykronos) -> None:
+    """The heads' fetch is best effort; when it fails the order is by number, oldest first."""
+    url, server = mykronos
+    pick, out = _pick(tmp_path, url, times=None)
+
+    assert pick == f"10 {OLDER_HEAD}\n"
+    assert "judging by pull request number, oldest first" in out
+
+
+def test_a_head_with_no_commit_time_waits_behind_the_dated_ones(tmp_path, mykronos) -> None:
+    url, server = mykronos
+    pick, out = _pick(tmp_path, url, times={OPEN_HEAD: 1_764_000_600})
+
+    assert pick == f"12 {OPEN_HEAD}\n"
+    assert "judging by pull request number" not in out
+
+
+def test_a_parked_head_is_unparked_by_a_new_push(tmp_path, mykronos) -> None:
+    """Twice cancelled parks a head; a new head on the same pull request is
+    judged, oldest first, even though it is the newest commit."""
+    url, server = mykronos
+    server.answers = {OPEN_HEAD: _unchanged("completed", "cancelled"),
+                      OLDER_HEAD: _unchanged("completed", "success")}
+    _pick(tmp_path, url)
+    pick, out = _pick(tmp_path, url)
+    assert pick == "" and "cancelled 2 times" in out
+
+    new_head = "e" * 40
+    pushed = REFS
+    for ref in ("refs/heads/feat/newer", "refs/pull/12/head"):
+        pushed = pushed.replace(f"{OPEN_HEAD}\t{ref}", f"{new_head}\t{ref}")
+    server.posted.clear()
+    pick, _ = _pick(tmp_path, url, refs=pushed, times={**TIMES, new_head: 1_764_009_000})
+    assert pick == f"12 {new_head}\n"
+    assert [p["commit_sha"] for p in server.posted] == [new_head]
+
+
+def _times_block() -> str:
+    script = _step("pick")["config"]["run"]["args"][-1]
+    body = re.search(r"\n([ \t]*# -- head times, begin\n.*?# -- head times, end)\n", script, re.S)
+    assert body, "the pick's head-times block moved"
+    return textwrap.dedent(body.group(1))
+
+
+def test_the_head_times_block_reads_each_open_heads_committer_time(tmp_path) -> None:
+    """The block as it stands, against a repository served over file:// the way
+    GitHub serves TheHub: a depth-1, tree-less fetch of the open heads only."""
+    git, bash = shutil.which("git"), shutil.which("bash")
+    if not (git and bash):
+        pytest.skip("git and bash are required")
+    src = tmp_path / "src"
+
+    def g(*args: str, when: str | None = None) -> str:
+        env = {**os.environ}
+        if when:
+            env.update(GIT_COMMITTER_DATE=when, GIT_AUTHOR_DATE=when)
+        return subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True,
+                              check=True, env=env).stdout.strip()
+
+    src.mkdir()
+    g("init", "-q", "-b", "develop")
+    g("config", "user.email", "b@example.test")
+    g("config", "user.name", "b")
+    g("config", "uploadpack.allowFilter", "true")
+    g("config", "uploadpack.allowAnySHA1InWant", "true")
+    g("commit", "-q", "--allow-empty", "-m", "base", when="@1764000000 +0000")
+    g("checkout", "-q", "-b", "feat/older")
+    g("commit", "-q", "--allow-empty", "-m", "older", when="@1764000100 +0000")
+    older = g("rev-parse", "HEAD")
+    g("checkout", "-q", "-b", "feat/newer", "develop")
+    g("commit", "-q", "--allow-empty", "-m", "newer", when="@1764000700 +0000")
+    newer = g("rev-parse", "HEAD")
+    g("update-ref", "refs/pull/10/head", older)
+    g("update-ref", "refs/pull/10/merge", older)
+    g("update-ref", "refs/pull/12/head", newer)
+    g("update-ref", "refs/pull/12/merge", newer)
+    g("update-ref", "refs/pull/9/head", older)  # closed: no merge ref
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "refs").write_text(g("show-ref").replace(" ", "\t") + "\n", encoding="utf-8")
+    # A fork's head: a pull request whose head is no branch here.
+    with open(work / "refs", "a", encoding="utf-8") as fh:
+        fh.write(f"{FORK_HEAD}\trefs/pull/14/head\n{'4' * 40}\trefs/pull/14/merge\n")
+
+    block = _times_block().replace("/tmp/", work.as_posix() + "/")
+    env = {**os.environ, "REPO_URI": src.as_uri(), "ssh_cmd": ""}
+    r = subprocess.run([bash, "-euo", "pipefail", "-c", block], env=env, cwd=work,
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    times = dict(line.split() for line in (work / "times").read_text().splitlines())
+    assert times == {older: "1764000100", newer: "1764000700"}
+    assert FORK_HEAD not in (work / "open-heads").read_text()
+
+    # A fetch that fails leaves no times and does not fail the pick.
+    env["REPO_URI"] = (tmp_path / "missing").as_uri()
+    r = subprocess.run([bash, "-euo", "pipefail", "-c", block], env=env, cwd=work,
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (work / "times").read_text() == ""
 
 
 def test_the_fetch_is_by_the_sha_the_check_was_started_on() -> None:
