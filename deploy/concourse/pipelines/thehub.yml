@@ -2310,6 +2310,13 @@ jobs:
                   - -c
                   - |
                     set -uo pipefail
+                    # [TheHub #62719] A signal is not an exit, as in `unit` and
+                    # pr-gates' `gates` (#62588). The 130m wrapper's timeout SIGTERMs
+                    # this task and Concourse keeps its outputs; the EXIT trap alone
+                    # wrote ran/rc, so linux_absent let the timeout stand as a verdict
+                    # and post_merge_check said failed. With no ran/rc it reads as
+                    # infrastructure (errored), and the next tick grades the tip again.
+                    trap 'trap - EXIT; exit 143' TERM INT HUP
                     trap 'printf "%s\n" "$?" > ran/rc' EXIT
 
                     mkdir -p /watermark
@@ -3539,7 +3546,12 @@ jobs:
                     # linux_absent let the timeout stand as a red verdict.
                     # With no ran/rc it reads as infrastructure: the check
                     # says cancelled, and `pick` asks once more.
-                    trap 'trap - EXIT; exit 143' TERM INT HUP
+                    # [TheHub #62719, #62735] PIPE too: this shell's stderr is the
+                    # tee above. A group signal ends the tee, the shell's
+                    # "Terminated" line meets the dead pipe, and bash 5.3 runs the
+                    # EXIT trap on that SIGPIPE ($? 143) before the TERM trap.
+                    # Trapped, not ignored: `trap '' PIPE` is inherited by children.
+                    trap 'trap - EXIT; exit 143' TERM INT HUP PIPE
                     trap 'rc=$?; echo "$rc" > "$HUB_LOG_DIR/exit_code"; echo "$rc" > "$RAN_DIR/rc"; exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true; exit "$rc"' EXIT
 
                     if [ ! -f pr/.git/HEAD ]; then
@@ -3814,7 +3826,9 @@ jobs:
             image_resource:
               type: registry-image
               source: { repository: python, tag: "3.14-slim" }
-            inputs: [{ name: hub_log, optional: true }]
+            # `infra`: the reason linux_absent or linux-verdict left when the
+            # gates were not judged (TheHub #62719).
+            inputs: [{ name: hub_log, optional: true }, { name: infra, optional: true }]
             outputs: [{ name: hub_log }]
             run:
               path: bash
@@ -3831,7 +3845,18 @@ jobs:
                   # printed. The markers are the gate's own failure texts and
                   # the gate scripts' paths, not general words.
                   RC=$(tr -dc '0-9' < hub_log/exit_code 2>/dev/null || true)
-                  if [ ! -s "$LOG" ]; then
+                  # [TheHub #62719] Not a heuristic: `infra/reason` (from
+                  # linux_absent or linux-verdict) means nothing was judged,
+                  # and hub_report already sends this row as errored with that
+                  # reason first. Its last line said "a real finding on the
+                  # branch head" all the same (review of mykronos #1251, C).
+                  # The same test as hub_report's, `-s` (review of mykronos
+                  # #1256, N3): a marker with no text is still a marker, so
+                  # the row is errored and this line says NO VERDICT with it.
+                  INFRA=$(head -c 1000 infra/reason 2>/dev/null | tr -d '\000-\037' || true)
+                  if [ -s infra/reason ]; then
+                    KIND=infra; WHY="${INFRA:-The step left infra/reason with no text.}"
+                  elif [ ! -s "$LOG" ]; then
                     KIND=gate; WHY="it produced no output"
                   elif [ -n "$RC" ] && [ "$RC" != "0" ] && [ "$RC" != "1" ]; then
                     KIND=gate; WHY="exit code $RC"
@@ -3840,7 +3865,12 @@ jobs:
                   else
                     KIND=finding; WHY="no gate fault was recognised"
                   fi
-                  if [ "$KIND" = gate ]; then
+                  if [ "$KIND" = infra ]; then
+                    # Only what the reason proves (review of mykronos #1256,
+                    # N2): a gates step cut off at its cap every night IS gate
+                    # breakage, and a refused result is not cured by a re-run.
+                    VERDICT="GATE SMOKE: NO VERDICT. $WHY Nothing was judged, so this is not a finding on the head. The reason says what stopped it; a gates step cut off at its cap night after night is gate breakage."
+                  elif [ "$KIND" = gate ]; then
                     VERDICT="GATE SMOKE (heuristic: $WHY): THE GATE ITSELF FAILED. Fix the gate; this is not a finding on the head."
                   else
                     VERDICT="GATE SMOKE (heuristic: $WHY): a real finding on the branch head. The gate ran and judged; fix the head. This is not gate breakage."
@@ -6385,6 +6415,14 @@ jobs:
                   - -c
                   - |
                     set -uo pipefail
+                    # [TheHub #62719] A signal is not an exit, as in `unit` and
+                    # pr-gates' `gates` (#62588). The 130m wrapper's timeout SIGTERMs
+                    # this task and Concourse keeps its outputs; the EXIT trap alone
+                    # wrote ran/rc, so linux_absent let the timeout stand as a verdict
+                    # (container_tiers failed) and digest-verdict printed a verdict for
+                    # a run that never ended. With no ran/rc it reads as infrastructure
+                    # (errored), and the digest has no DIGEST VERDICT (`missing`).
+                    trap 'trap - EXIT; exit 143' TERM INT HUP
                     trap 'printf "%s\n" "$?" > ran/rc' EXIT
                     head -c 64 commit/sha > ran/commit
                     # TheHub's script refuses an image built from another commit.
@@ -8911,6 +8949,13 @@ jobs:
                 args:
                   - -ec
                   - |
+                    # [TheHub #62719] A signal is not an exit, as in `unit` and
+                    # pr-gates' `gates` (#62588). This task's 45m timeout (or the
+                    # 50m wrapper's) SIGTERMs it and Concourse keeps its outputs; the
+                    # EXIT trap alone wrote ran/rc, so linux_absent let a scan nobody
+                    # finished stand as a verdict and dast_headers said failed. With
+                    # no ran/rc it reads as infrastructure (errored): nothing judged.
+                    trap 'trap - EXIT; exit 143' TERM INT HUP
                     trap 'printf "%s\n" "$?" > ran/rc' EXIT
                     set -uo pipefail
 
