@@ -91,8 +91,9 @@ def _run(tmp_path: Path, job: str, mode: str) -> subprocess.CompletedProcess[str
         pytest.skip("bash is required to execute the upload hook")
     hook = _hook(job)
     script = str(hook["config"]["run"]["args"][-1])
-    assert APT_CONF in script
-    assert APT_TIMEOUTS_CONF in script
+    # TheHub #62389: a hook on an image that carries git runs no apt at all,
+    # so there may be nothing to redirect. Where apt remains, its two drop-ins
+    # still move out of /etc.
     script = script.replace(APT_CONF, (tmp_path / "apt.conf").as_posix())
     script = script.replace(APT_TIMEOUTS_CONF, (tmp_path / "apt-timeouts.conf").as_posix())
     (tmp_path / "results").mkdir(exist_ok=True)
@@ -102,9 +103,12 @@ def _run(tmp_path: Path, job: str, mode: str) -> subprocess.CompletedProcess[str
     # apt-get run: green as root, exit 100 on an unprivileged CI runner.
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    apt_get = bin_dir / "apt-get"
-    apt_get.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    apt_get.chmod(0o755)
+    # git and pip too (TheHub #62389): a hook on `checkov` checks its image
+    # carries them, and the runner of these tests need not.
+    for tool in ("apt-get", "git", "pip"):
+        stub = bin_dir / tool
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
     env = {
         **os.environ,
         **{k: str(v) for k, v in (hook.get("params") or {}).items()},

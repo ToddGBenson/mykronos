@@ -102,16 +102,19 @@ KEPT: dict[tuple[str, str], frozenset[str]] = {
 #: runs on, and the tools the script checks that image carries before it uses
 #: them.
 MOVED: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {
-    ("secrets", "gitleaks"): ("checkov", ("git", "curl", "python3", "pip")),
+    ("secrets", "gitleaks"): ("checkov", ("git", "python3", "pip", "sha256sum", "tar")),
     ("oracle", "evaluate"): ("ci-tools", ("git", "curl", "jq")),
-    ("lint", "upload"): ("checkov", ("git", "python3", "pip")),
+    ("lint", "upload"): ("checkov", ("git", "python", "pip")),
     ("functional", "run-tests"): ("pwsh-git", ("git", "pwsh")),
-    ("functional", "upload"): ("checkov", ("git", "python3", "pip")),
-    ("skill-integrity", "check-skills"): ("checkov", ("python3",)),
-    ("package", "bundle-and-publish"): ("ci-tools", ("git", "curl", "python3")),
-    ("netassess-ingest", "verify-and-diff"): ("pwsh-git", ("pwsh", "curl", "unzip")),
-    ("netassess-ingest", "upload-network-findings"): ("checkov", ("git", "python3", "pip")),
+    ("functional", "upload"): ("checkov", ("git", "python", "pip")),
+    ("skill-integrity", "check-skills"): ("ci-tools", ("python3",)),
+    ("package", "bundle-and-publish"): ("ci-tools", ("git", "curl", "python3", "sha256sum")),
+    ("netassess-ingest", "verify-and-diff"): ("pwsh-git", ("pwsh", "curl", "sha256sum")),
+    ("netassess-ingest", "upload-network-findings"): ("checkov", ("git", "python", "pip")),
 }
+
+#: The ci-tools pin every pipeline must share (TheHub #62655).
+MYKRONOS_PIPELINE = PIPELINE.with_name("mykronos.yml")
 
 
 def _doc() -> dict[str, Any]:
@@ -286,6 +289,17 @@ def test_each_moved_task_checks_its_image_carries_its_tools(job: str, name: str)
         assert re.search(rf"(?<![\w-]){re.escape(tool)}(?![\w-])", code[probe]), (
             f"{job}/{name}: the tool check does not name {tool}"
         )
+
+
+def test_the_ci_tools_pin_is_the_one_mykronos_and_thehub_use() -> None:
+    """One tools image across the estate. When #1257 or image-refresh re-pins
+    `ci_tools` in mykronos.yml (test_ci_tools_image.py holds thehub.yml to the
+    same value), this fails until personal-soc moves with it."""
+    resource = _resource("ci-tools")
+    assert resource is not None, "personal-soc has no `ci-tools` resource"
+    theirs = yaml.safe_load(MYKRONOS_PIPELINE.read_text(encoding="utf-8"))["anchors"]["ci_tools"]
+    assert resource["source"] == theirs["source"], "repository, tag or insecure differ from mykronos.yml"
+    assert resource["version"] == theirs["version"], "the digest differs from mykronos.yml's ci_tools"
 
 
 def test_no_job_in_scope_fetches_an_image_it_no_longer_uses() -> None:
