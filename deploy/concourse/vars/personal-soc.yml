@@ -28,3 +28,7 @@ skills-install-timeout-minutes: 8
 
 mykronos-url: http://192.168.65.254:8100
 mykronos-ref: v18
+
+# The local registry that holds `mykronos/ci-tools` (TheHub #62389). The same
+# host address as above, and the same value thehub.yml and mykronos.yml use.
+registry: 192.168.65.254:5000

@@ -98,7 +98,9 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # thehub 63 -> 69 (TheHub #62807): `fetch-node`'s download and unpack (2) and
 # the node-suites plugin heredoc in `gates` (1), each in pr-gates and, by the
 # `pr_gates_task` anchor, in gate-smoke.
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 69, "personal-soc": 6}
+# personal-soc 6 -> 9 (TheHub #62389): the gitleaks download (secrets) and
+# the bundle's zip writer and lister (package) replaced curl, zip and unzip.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 69, "personal-soc": 9}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:

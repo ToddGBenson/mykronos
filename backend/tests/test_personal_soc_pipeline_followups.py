@@ -365,9 +365,9 @@ def test_every_apt_and_uploader_install_has_a_hard_deadline() -> None:
                 installs += 1
                 assert _INSTALL_DEADLINE.match(lines[i - 1].strip()), where
     # 13 apt sites since guard and doc-drift moved onto `pwsh-git` (TheHub
-    # #62351) and stopped running apt; 9 since external-exposure and
-    # netassess-freshness stopped too, two sites each (TheHub #62389).
-    assert apts == 9 and installs == 7, (apts, installs)
+    # #62351) and stopped running apt; none since TheHub #62389 (slice 1:
+    # external-exposure and netassess-freshness; slice 2: the rest).
+    assert apts == 0 and installs == 7, (apts, installs)
 
 
 def _apt_blocks() -> list[tuple[str, str]]:
@@ -543,9 +543,9 @@ def test_an_apt_failure_is_worded_by_its_exit_code(tmp_path: Path, where: str, b
 
 
 def test_the_apt_blocks_are_all_found() -> None:
-    # 13 since guard and doc-drift stopped running apt (TheHub #62351); 9
-    # since external-exposure and netassess-freshness did (TheHub #62389).
-    assert len(_apt_blocks()) == 9
+    # 13 since guard and doc-drift stopped running apt (TheHub #62351); 0
+    # since both slices of TheHub #62389.
+    assert len(_apt_blocks()) == 0
 
 
 _REASON_WRITE = re.compile(
@@ -582,9 +582,8 @@ def test_whatever_says_infrastructure_writes_the_reason() -> None:
                 assert any("wrote_infra=1" in ln for ln in following), f"no output unsaid: {where}"
                 assert any("declares no infra output" in ln for ln in following), where
     # 22 since guard and doc-drift dropped their apt handlers (TheHub #62351);
-    # 18 since external-exposure and netassess-freshness dropped four more
-    # (TheHub #62389).
-    assert seen >= 18, seen
+    # 9 since both slices of TheHub #62389 dropped the apt handlers.
+    assert seen >= 9, seen
 
 
 def _deadline(script: str, pattern: str) -> int:
@@ -603,7 +602,7 @@ KILL_GRACE_S = 10
 #: deadline is 0 where the hook runs no apt (TheHub #62389).
 NETWORK_HOOK_BUDGETS = {
     "external-exposure": (0, 240, 380, 600),
-    "netassess-ingest": (150, 240, 540, 600),
+    "netassess-ingest": (0, 240, 380, 600),
     "netassess-freshness": (0, 240, 380, 600),
 }
 
