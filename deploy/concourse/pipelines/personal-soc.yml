@@ -914,7 +914,7 @@ jobs:
               - -ec
               - |
                 set -uo pipefail
-                # TheHub #62389: no apt. This task ran `apt-get install curl
+                # TheHub #62389: no apt. This task ran an apt install of `curl
                 # git` on `python`, and on worker-1 dpkg ran past the 150s
                 # deadline after the packages arrived in 7s (secrets 30 to
                 # 31). `checkov` already carries git, python and pip. If the
@@ -1640,7 +1640,7 @@ jobs:
                     echo "          Not uploading: an empty upload would report this as a clean scan."
                     exit 0
                   fi
-                  # TheHub #62389: no apt. This hook ran `apt-get install git`
+                  # TheHub #62389: no apt. This hook ran an apt install of `git`
                   # on `python` before every upload, and on worker-1 dpkg ran
                   # past its 150s deadline (lint 32 and 33, with 0 analyser
                   # errors). `checkov` carries git and pip, so the uploader's
@@ -1772,7 +1772,7 @@ jobs:
                 </testsuites>
                 XML
 
-                # TheHub #62389: no apt. This task ran `apt-get install git` on
+                # TheHub #62389: no apt. This task ran an apt install of `git` on
                 # `pwsh`, and on worker-1 dpkg ran past the 150s deadline
                 # (functional 28 and 29). `pwsh-git` carries both, as it does
                 # for guard and doc-drift (TheHub #62351). A missing tool fails
@@ -2238,7 +2238,7 @@ jobs:
               - -ec
               - |
                 set -uo pipefail
-                # TheHub #62389: no apt. This task ran `apt-get install curl`
+                # TheHub #62389: no apt. This task ran an apt install of `curl`
                 # on `python` and never called curl; check.py reaches the model
                 # API through urllib. On worker-1 that install alone stopped
                 # skill-integrity 29 to 30 at the 150s deadline. It runs on
@@ -2524,7 +2524,7 @@ jobs:
               - -ec
               - |
                 set -euo pipefail
-                # TheHub #62389: no apt. This task ran `apt-get install git zip
+                # TheHub #62389: no apt. This task ran an apt install of `git zip
                 # unzip curl` on `pwsh` and used none of pwsh. It runs on
                 # `ci-tools`, which carries git, curl and python. No pinned
                 # image carries zip or unzip, so python's zipfile builds and
@@ -3074,7 +3074,7 @@ jobs:
               - -ec
               - |
                 set -uo pipefail
-                # TheHub #62389: no apt. This task ran `apt-get install unzip
+                # TheHub #62389: no apt. This task ran an apt install of `unzip
                 # curl` on `pwsh`, and on worker-1 dpkg ran past the 150s
                 # deadline. `pwsh-git` carries pwsh and curl. No pinned image
                 # carries unzip, so `unpack` below extracts with pwsh.
@@ -3383,7 +3383,7 @@ jobs:
                     echo "NO MYKRONOS TOKEN - the verdict above stands, but nothing was filed."
                     exit 0
                   fi
-                  # TheHub #62389: no apt. This hook ran `apt-get install git`
+                  # TheHub #62389: no apt. This hook ran an apt install of `git`
                   # on `python` before every upload, and on worker-1 dpkg ran
                   # past its 150s deadline. `checkov` carries git and pip, so
                   # the uploader's `pip install git+https://...` below needs
