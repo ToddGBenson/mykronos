@@ -11,13 +11,19 @@
          Concourse mykronos/promote and its input sha (anonymous), main's
          head (git ls-remote), the sha the running backend reports and
          whether its images can be pulled back (the rollback supply), the
-         deploy lock and TheHub's, Vault's seal, MemAvailable in the Docker
-         VM, free memory on Windows, the clock, and the attempts memo.
+         deploy ratchet's answer, the deploy lock and TheHub's, Vault's
+         seal, MemAvailable in the Docker VM, free memory on Windows, the
+         clock, and the attempts memo. For a sha that would replace what
+         runs, and unless -NoFast, also what deploy.ps1 -Fast reads before
+         it moves anything (TheHub #62774), by its own readers: the verdict
+         promote stored for the sha (DeployVerdict.ps1) and the running
+         image ids it keeps as its way back (DeployWatch.ps1).
       2. Decides with Get-AutoDeployDecision (AutoDeploy.ps1), a pure
          function with Pester tests. Deploy only when the promoted sha is
-         main's head, is not already running, was never attempted, there is
-         a way back, the lock is free, Vault is unsealed, both memory floors
-         hold and it is outside quiet hours.
+         main's head, is not already running, the ratchet allows it, its
+         stored verdict is clean and -Fast has a way back, it was never
+         attempted, there is a way back, the lock is free, Vault is
+         unsealed, both memory floors hold and it is outside quiet hours.
       3. Appends the decision to decisions.jsonl in -StateDir. Always.
       4. Counts how many ticks in a row the same BLOCKING reason has been
          the headline (streak.json). At 6 (an hour) it says so once: a
@@ -117,6 +123,10 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 . (Join-Path $here 'AutoDeploy.ps1')
 . (Join-Path $here 'DeployLock.ps1')
+# [TheHub #62774] deploy.ps1 -Fast's own readers (functions and pinned names
+# only), so the decision asks -Fast's pre-move questions before it runs it.
+. (Join-Path $here 'DeployVerdict.ps1')
+. (Join-Path $here 'DeployWatch.ps1')
 
 if (-not $StateDir) { $StateDir = Join-Path $env:LOCALAPPDATA 'mykronos\auto-deploy' }
 if (-not $HubTokenFile) { $HubTokenFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.token' }
@@ -262,6 +272,19 @@ $rollbackSupply = Get-RollbackImage -Sha $running -Registry $Registry
 # D-183: the ratchet's answer about the promoted sha over the running one.
 $ratchet = Get-RatchetAnswer -Sha $promote.Sha -Deployed $running `
     -EnvPath (Join-Path $repoRoot 'backend\.env')
+# [TheHub #62774] What deploy.ps1 -Fast would refuse before anything moves:
+# no clean stored verdict, or no way back. Asked by its own readers, read-only,
+# on every tick whose promoted sha differs from what runs. That is not rare: a
+# sha that was attempted and rolled back, or is still waiting on a gate, keeps
+# differing, so most ticks read the verdict.
+# Only a tick where production already runs the promoted sha asks nothing. The
+# decision ignores the answer for an attempted sha (already_attempted).
+$fastVerdict = $null
+$wayBack = $null
+if (-not $NoFast -and $promote.Sha -and $running -and -not (Test-ShaMatch $promote.Sha $running)) {
+    $fastVerdict = Get-AutoDeployFastVerdict -Sha $promote.Sha
+    $wayBack = Get-AutoDeployWayBack
+}
 $lockPath = Get-MykronosDeployLockPath
 $lockHeld = Test-Path -LiteralPath $lockPath
 $otherHeld = Test-Path -LiteralPath $TheHubLockDir
@@ -284,12 +307,17 @@ try {
 $decision = Get-AutoDeployDecision -PromotedSha $promote.Sha -MainHead $mainHead -RunningSha $running `
     -LockHeld $lockHeld -OtherDeployRunning $otherHeld -VaultSealed $sealed -VmFreeMB $vmFree `
     -WindowsFreeMB $winFree -NowUtc $tickStart -Attempts $attempts -RollbackAvailable $rollbackSupply.Available `
-    -Ratchet $ratchet -Mode $Mode
+    -Ratchet $ratchet -Fast (-not $NoFast) -FastVerdict $fastVerdict -WayBack $wayBack -Mode $Mode
 
 $inputs = [ordered]@{
     promoted_sha = $promote.Sha; promote_build = $promote.Build; main_head = $mainHead; running_sha = $running
     ratchet_allow = $(if ($ratchet) { $ratchet.allow } else { $null })
     ratchet_codes = $(if ($ratchet) { @($ratchet.reasons | ForEach-Object { $_.code }) } else { @() })
+    fast = (-not $NoFast)
+    fast_verdict_state = $(if ($fastVerdict) { $fastVerdict.State } else { $null })
+    fast_verdict_kind = $(if ($fastVerdict) { $fastVerdict.Kind } else { $null })
+    fast_verdict_build = $(if ($fastVerdict) { $fastVerdict.Build } else { $null })
+    way_back = $wayBack
     rollback_available = $rollbackSupply.Available; rollback_tag = $rollbackSupply.Tag; rollback_detail = $rollbackSupply.Detail
     lock_held = $lockHeld; thehub_lock_held = $otherHeld; vault_sealed = $sealed
     vm_free_mb = $vmFree; windows_free_mb = $winFree
