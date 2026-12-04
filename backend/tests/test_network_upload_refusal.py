@@ -52,8 +52,11 @@ REFUSED = (
 #: The uploader, stubbed. `python -m mykronos.upload` is the only `python` call
 #: in the hook; it prints what the real one logs in each case and exits with the
 #: real one's code (backend/mykronos/upload.py `main`).
+#: TheHub #62389: a hook that runs on `checkov` first makes the uploader's venv
+#: with `python -m venv`; that call succeeds and makes nothing.
 STUBS = r"""
 python() {
+  if [ "${1:-} ${2:-}" = "-m venv" ]; then return 0; fi
   case "$FAKE_UPLOAD" in
     refused)
       echo "$FAKE_REFUSAL" >&2
@@ -91,9 +94,9 @@ def _run(tmp_path: Path, job: str, mode: str) -> subprocess.CompletedProcess[str
         pytest.skip("bash is required to execute the upload hook")
     hook = _hook(job)
     script = str(hook["config"]["run"]["args"][-1])
-    # TheHub #62389: a hook on an image that carries git runs no apt at all,
-    # so there may be nothing to redirect. Where apt remains, its two drop-ins
-    # still move out of /etc.
+    # TheHub #62389: a network hook on `checkov` runs no apt. Where apt runs,
+    # both drop-ins do.
+    assert (APT_CONF in script) == (APT_TIMEOUTS_CONF in script) == ("apt-get" in script)
     script = script.replace(APT_CONF, (tmp_path / "apt.conf").as_posix())
     script = script.replace(APT_TIMEOUTS_CONF, (tmp_path / "apt-timeouts.conf").as_posix())
     (tmp_path / "results").mkdir(exist_ok=True)

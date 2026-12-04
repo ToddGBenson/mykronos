@@ -1042,6 +1042,11 @@ jobs:
                   echo "  mykronos rotate-token ToddGBenson/personal-soc"
                   echo "=================================================="
                 else
+                  # Into a venv of its own, as in `iac` and the exposure hooks
+                  # (TheHub #62389), so the uploader's dependencies never touch
+                  # the versions checkov was built with.
+                  python -m venv /tmp/uploader
+                  export PATH="/tmp/uploader/bin:$PATH"
                   export PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=2 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
                   if timeout --kill-after=10s 240s bash -ec '
                     bash -c "$MYKRONOS_INSTALL_UPLOADER"
@@ -1640,12 +1645,16 @@ jobs:
                   # past its 150s deadline (lint 32 and 33, with 0 analyser
                   # errors). `checkov` carries git and pip, so the uploader's
                   # `pip install git+https://...` below needs nothing first.
-                  # No venv: nothing from checkov runs in this task.
                   for tool in git python pip; do command -v "$tool" >/dev/null || { echo "::error:: the checkov image carries no ${tool}; nothing was uploaded." >&2; exit 1; }; done
                   # [TheHub #61842] pip's own deadlines are per request and the
                   # git clone it runs has none, so the install runs under a
                   # hard `timeout`, and an outage fails inside the budget and
                   # names itself.
+                  # Into a venv of its own, as in `iac` and the exposure hooks
+                  # (TheHub #62389), so the uploader's dependencies never touch
+                  # the versions checkov was built with.
+                  python -m venv /tmp/uploader
+                  export PATH="/tmp/uploader/bin:$PATH"
                   export PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=2 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
                   if timeout --kill-after=10s 240s bash -ec '
                     bash -c "$MYKRONOS_INSTALL_UPLOADER"
@@ -2121,12 +2130,17 @@ jobs:
                   fi
                   # TheHub #62389: no apt, as in lint's upload hook. `checkov`
                   # carries git and pip, so the uploader's install below needs
-                  # nothing first. No venv: nothing from checkov runs here.
+                  # nothing first.
                   for tool in git python pip; do command -v "$tool" >/dev/null || { echo "::error:: the checkov image carries no ${tool}; nothing was uploaded." >&2; exit 1; }; done
                   # [TheHub #61842] pip's own deadlines are per request and the
                   # git clone it runs has none, so the install runs under a
                   # hard `timeout`, and an outage fails inside the budget and
                   # names itself.
+                  # Into a venv of its own, as in `iac` and the exposure hooks
+                  # (TheHub #62389), so the uploader's dependencies never touch
+                  # the versions checkov was built with.
+                  python -m venv /tmp/uploader
+                  export PATH="/tmp/uploader/bin:$PATH"
                   export PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=2 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
                   if timeout --kill-after=10s 240s bash -ec '
                     bash -c "$MYKRONOS_INSTALL_UPLOADER"
@@ -3373,7 +3387,7 @@ jobs:
                   # on `python` before every upload, and on worker-1 dpkg ran
                   # past its 150s deadline. `checkov` carries git and pip, so
                   # the uploader's `pip install git+https://...` below needs
-                  # nothing first. No venv: nothing from checkov runs here.
+                  # nothing first.
                   for tool in git python pip; do command -v "$tool" >/dev/null || { echo "::error:: the checkov image carries no ${tool}; nothing was filed." >&2; exit 1; }; done
                   # [TheHub #61842] netassess-freshness #19 hit this hook's
                   # timeout inside the apt/pip install, before the uploader sent
@@ -3381,6 +3395,11 @@ jobs:
                   # and too long for a lane, and the git clone pip runs has
                   # none. So the install runs under a hard `timeout`, and an
                   # outage fails inside the budget and names itself.
+                  # Into a venv of its own, as in `iac` and the exposure hooks
+                  # (TheHub #62389), so the uploader's dependencies never touch
+                  # the versions checkov was built with.
+                  python -m venv /tmp/uploader
+                  export PATH="/tmp/uploader/bin:$PATH"
                   export PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=2 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
                   if timeout --kill-after=10s 240s bash -ec '
                     bash -c "$MYKRONOS_INSTALL_UPLOADER"

@@ -266,6 +266,11 @@ def test_the_uploader_install_is_bounded(job: str, name: str) -> None:
     # git and pip already: that is what makes this install apt-free.
     image = task.get("image")
     assert image == "checkov", f"{job}/{name} installs the uploader on `{image}`, not `checkov`"
+    # Into a venv of its own, so its dependencies never touch checkov's.
+    code = [ln.strip() for ln in _code(task)]
+    venv = code.index("python -m venv /tmp/uploader")
+    assert code[venv + 1] == 'export PATH="/tmp/uploader/bin:$PATH"'
+    assert venv < code.index('bash -c "$MYKRONOS_INSTALL_UPLOADER"')
 
 
 @pytest.mark.parametrize("job,name", sorted(MOVED))

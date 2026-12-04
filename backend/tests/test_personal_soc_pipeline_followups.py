@@ -598,7 +598,16 @@ WORST_CREATION_S = 130
 KILL_GRACE_S = 10
 
 
-@pytest.mark.parametrize("job", ["external-exposure", "netassess-ingest", "netassess-freshness"])
+#: (apt deadline, install deadline, worst case, cap) per network hook. The apt
+#: deadline is 0 where the hook runs no apt (TheHub #62389).
+NETWORK_HOOK_BUDGETS = {
+    "external-exposure": (150, 240, 540, 600),
+    "netassess-ingest": (0, 240, 380, 600),
+    "netassess-freshness": (150, 240, 540, 600),
+}
+
+
+@pytest.mark.parametrize("job", sorted(NETWORK_HOOK_BUDGETS))
 def test_the_network_hooks_worst_case_fits_its_cap(job: str) -> None:
     """Fable nit 2 on #1191: the sum, as a fact. With the network black-holed,
     the slowest container creation plus every install deadline and its KILL
@@ -608,15 +617,13 @@ def test_the_network_hooks_worst_case_fits_its_cap(job: str) -> None:
         t["ensure"] for t in _tasks(_jobs()[job]) if isinstance(t.get("ensure"), dict)
     ]
     script = _script(hook)
-    # TheHub #62389: a hook on `checkov` runs no apt, so it has one deadline.
-    has_apt = re.search(r"sh -c 'apt-get", script) is not None
-    apt = _deadline(script, r"timeout --kill-after=10s (\d+)s sh -c 'apt-get") if has_apt else 0
+    runs_apt = "apt-get" in script
+    apt = _deadline(script, r"timeout --kill-after=10s (\d+)s sh -c 'apt-get") if runs_apt else 0
     install = _deadline(script, r"if timeout --kill-after=10s (\d+)s bash -ec '")
-    worst = WORST_CREATION_S + apt + install + (2 if has_apt else 1) * KILL_GRACE_S
+    worst = WORST_CREATION_S + apt + install + (2 if runs_apt else 1) * KILL_GRACE_S
     cap = int(str(hook["timeout"]).rstrip("m")) * 60
     assert worst <= cap, (worst, cap)
-    expected = (150, 240, 540, 600) if has_apt else (0, 240, 380, 600)
-    assert (apt, install, worst, cap) == expected
+    assert (apt, install, worst, cap) == NETWORK_HOOK_BUDGETS[job]
 
 
 def test_the_freshness_task_deadlines_fit_inside_its_cap() -> None:
