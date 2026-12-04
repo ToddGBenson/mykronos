@@ -365,8 +365,9 @@ def test_every_apt_and_uploader_install_has_a_hard_deadline() -> None:
                 installs += 1
                 assert _INSTALL_DEADLINE.match(lines[i - 1].strip()), where
     # 13 apt sites since guard and doc-drift moved onto `pwsh-git` (TheHub
-    # #62351) and stopped running apt.
-    assert apts == 13 and installs == 7, (apts, installs)
+    # #62351) and stopped running apt; 9 since external-exposure and
+    # netassess-freshness stopped too, two sites each (TheHub #62389).
+    assert apts == 9 and installs == 7, (apts, installs)
 
 
 def _apt_blocks() -> list[tuple[str, str]]:
@@ -542,8 +543,9 @@ def test_an_apt_failure_is_worded_by_its_exit_code(tmp_path: Path, where: str, b
 
 
 def test_the_apt_blocks_are_all_found() -> None:
-    # 13 since guard and doc-drift stopped running apt (TheHub #62351).
-    assert len(_apt_blocks()) == 13
+    # 13 since guard and doc-drift stopped running apt (TheHub #62351); 9
+    # since external-exposure and netassess-freshness did (TheHub #62389).
+    assert len(_apt_blocks()) == 9
 
 
 _REASON_WRITE = re.compile(
@@ -579,8 +581,10 @@ def test_whatever_says_infrastructure_writes_the_reason() -> None:
             if any('"$dir/reason"' in ln for ln in following):
                 assert any("wrote_infra=1" in ln for ln in following), f"no output unsaid: {where}"
                 assert any("declares no infra output" in ln for ln in following), where
-    # 22 since guard and doc-drift dropped their apt handlers (TheHub #62351).
-    assert seen >= 22, seen
+    # 22 since guard and doc-drift dropped their apt handlers (TheHub #62351);
+    # 18 since external-exposure and netassess-freshness dropped four more
+    # (TheHub #62389).
+    assert seen >= 18, seen
 
 
 def _deadline(script: str, pattern: str) -> int:
@@ -595,7 +599,16 @@ WORST_CREATION_S = 130
 KILL_GRACE_S = 10
 
 
-@pytest.mark.parametrize("job", ["external-exposure", "netassess-ingest", "netassess-freshness"])
+#: (apt deadline, install deadline, worst case, cap) per network hook. The apt
+#: deadline is 0 where the hook runs no apt (TheHub #62389).
+NETWORK_HOOK_BUDGETS = {
+    "external-exposure": (0, 240, 380, 600),
+    "netassess-ingest": (150, 240, 540, 600),
+    "netassess-freshness": (0, 240, 380, 600),
+}
+
+
+@pytest.mark.parametrize("job", sorted(NETWORK_HOOK_BUDGETS))
 def test_the_network_hooks_worst_case_fits_its_cap(job: str) -> None:
     """Fable nit 2 on #1191: the sum, as a fact. With the network black-holed,
     the slowest container creation plus every install deadline and its KILL
@@ -605,12 +618,13 @@ def test_the_network_hooks_worst_case_fits_its_cap(job: str) -> None:
         t["ensure"] for t in _tasks(_jobs()[job]) if isinstance(t.get("ensure"), dict)
     ]
     script = _script(hook)
-    apt = _deadline(script, r"timeout --kill-after=10s (\d+)s sh -c 'apt-get")
+    runs_apt = "apt-get" in script
+    apt = _deadline(script, r"timeout --kill-after=10s (\d+)s sh -c 'apt-get") if runs_apt else 0
     install = _deadline(script, r"if timeout --kill-after=10s (\d+)s bash -ec '")
-    worst = WORST_CREATION_S + apt + install + 2 * KILL_GRACE_S
+    worst = WORST_CREATION_S + apt + install + (2 if runs_apt else 1) * KILL_GRACE_S
     cap = int(str(hook["timeout"]).rstrip("m")) * 60
     assert worst <= cap, (worst, cap)
-    assert (apt, install, worst, cap) == (150, 240, 540, 600)
+    assert (apt, install, worst, cap) == NETWORK_HOOK_BUDGETS[job]
 
 
 def test_the_freshness_task_deadlines_fit_inside_its_cap() -> None:
