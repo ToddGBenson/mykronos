@@ -49,7 +49,8 @@ PIPELINE = (
     Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines" / "personal-soc.yml"
 )
 
-#: Owned by slice 1 of #62389 (branch fix/62389-psoc-exposure-no-apt).
+#: Owned by slice 1 of #62389 (mykronos#1266); test_personal_soc_task_images.py
+#: holds these two jobs to the same rule.
 SLICE_1 = frozenset({"external-exposure", "netassess-freshness"})
 
 #: Every job this file holds. Listed, not only derived, so a renamed or removed

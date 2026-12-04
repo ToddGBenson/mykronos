@@ -94,8 +94,8 @@ def _run(tmp_path: Path, job: str, mode: str) -> subprocess.CompletedProcess[str
         pytest.skip("bash is required to execute the upload hook")
     hook = _hook(job)
     script = str(hook["config"]["run"]["args"][-1])
-    # TheHub #62389: a network hook on `checkov` runs no apt. Where apt runs,
-    # both drop-ins do.
+    # TheHub #62389: since both slices no network hook runs apt. Where apt
+    # runs, both drop-ins do.
     assert (APT_CONF in script) == (APT_TIMEOUTS_CONF in script) == ("apt-get" in script)
     script = script.replace(APT_CONF, (tmp_path / "apt.conf").as_posix())
     script = script.replace(APT_TIMEOUTS_CONF, (tmp_path / "apt-timeouts.conf").as_posix())
