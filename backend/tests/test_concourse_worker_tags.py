@@ -103,6 +103,10 @@ REMOTE_COMPUTE: frozenset[tuple[str, str, str]] = frozenset(
         ("thehub", "pr-gates", "linux-worker-probe"),
         ("thehub", "pr-gates", "gates"),
         ("thehub", "gate-smoke", "gates"),
+        # TheHub #62807: the pinned node for the gates' node suites, in the
+        # same timed wrapper (test_thehub_pr_gates_node_suites.py).
+        ("thehub", "pr-gates", "fetch-node"),
+        ("thehub", "gate-smoke", "fetch-node"),
         ("thehub", "container-tiers", "linux-worker-probe"),
         ("thehub", "container-tiers", "tiers"),
         ("mykronos", "coverage", "pytest-cov"),
@@ -193,8 +197,11 @@ REMOTE_INPUTS: dict[tuple[str, str, str], dict[str, str | None]] = {
     ("thehub", "post-merge", "linux-worker-probe"): {},
     ("thehub", "post-merge", "grade"): {"source": "tree", "commit": None},
     ("thehub", "pr-gates", "linux-worker-probe"): {},
-    ("thehub", "pr-gates", "gates"): {"pr": "pr-tree", "live-pipeline": None},
-    ("thehub", "gate-smoke", "gates"): {"pr": "pr-tree", "live-pipeline": None},
+    ("thehub", "pr-gates", "gates"): {"pr": "pr-tree", "live-pipeline": None, "node": None},
+    ("thehub", "gate-smoke", "gates"): {"pr": "pr-tree", "live-pipeline": None, "node": None},
+    # TheHub #62807: `pr` only to see whether a head is there to judge.
+    ("thehub", "pr-gates", "fetch-node"): {"pr": "pr-tree"},
+    ("thehub", "gate-smoke", "fetch-node"): {"pr": "pr-tree"},
     ("thehub", "container-tiers", "linux-worker-probe"): {},
     ("thehub", "container-tiers", "tiers"): {"source": "tree", "commit": None},
     # #1178's mykronos lanes: `source` is mykronos's own git get. Its history
@@ -469,8 +476,8 @@ def test_exactly_the_declared_remote_tasks_carry_the_remote_tag() -> None:
     tagged = set().union(*(_remote_tagged(p) for p in PIPELINES))
     # Pinned literally as well: widening the list is a reviewed change here.
     # #1177's 9 TheHub steps, #1178's 8 mykronos steps, #61951's 5 and
-    # #62325's 2, less pr-gates' `integration` (#62416).
-    assert len(REMOTE_COMPUTE) == 23
+    # #62325's 2, less pr-gates' `integration` (#62416), and #62807's 2.
+    assert len(REMOTE_COMPUTE) == 25
     assert ("thehub", "image-refresh", "build") in REMOTE_COMPUTE
     assert tagged == set(REMOTE_COMPUTE), {
         "tagged, not declared": sorted(tagged - REMOTE_COMPUTE),
@@ -730,6 +737,12 @@ def test_a_gated_remote_task_writes_ran_rc_on_exit(where: tuple[str, str, str]) 
         # Never `ran`: the probe's would outlive a remote task that timed out
         # and read as that task having exited 0.
         assert outputs == {"probed"} and "> probed/rc" in text, where
+        return
+    if where[2] == "fetch-node":
+        # [TheHub #62807] Never `ran` either: it is setup for `gates`, not a
+        # verdict. A failed download must leave no ran/rc, so linux_absent
+        # reads it as infrastructure, never as the gates' red.
+        assert outputs == {"node"} and "ran/rc" not in text, where
         return
     assert "ran" in outputs, f"{'/'.join(where)} declares no `ran` output"
     assert re.search(r"trap '[^']*(ran|RAN_DIR)/rc[^']*' EXIT|> ran/rc", text), (
