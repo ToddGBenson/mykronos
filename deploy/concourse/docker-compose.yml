@@ -732,7 +732,7 @@ services:
   # thehub-ci-drift says when). The tag and digest are thehub.yml's
   # `thehub_ci`; a test holds the two to one value.
   thehub-ci:
-    image: ${REGISTRY:-localhost:5000}/mykronos/thehub-ci:1-p20261203@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ${REGISTRY:-localhost:5000}/mykronos/thehub-ci:1-p20261203@sha256:a90572054872b6a8d5b39ba41625d11dc757a94e8dd700f1eef2c90e0d9836cf
     x-mykronos-role: tool
     profiles: [thehub-ci]
 
