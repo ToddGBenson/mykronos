@@ -132,9 +132,9 @@ resources:
   - name: ci-tools
     type: registry-image
     icon: toolbox
-    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261202, insecure: true }
-    # pinned: 2026-12-02
-    version: { digest: "sha256:67c01566b6a2838ae71e8df2cd89a43fb4fc9da23e263513dd8c64c525bd28a9" }
+    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261203, insecure: true }
+    # pinned: 2026-12-03
+    version: { digest: "sha256:fe0a34c0927100adcfc457fb3bcb96997f43f06b2db6ebf5b04b9ce1ac78a766" }
 
   # For the two jobs that are text analysis rather than PowerShell: the secret
   # scan (which uploads through mykronos.upload, a Python package) and the
