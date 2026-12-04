@@ -28,8 +28,18 @@ RUN echo "apt refresh: ${APT_REFRESH}" \
     && apt-get -y -o Dpkg::Options::=--force-confold upgrade \
     && apt-get install -y --no-install-recommends git curl jq openssh-client ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+#
+# pip goes once it has installed them. No task on this image installs
+# anything at run time (test_ci_tools_image.py holds that), and pip's vendored
+# copies were 5 of the HIGHs the containers lane gated main on (oracle-gate
+# 299, cf0df860): pkg_resources from setuptools 70.3.0 (CVE-2025-47273),
+# msgpack 1.1.2 (CVE-2026-114613, GHSA-6v7p-g79w-8964) and urllib3 2.7.0
+# (CVE-2026-97687, CVE-2026-97689), all read from pip/_vendor/vendor.txt.
+# Upgrading pip was not enough: 26.3 still vendors setuptools 70.3.0.
 RUN pip install --no-cache-dir "pyyaml>=6.0" \
     && pip install --no-cache-dir --no-deps \
        "mykronos @ git+https://github.com/ToddGBenson/mykronos@${MYKRONOS_REF}#subdirectory=backend" \
+    && python -m pip uninstall --yes pip \
+    && ! python -m pip --version \
     && python -c "import yaml, mykronos.estate_images" \
     && git --version && curl --version && jq --version && ssh -V

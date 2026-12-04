@@ -1,0 +1,76 @@
+{
+  "action": "edited",
+  "number": 7,
+  "changes": {
+    "base": {
+      "ref": {
+        "from": "feat/stack"
+      },
+      "sha": {
+        "from": "1111111111111111111111111111111111111111"
+      }
+    }
+  },
+  "pull_request": {
+    "url": "https://api.github.com/repos/example-org/payments-api/pulls/7",
+    "id": 1000007,
+    "node_id": "PR_fixture7",
+    "html_url": "https://github.com/example-org/payments-api/pull/7",
+    "number": 7,
+    "state": "open",
+    "locked": false,
+    "title": "A change",
+    "user": {
+      "login": "example-user",
+      "id": 1,
+      "type": "User"
+    },
+    "body": "",
+    "created_at": "2026-12-02T18:00:00Z",
+    "updated_at": "2026-12-02T18:30:00Z",
+    "closed_at": null,
+    "merged_at": null,
+    "merge_commit_sha": null,
+    "draft": false,
+    "head": {
+      "label": "example-org:feat/x",
+      "ref": "feat/x",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "repo": {
+        "full_name": "example-org/payments-api"
+      }
+    },
+    "base": {
+      "label": "example-org:main",
+      "ref": "main",
+      "sha": "2222222222222222222222222222222222222222",
+      "repo": {
+        "full_name": "example-org/payments-api",
+        "default_branch": "main"
+      }
+    },
+    "merged": false,
+    "mergeable": null,
+    "mergeable_state": "unknown",
+    "commits": 1,
+    "additions": 2,
+    "deletions": 2,
+    "changed_files": 2
+  },
+  "repository": {
+    "id": 2000001,
+    "name": "payments-api",
+    "full_name": "example-org/payments-api",
+    "private": false,
+    "default_branch": "main"
+  },
+  "installation": {
+    "id": 4242,
+    "node_id": "MDIzOkludGVncmF0aW9uSW5zdGFsbGF0aW9uNDI0Mg=="
+  },
+  "sender": {
+    "login": "example-user",
+    "id": 1,
+    "type": "User"
+  }
+}

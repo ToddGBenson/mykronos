@@ -221,7 +221,7 @@ $global:Composes = 0
 function Invoke-RestMethod {{
   param([string]$Uri, [string]$Method, $Headers, $Body, $ContentType, $TimeoutSec)
   if ($Uri -like '*/api/releases') {{
-    # #1236's Invoke-ReleaseNotes, once merged, posts here instead of the stub below.
+    # #1236's Invoke-ReleaseNote, once merged, posts here instead of the stub below.
     $made = $Body | ConvertFrom-Json
     Add-Content -Path '{notes}' -Value "$($made.sha) $($made.previous_sha)"
     return [pscustomobject]@{{ pull_requests = @() }}
@@ -239,7 +239,7 @@ function Invoke-WebRequest {{
   }}
   return [pscustomobject]@{{ StatusCode = 200 }}
 }}
-function Invoke-ReleaseNotes {{
+function Invoke-ReleaseNote {{
   # Stands in for #1236's function until it merges: the fast path calls it
   # when it exists, and deploy.ps1's own definition then shadows this one.
   param([string]$Sha, [string]$PreviousSha, $Answer)

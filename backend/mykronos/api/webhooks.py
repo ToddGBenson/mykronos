@@ -404,11 +404,53 @@ def handle_push(
             "reason": outcome.reason}
 
 
+async def handle_pull_request_edited(payload: dict[str, Any], state: Any) -> dict[str, Any]:
+    """`pull_request.edited` - only a retarget matters (TheHub #62710).
+
+    An approval is bound to the base its diff was taken from (#62675), and
+    the check stays green on the old one until something voids it. GitHub
+    names the base in `changes` only when it changed, so a title or body
+    edit asks nothing of GitHub. The payload is a trigger, never the
+    evidence: `on_retarget` reads the pull request again.
+
+    A failure here is logged and answered 200, the same posture as the other
+    side-effects on this endpoint: the `pull-request-stamps` pass applies the
+    same rule and retries it.
+    """
+    if "base" not in (payload.get("changes") or {}):
+        return {"ignored": "pull_request.edited without a base change"}
+    repo = str((payload.get("repository") or {}).get("full_name") or "")
+    number = int((payload.get("pull_request") or {}).get("number") or 0)
+    if not repo or not number:
+        return {"ignored": "pull_request.edited without a pull request"}
+
+    from mykronos.approvals import pull_requests
+    from mykronos.approvals.policy import cached_policy
+
+    result: dict[str, Any] = {"handled": "pull_request.edited", "superseded": [], "opened": []}
+    try:
+        policy = cached_policy(state.settings.approval_policy_path)
+        result |= await pull_requests.on_retarget(
+            state.db, policy, state.github_factory, repo, number
+        )
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        logger.warning(
+            "Could not hold %s#%s to its new base; the next pass will: %s", repo, number, exc
+        )
+        result["error"] = type(exc).__name__
+    return result
+
+
 HANDLERS = {
     "installation": handle_installation,
     "installation_repositories": handle_installation_repositories,
     "pull_request": handle_pull_request,
     "push": handle_push,
+}
+
+#: `event.action` deliveries whose handler awaits GitHub; the rest are sync.
+ASYNC_HANDLERS = {
+    "pull_request.edited": handle_pull_request_edited,
 }
 
 
@@ -463,10 +505,18 @@ async def github_webhook(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Body is not valid JSON."
         ) from None
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Body is not a JSON object."
+        )
 
     state = request.app.state
-    with state.db.session() as session:
-        result = handler(session, payload, state)
+    async_handler = ASYNC_HANDLERS.get(f"{x_github_event}.{payload.get('action')}")
+    if async_handler is not None:
+        result = await async_handler(payload, state)
+    else:
+        with state.db.session() as session:
+            result = handler(session, payload, state)
 
     logger.info(
         "webhook %s delivery=%s -> %s",

@@ -544,6 +544,8 @@ failed:
 | a `promote` build succeeded, and its sha is main's head (a newer main head means wait for its promote) | `no_promoted_build`, `main_unread`, `main_ahead_of_promote` |
 | production does not already run it, and the running sha can be read (it is the rollback target) | `already_running`, `running_unread` |
 | the images of the sha production runs now are on this host and in the registry, so a failed deploy has a way back | `rollback_unavailable` |
+| the deploy ratchet allows it over the running sha (D-183) | `ratchet_refused`, `ratchet_unread` |
+| `deploy.ps1 -Fast` would not refuse it before anything moves (TheHub #62774): the verdict promote stored for it is clean, and the running containers' image ids can be read for the switch-back. Asked by `deploy.ps1`'s own readers, only about a sha that would replace what runs, and not under `-NoFast` | `verdict_pending`, `verdict_unjudged`, `verdict_unread`, `no_way_back` |
 | it was never attempted: **one attempt per sha**. Only a run that moved the stack, or died after it started, counts (see the carve-out below) | `already_attempted` |
 | no MyKronos deploy holds the lock, and no TheHub deploy holds its own | `lock_held`, `thehub_deploy_running` |
 | Vault is unsealed | `vault_sealed`, `vault_unread` |
@@ -558,7 +560,10 @@ is the headline for 6 ticks in a row (an hour), the watcher writes one
 `stuck` line to the JSONL and, in Live, sends one failed host-job run and
 opens one Hub incident (`source_ref mykronos-auto-deploy:stuck:<reason>`).
 Waiting states are never reported: quiet hours, already running, already
-attempted, waiting for promote. The usual cause is a lock left by a run that
+attempted, waiting for promote or for its stored verdict (`verdict_pending`).
+A stored verdict that is not clean (`verdict_unjudged`, for example `stale`
+when the judgement is more than 24 hours old) is blocking: it clears only with
+a new judgement or a new commit. The usual cause is a lock left by a run that
 was killed; check nothing is running and remove the lock directory.
 
 ### Steps

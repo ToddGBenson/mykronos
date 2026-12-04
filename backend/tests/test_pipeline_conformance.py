@@ -328,16 +328,23 @@ def test_every_apt_task_forces_ipv4_first() -> None:
     # nothing. So the discovery is asserted alongside the property: 144 scripts
     # ran apt when this was written, 22/13/109 across the three pipelines; 64
     # (26/13/25) since TheHub #62655 moved hub_report and the other plumbing
-    # onto the ci-tools image.
-    assert all(inspected.values()), (
+    # onto the ci-tools image; 51 (26/0/25) since TheHub #62389 left
+    # personal-soc with no run-time apt at all. That pipeline is exempt from
+    # the non-empty check: test_personal_soc_no_runtime_installs.py and
+    # test_personal_soc_task_images.py hold it to zero, so it has nothing to
+    # find here, and the other two still prove discovery works.
+    apt_free = {"personal-soc.yml"}
+    assert all(count for name, count in inspected.items() if name not in apt_free), (
         "This test inspected no apt-running script in "
-        + ", ".join(name for name, count in inspected.items() if not count)
+        + ", ".join(
+            name for name, count in inspected.items() if not count and name not in apt_free
+        )
         + " -- discovery broke, so a green result here means nothing. "
         f"Found: {inspected}"
     )
     assert sum(inspected.values()) >= 50, (
         f"Only {sum(inspected.values())} apt-running scripts were found, against "
-        "64 since TheHub #62655. A drop that large is discovery breaking, not "
+        "51 since TheHub #62389. A drop that large is discovery breaking, not "
         f"lanes being removed. Found: {inspected}"
     )
 

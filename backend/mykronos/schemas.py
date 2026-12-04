@@ -8,6 +8,8 @@ client must not control: `finding_id`, `fingerprint_version`, `first_seen_*`,
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -984,6 +986,68 @@ class LaneFailureAccepted(BaseModel):
     detail: str
 
 
+#: The most `CheckRunReport.detail` may carry, in UTF-8 bytes (TheHub #62721).
+#: Bytes, not characters: "4 KB" is a size, and a character bound would let
+#: 4096 four-byte characters through as 16 KB. Counted on the text as the
+#: pipeline sent it, CRLF folded. Masking a credential afterwards can make the
+#: stored text longer (`ci_check_run.report` says by how much).
+CHECK_RUN_DETAIL_MAX_BYTES = 4096
+
+#: The longest run of backticks `detail` may carry (the review of #1263). It
+#: is shown in a fence one backtick longer than its longest run, and GitHub's
+#: renderer, cmark-gfm, keeps a fence's length in one byte: an opener of more
+#: than 255 backticks counts as 255, so a line of 255 in the text would close
+#: it and everything after would render as markdown. 32 keeps the fence at 33
+#: at most, far from that cap, and is far more than a test id carries.
+CHECK_RUN_DETAIL_MAX_BACKTICK_RUN = 32
+
+#: The only blank characters. A detail of nothing else is no detail; any
+#: other character is text or is refused below, so a detail made only of
+#: refused characters is a 422, never "no detail".
+_DETAIL_BLANK = " \t\n"
+
+#: What `detail` may not carry, by Unicode category, and what the 422 calls
+#: it. Newline and tab are Cc too, but they are text: one failing test id per
+#: line, and a tab before its reason.
+#:
+#: - Cc: C0, DEL and C1. NUL, the ANSI escape, and CR, which overwrites a line
+#:   on a terminal and forges one in a log.
+#: - Cf: format characters. The bidi embeddings, overrides and isolates
+#:   (U+202A..U+202E, U+2066..U+2069) reorder the text around them, so a line
+#:   reads as something it is not (CVE-2021-42574). The rest, such as U+200B,
+#:   U+FEFF, U+00AD, U+061C and the tag block from U+E0000, draw nothing, so
+#:   two ids that look the same differ, or a line carries text nobody sees.
+#: - Cs: a lone surrogate, which JSON can spell and UTF-8 cannot encode.
+#: - Co: private use, which each font draws differently or not at all.
+#: - Cn: unassigned code points and noncharacters, which nothing draws.
+#:   Unassigned as of the Unicode version of the server's Python.
+#: - Zl, Zp: U+2028 and U+2029, line breaks the newline rule would never see.
+_REFUSED_CATEGORIES = {
+    "Cc": "a control character",
+    "Cf": "a format character",
+    "Cs": "a lone surrogate",
+    "Co": "a private-use character",
+    "Cn": "an unassigned code point or a noncharacter",
+    "Zl": "a line separator",
+    "Zp": "a paragraph separator",
+}
+
+
+def _refused_character(value: str) -> tuple[str, str] | None:
+    """The first character `detail` may not carry, and what it is."""
+    for char in value:
+        if char in "\n\t":
+            continue
+        kind = _REFUSED_CATEGORIES.get(unicodedata.category(char))
+        if kind is not None:
+            return char, kind
+    return None
+
+
+def _longest_backtick_run(value: str) -> int:
+    return max((len(run) for run in re.findall(r"`+", value)), default=0)
+
+
 class CheckRunReport(BaseModel):
     """A CI job's start or end, to be shown as one check run per commit (D-136).
 
@@ -1006,6 +1070,65 @@ class CheckRunReport(BaseModel):
     #: GitHub still treats it as not passing. `neutral` and `skipped` stay
     #: refused: GitHub counts both as passing a required check.
     conclusion: Literal["success", "failure", "cancelled"] | None = None
+    #: TheHub #62721: what the pipeline has to say about its verdict, such as
+    #: the failing test ids. A pull request controls this text, so it is
+    #: bounded and checked here. `ci_check_run` masks credential shapes in it
+    #: and shows it after the platform's own verdict, in a code fence GitHub
+    #: cannot close: what is checked here is what makes that so.
+    detail: str | None = Field(
+        default=None,
+        description=(
+            "Plain text for the check's summary, such as the failing test ids, one "
+            "per line, only with phase `end`. At most 4096 bytes of UTF-8 as sent, "
+            "CRLF counted as one newline. Refused with a 422 that names the code "
+            "point or the limit: control characters other than newline and tab, "
+            "format characters (bidi controls, zero-width and other invisible "
+            "characters), private-use and unassigned code points, U+2028 and "
+            "U+2029, and a run of more than 32 backticks. Values shaped like "
+            "credentials are masked before it is stored or shown. It is shown "
+            "after the platform's verdict, in a code block that GitHub's renderer "
+            "cannot close, so no heading, link, image, mention or HTML in it is "
+            "rendered. Null, empty, or only spaces, tabs and newlines means no "
+            "detail."
+        ),
+    )
+
+    @field_validator("detail")
+    @classmethod
+    def _detail_is_bounded_plain_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        # A pipeline on Windows ends its lines with CRLF: one line break, not a
+        # CR. A CR left after this, as in a lone CR, is refused below.
+        value = value.replace("\r\n", "\n")
+        # Not `str.strip()`: it would also drop CR, form feed, the file
+        # separators, NEL and U+2028, and let a detail of only those through
+        # as no detail rather than as the 422 each one gets.
+        if not value.strip(_DETAIL_BLANK):
+            return None
+        # `surrogatepass` so a lone surrogate is counted here and refused by
+        # name below, rather than raising out of the count.
+        size = len(value.encode("utf-8", "surrogatepass"))
+        if size > CHECK_RUN_DETAIL_MAX_BYTES:
+            raise ValueError(
+                f"detail is {size} bytes of UTF-8; at most "
+                f"{CHECK_RUN_DETAIL_MAX_BYTES} are accepted."
+            )
+        refused = _refused_character(value)
+        if refused is not None:
+            char, kind = refused
+            raise ValueError(
+                f"detail carries U+{ord(char):04X}, {kind}; only visible characters, "
+                "spaces, newline and tab are accepted."
+            )
+        longest = _longest_backtick_run(value)
+        if longest > CHECK_RUN_DETAIL_MAX_BACKTICK_RUN:
+            raise ValueError(
+                f"detail has a run of {longest} backticks; at most "
+                f"{CHECK_RUN_DETAIL_MAX_BACKTICK_RUN} in a row are accepted, so that "
+                "GitHub cannot close the code block it is shown in."
+            )
+        return value
 
     @model_validator(mode="after")
     def _conclusion_matches_phase(self) -> CheckRunReport:
@@ -1013,6 +1136,10 @@ class CheckRunReport(BaseModel):
             raise ValueError("a start has no conclusion yet")
         if self.phase == "end" and self.conclusion is None:
             raise ValueError("an end must say success, failure or cancelled")
+        if self.phase != "end" and self.detail is not None:
+            raise ValueError(
+                "detail is accepted only with phase 'end': a start has no result to describe"
+            )
         return self
 
 

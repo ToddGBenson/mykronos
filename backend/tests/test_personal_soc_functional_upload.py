@@ -106,8 +106,10 @@ def test_the_result_is_uploaded_as_functional_junit() -> None:
 
 def test_the_uploader_has_its_image_and_the_job_probes_mykronos_first() -> None:
     plan = _job()["plan"]
-    assert any(step.get("get") == "python" for step in plan), "the upload runs in `python`"
-    assert _hook()["image"] == "python"
+    # `checkov` since TheHub #62389: it carries git and pip, so the upload
+    # installs no package before the uploader.
+    assert any(step.get("get") == "checkov" for step in plan), "the upload runs in `checkov`"
+    assert _hook()["image"] == "checkov"
     assert any(step.get("task") == "preflight" for step in plan), "PS-2"
 
 
@@ -131,7 +133,9 @@ def test_a_missing_report_is_not_skipped_as_if_nothing_happened() -> None:
 def test_a_failing_report_is_written_before_anything_runs() -> None:
     script = _script(_task())
     marker_at = script.index("cat > results/functional.xml")
-    for later in ("apt-get", "pwsh -NonInteractive"):
+    # TheHub #62389: no apt any more; the first thing that can fail is the
+    # check that the image carries git and pwsh.
+    for later in ("command -v", "pwsh -NonInteractive"):
         assert marker_at < script.index(later), f"the placeholder is written after `{later}`"
 
     result = normalize(_marker().encode(), _context())

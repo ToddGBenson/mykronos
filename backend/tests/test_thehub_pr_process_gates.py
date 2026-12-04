@@ -213,12 +213,33 @@ def _judge(repo: Repo, base: str, head: str) -> tuple[int, str]:
     return _gates(root)
 
 
+def _node_suites_stub(root: Path, python_flags: str) -> None:
+    """[TheHub #62807] `gates` ends with the node suites, on fetch-node's
+    `node`. These tests judge the other gates, so they hand it a stub node and
+    one trivial node-backed wrapper, and the python3 shim inside node/bin (the
+    suites run with a fixed PATH that starts there). The suites themselves are
+    test_thehub_pr_gates_node_suites.py's."""
+    bin_dir = root / "node" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    exe = Path(sys.executable).as_posix()
+    for name, body in (("node", "echo v24.22.3\n"),
+                       ("python3", f'exec "{exe}" {python_flags} "$@"\n')):
+        p = bin_dir / name
+        p.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8", newline="\n")
+        p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    wrapper = root / "pr" / "backend" / "tests" / "unit" / "test_node_stub_62807.py"
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
+    wrapper.write_text('# a node-backed wrapper calls shutil.which("node")\n\n\n'
+                       "def test_stub():\n    pass\n", encoding="utf-8")
+
+
 def _gates(root: Path, python_flags: str = "-X utf8",
            env: dict[str, str] | None = None) -> tuple[int, str]:
     """The whole `gates` task, as Concourse runs it, on the inputs under root/pr."""
     (root / "pr" / ".git" / "pr-number").write_text("531\n", encoding="utf-8")
     for d in ("hub_log", "live-pipeline"):
         (root / d).mkdir(exist_ok=True)
+    _node_suites_stub(root, python_flags)
     path = _python3_shim(root, python_flags) + os.pathsep + os.environ.get("PATH", "")
     # From a file, not `bash -c`: Git Bash on Windows truncates a long argv,
     # and the task is ~10 KB since TheHub #62416.

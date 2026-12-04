@@ -383,8 +383,8 @@ anchors:
   # to one value, and refuses the all-zero placeholder.
   ci_tools: &ci_tools
     type: registry-image
-    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261202, insecure: true }
-    version: { digest: "sha256:67c01566b6a2838ae71e8df2cd89a43fb4fc9da23e263513dd8c64c525bd28a9" }
+    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261203, insecure: true }
+    version: { digest: "sha256:fe0a34c0927100adcfc457fb3bcb96997f43f06b2db6ebf5b04b9ce1ac78a766" }
 
   # -- TheHub's unit environment, pre-baked (TheHub #62438) ----------------
   #
@@ -3517,6 +3517,88 @@ jobs:
       # inputs are data `pick` made on this host, `pr-tree` above).
       - &pr_gates_task
         do:
+          # [TheHub #62807] node for the node suites at the end of `gates`.
+          # TheHub's frontend behaviour is pinned by node suites
+          # (backend/tests/unit/*.test.mjs and inline scripts) that pytest
+          # wrappers run through `node`. `unit` has had node since #358, but
+          # only after the merge: a pull request's verdict ran none of them,
+          # so a green `Concourse / thehub` on TheHub #890 sat over a red
+          # Studio suite. The node binary is Node.js's own release tarball
+          # (MIT), pinned by version and by the sha256 in the release's
+          # SHASUMS256.txt (GPG-signed by a Node.js releaser), and checked with
+          # sha256sum -c before anything is unpacked. 24.x is the maintained
+          # LTS line; v24.22.3 is its 2026-11-10 security release. Only
+          # bin/node leaves this task (~120 MB; Concourse compresses it if it
+          # streams to the other worker).
+          #
+          # Its own task, ahead of `gates`, so a download that fails (nodejs.org
+          # down, a worker offline) stops the `do:` before `gates` writes
+          # ran/rc: `linux_absent` then names it infrastructure, the check
+          # says cancelled and `pick` asks again, never a red verdict on the
+          # pull request. No params and no credential, and it runs none of
+          # the branch's code: it reads only whether `pr` holds a head (a tick
+          # with nothing to judge downloads nothing). Its cache holds only the
+          # tarball, which is checked against the pin on every run, so a
+          # tampered or truncated cache is a refetch, never a run.
+          - task: fetch-node
+            tags: [linux]
+            container_limits: {cpu: 512}
+            image: python313
+            input_mapping: { pr: pr-tree }
+            config:
+              platform: linux
+              inputs: [{ name: pr }]
+              outputs: [{ name: node }]
+              caches: [{ path: node-dist }]
+              run:
+                path: bash
+                args:
+                  - -ec
+                  - |
+                    set -euo pipefail
+                    if [ ! -f pr/.git/HEAD ]; then
+                      echo "No pull request head on this run; no node to fetch."
+                      exit 0
+                    fi
+                    NODE_VERSION=24.22.3
+                    case "$(dpkg --print-architecture)" in
+                      amd64) NODE_ARCH=x64;   NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb ;;
+                      arm64) NODE_ARCH=arm64; NODE_SHA256=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c ;;
+                      *) echo "::error::no pinned node ${NODE_VERSION} for $(dpkg --print-architecture)"; exit 1 ;;
+                    esac
+                    NODE_NAME="node-v${NODE_VERSION}-linux-${NODE_ARCH}"
+                    mkdir -p node-dist
+                    NODE_TXZ="$PWD/node-dist/${NODE_NAME}.tar.xz"
+                    if ! echo "${NODE_SHA256}  ${NODE_TXZ}" | sha256sum -c --status - 2>/dev/null; then
+                      rm -f "$NODE_TXZ"
+                      python3 -c 'import sys, time, urllib.request
+                    for attempt in (1, 2, 3):
+                        try:
+                            with urllib.request.urlopen(sys.argv[1], timeout=120) as r, open(sys.argv[2], "wb") as f:
+                                while chunk := r.read(1 << 20):
+                                    f.write(chunk)
+                            sys.exit(0)
+                        except OSError as e:
+                            print("node download attempt %d failed: %s" % (attempt, e), file=sys.stderr)
+                            time.sleep(10 * attempt)
+                    sys.exit(1)' "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_NAME}.tar.xz" "$NODE_TXZ"
+                    fi
+                    echo "${NODE_SHA256}  ${NODE_TXZ}" | sha256sum -c -
+                    mkdir -p node/bin
+                    python3 -c 'import shutil, sys, tarfile
+                    with tarfile.open(sys.argv[1], "r:xz") as t:
+                        m = t.getmember(sys.argv[2] + "/bin/node")
+                        if not m.isfile():
+                            sys.exit("bin/node in the tarball is not a regular file")
+                        with t.extractfile(m) as src, open(sys.argv[3], "wb") as dst:
+                            shutil.copyfileobj(src, dst)' "$NODE_TXZ" "$NODE_NAME" node/bin/node
+                    chmod 755 node/bin/node
+                    NODE_GOT="$(node/bin/node --version)"
+                    if [ "$NODE_GOT" != "v${NODE_VERSION}" ]; then
+                      echo "::error::node reports ${NODE_GOT:-nothing}, not v${NODE_VERSION}"
+                      exit 1
+                    fi
+                    echo "node ${NODE_GOT}, checked against its pinned sha256, for the gates"
           - task: gates
             tags: [linux]
             container_limits: {cpu: 512}
@@ -3536,7 +3618,9 @@ jobs:
             # only root can write. The 20m cap is on the wrapper below.
             config:
               platform: linux
-              inputs: [{ name: pr }, { name: live-pipeline }]
+              # [TheHub #62807] `node`: fetch-node's checked binary, or nothing
+              # on a tick with no head.
+              inputs: [{ name: pr }, { name: live-pipeline }, { name: node }]
               # `ran`: rc and the commit judged, from the EXIT trap, for
               # `linux_absent` and `linux-verdict`.
               outputs: [{ name: hub_log }, { name: ran }]
@@ -3765,6 +3849,144 @@ jobs:
                       echo "          (see above): regenerate the SBOM in the same pull request."
                       [ "$DEPLOY_RC" -ne 0 ] || DEPLOY_RC=1
                     fi
+                    # [TheHub #62807] The node suites, on the pull request's own tree. Every
+                    # test file under backend/tests that calls shutil.which("node") runs here
+                    # with node on PATH and REQUIRE_NODE=1, so a node suite that cannot find
+                    # node is a failure, and so is any skip whose reason names node (44 of the
+                    # 65 wrappers predate REQUIRE_NODE and skip on a missing node regardless).
+                    # The BRANCH's tests on the branch's frontend: that is what is under
+                    # review. They run after the deploy gates, as uid 65534 with an empty
+                    # environment (setpriv, as the dependency audit runs), on a copy only root
+                    # can write; the verdict is this shell's, which that code cannot reach.
+                    #
+                    # This task has pytest (the hash-locked one pr_deploy_gates.sh installed
+                    # above) and node, not TheHub's app: --noconftest, as the shape tests run.
+                    # A test that needs the app, a module that is not in backend/ (fastapi,
+                    # sqlalchemy, pydantic) or a fixture from a conftest.py, is reported
+                    # SKIPPED with what it needs, by the small plugin below; `unit` runs it
+                    # after the merge. A module missing from backend/ itself, or a fixture no
+                    # conftest.py defines, is still a failure. Measured on develop 0d1c726b
+                    # in this image (--cpus 2 --memory 2g): 65 files, ~1,180 tests, ~80 s,
+                    # the whole container peaking at ~410 MiB.
+                    # BEGIN node suites (test_thehub_pr_gates_node_suites.py runs this block)
+                    NODE_RC=0
+                    echo "== the node suites, on this pull request's own tree (TheHub #62807) =="
+                    if [ ! -x node/bin/node ]; then
+                      echo "::error::fetch-node handed over no node, so not one node suite could run."
+                      NODE_RC=1
+                    else
+                      NODE_BIN="$PWD/node/bin"
+                      echo "node $("$NODE_BIN/node" --version), REQUIRE_NODE=1"
+                      NODE_SUITES=()
+                      while IFS= read -r f; do NODE_SUITES+=("$f"); done < <(
+                        cd pr/backend && grep -rlE --include='*.py' "which\([\"']node[\"']\)" tests | LC_ALL=C sort)
+                      NODE_AS=()
+                      if [ "${#NODE_SUITES[@]}" -eq 0 ]; then
+                        echo "::error::no test under backend/tests calls shutil.which(\"node\"), so no node suite was found."
+                        NODE_RC=1
+                      elif [ "$(id -u)" = 0 ]; then
+                        if command -v setpriv >/dev/null 2>&1; then
+                          NODE_AS=(setpriv --reuid=65534 --regid=65534 --clear-groups --)
+                        else
+                          echo "::error::no setpriv, so the node suites would run this branch's code as root; refusing."
+                          NODE_RC=1
+                        fi
+                      fi
+                      if [ "$NODE_RC" -eq 0 ]; then
+                        echo "${#NODE_SUITES[@]} test files call node"
+                        # A copy the unprivileged user can read and not write, whatever modes
+                        # the task's volumes have: the tree without .git, node, the plugin.
+                        NODE_HOME="$(mktemp -d)"
+                        chmod 755 "$NODE_HOME"
+                        mkdir "$NODE_HOME/tree" "$NODE_HOME/bin" "$NODE_HOME/plugin" "$NODE_HOME/home"
+                        tar -C pr --exclude=./.git -cf - . | tar -C "$NODE_HOME/tree" -xf -
+                        cp -a "$NODE_BIN/." "$NODE_HOME/bin/"
+                        NODE_BIN="$NODE_HOME/bin"
+                        chmod -R a+rX,go-w "$NODE_HOME/tree" "$NODE_HOME/bin"
+                        chmod 1777 "$NODE_HOME/home"
+                        cat > "$NODE_HOME/plugin/pr_gates_node_suites.py" <<'PLUGIN'
+                    """pr-gates has pytest and node, not TheHub's app. A test that needs the app (a
+                    module that is not in backend/, or a fixture from a conftest.py, which
+                    --noconftest leaves out) is reported as skipped, naming what it needs; the unit
+                    lane runs it after the merge. A module missing from backend/ itself, or a
+                    fixture no conftest.py defines, is still a failure."""
+                    import os
+                    import re
+
+                    import pytest
+                    from _pytest.fixtures import FixtureLookupError
+
+                    _NAMED = re.compile(r"ModuleNotFoundError: No module named '([^']+)'")
+                    _CONFTEST_FIXTURES = None
+
+
+                    def _elsewhere(name):
+                        top = (name or "").split(".")[0]
+                        return bool(top) and not (os.path.isdir(top) or os.path.isfile(top + ".py"))
+
+
+                    def _why(what):
+                        return f"needs {what}, not in pr-gates (the unit lane runs it after the merge)"
+
+
+                    def _conftest_fixture(name):
+                        global _CONFTEST_FIXTURES
+                        if _CONFTEST_FIXTURES is None:
+                            _CONFTEST_FIXTURES = set()
+                            for top, dirs, files in os.walk("tests"):
+                                if "conftest.py" in files:
+                                    with open(os.path.join(top, "conftest.py"), encoding="utf-8", errors="replace") as fh:
+                                        _CONFTEST_FIXTURES.update(re.findall(r"^(?:async )?def (\w+)\(", fh.read(), re.M))
+                        return bool(name) and name in _CONFTEST_FIXTURES
+
+
+                    @pytest.hookimpl(hookwrapper=True)
+                    def pytest_runtest_makereport(item, call):
+                        outcome = yield
+                        rep = outcome.get_result()
+                        exc = call.excinfo
+                        if not rep.failed or exc is None:
+                            return
+                        why = None
+                        if exc.errisinstance(ModuleNotFoundError) and _elsewhere(exc.value.name):
+                            why = _why(exc.value.name.split(".")[0])
+                        elif exc.errisinstance(FixtureLookupError) and _conftest_fixture(exc.value.argname):
+                            why = _why(f"the conftest fixture {exc.value.argname}")
+                        if why:
+                            rep.outcome = "skipped"
+                            rep.longrepr = (str(item.path), item.location[1], "Skipped: " + why)
+
+
+                    @pytest.hookimpl(hookwrapper=True)
+                    def pytest_make_collect_report(collector):
+                        outcome = yield
+                        rep = outcome.get_result()
+                        if rep.failed and isinstance(collector, pytest.Module):
+                            m = _NAMED.search(str(rep.longrepr))
+                            if m and _elsewhere(m.group(1)):
+                                rep.outcome = "skipped"
+                                rep.longrepr = (str(collector.path), None, "Skipped: " + _why(m.group(1).split(".")[0]))
+                    PLUGIN
+                        ( cd "$NODE_HOME/tree/backend" && "${NODE_AS[@]}" env -i PATH="$NODE_BIN:/usr/local/bin:/usr/bin:/bin" \
+                            HOME="$NODE_HOME/home" TMPDIR="$NODE_HOME/home" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+                            PYTHONPATH="$PWD:$NODE_HOME/plugin" REQUIRE_NODE=1 \
+                            timeout -k 30 600 python3 -m pytest --noconftest -p no:cacheprovider -p pr_gates_node_suites \
+                              -q --color=no -o addopts="--tb=short -rfEs" "${NODE_SUITES[@]}" ) \
+                          > "$NODE_HOME/out" 2>&1 || NODE_RC=$?
+                        cat "$NODE_HOME/out"
+                        NODE_SKIPS="$(sed -nE 's/^SKIPPED \[[0-9]+\] [^ ]+ //p' "$NODE_HOME/out" | grep -iw 'node' || true)"
+                        if [ -n "$NODE_SKIPS" ]; then
+                          echo "::error::a node suite skipped for want of node, with node on PATH and REQUIRE_NODE=1:"
+                          printf '%s\n' "$NODE_SKIPS"
+                          [ "$NODE_RC" -ne 0 ] || NODE_RC=1
+                        fi
+                      fi
+                    fi
+                    if [ "$NODE_RC" -ne 0 ]; then
+                      echo "::error::the node suites failed (exit $NODE_RC, see above)."
+                    fi
+                    # END node suites
+                    [ "$NODE_RC" -eq 0 ] || [ "$DEPLOY_RC" -ne 0 ] || DEPLOY_RC=1
                     if [ "$PROCESS_RC" -ne 0 ]; then
                       echo "::error::deploy.sh's process gates refused this pull request (see above)."
                       exit 1
