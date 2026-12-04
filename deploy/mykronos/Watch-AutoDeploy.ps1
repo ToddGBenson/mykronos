@@ -109,6 +109,10 @@ param(
     [string]$StateDir = '',
     [string]$ConcourseUrl = 'http://127.0.0.1:8080',
     [string]$HubUrl = 'http://127.0.0.1:8000',
+    # [TheHub #62803] The job's own scoped Hub credential (hsc_), sent as
+    # X-Hub-Credential. -HubTokenFile is read only when this file is absent:
+    # the rollback path, see Get-HubAuthHeader in AutoDeploy.ps1.
+    [string]$HubCredentialFile = '',
     [string]$HubTokenFile = '',
     [string]$Registry = 'localhost:5000',
     [ValidateRange(10, 600)][int]$DeployTimeoutMin = 90,
@@ -129,6 +133,7 @@ $here = $PSScriptRoot
 . (Join-Path $here 'DeployWatch.ps1')
 
 if (-not $StateDir) { $StateDir = Join-Path $env:LOCALAPPDATA 'mykronos\auto-deploy' }
+if (-not $HubCredentialFile) { $HubCredentialFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.credential' }
 if (-not $HubTokenFile) { $HubTokenFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.token' }
 if (-not $TheHubLockDir) { $TheHubLockDir = Join-Path $env:LOCALAPPDATA 'Temp\thehub-deploy.lock' }
 if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
@@ -146,14 +151,15 @@ function Get-Short([string]$Sha) { if ($Sha -and $Sha.Length -gt 12) { return $S
 function Get-Stamp([DateTime]$At) { return $At.ToString('yyyy-MM-ddTHH:mm:ssZ') }
 
 function Invoke-Hub {
-    # The agent credential in -HubTokenFile, never the admin token. Absent,
+    # [TheHub #62803] The job's scoped credential (X-Hub-Credential), which
+    # reaches the three operations this script calls and nothing else. Absent,
     # the Hub is simply not told; decisions.jsonl is the durable record.
     param([string]$Method, [string]$Path, $Body)
-    if (-not (Test-Path -LiteralPath $HubTokenFile)) { throw "no Hub token at $HubTokenFile" }
-    $token = ([IO.File]::ReadAllText($HubTokenFile)).Trim()
-    if (-not $token) { throw "empty Hub token file $HubTokenFile" }
+    $auth = Get-HubAuthHeader -CredentialFile $HubCredentialFile -LegacyTokenFile $HubTokenFile
+    if ($auth.Warning) { Write-Host "WARN $($auth.Warning)" -ForegroundColor Yellow }
     $a = @{ Method = $Method; Uri = ($HubUrl.TrimEnd('/') + $Path); TimeoutSec = 30
-        Headers = @{ 'X-Hub-Token' = $token } }
+        Headers = @{ $auth.Name = $auth.Value } }
+    $auth = $null
     if ($null -ne $Body) {
         $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 8 -Compress))
         $a.ContentType = 'application/json; charset=utf-8'
