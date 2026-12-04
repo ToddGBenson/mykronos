@@ -94,7 +94,11 @@ resources:
     source: { repository: mcr.microsoft.com/powershell, tag: "7.5-debian-12" }
 
   # PowerShell and git in one prebuilt image, for `guard` and `doc-drift`
-  # (TheHub #62351). Both tasks ran `apt-get install git` on `pwsh` every
+  # (TheHub #62351). Since TheHub #62389 it also runs external-exposure's
+  # `shodan-internetdb` and netassess-freshness's `check-age`, which ran apt
+  # on `pwsh` for the CA bundle and curl that this image already ships.
+  #
+  # guard and doc-drift ran `apt-get install git` on `pwsh` every
   # build, under a 150s deadline, and guard 28-29.1 and doc-drift 29-30.1
   # (2026-11-26 to 11-28) all died there on worker-1 with nothing judged. The
   # mirror was only part of it: in doc-drift 30.1, apt had fetched everything
@@ -130,8 +134,10 @@ resources:
   # `apt-get install git` and an unpinned `pip install checkov` on python:slim
   # every build, inside its 15m budget: personal-soc/iac #21 and #23 spent
   # that whole budget installing and were killed with no scan, and #22 died in
-  # apt. This image already carries checkov, git, curl and pip, so the lane
-  # runs no apt and installs no scanner.
+  # apt. This image already carries checkov, git and pip, so the lane
+  # runs no apt and installs no scanner. (No curl: measured in the pinned
+  # digest, 2026-12-03.) Since TheHub #62389 the network lanes' upload hooks
+  # run on it too, for the same reason: git and python with no apt.
   #
   # The same repository and tag mykronos.yml and thehub.yml run their `iac`
   # lanes on, so the estate scans IaC with one checkov version and the worker
@@ -241,7 +247,8 @@ anchors:
   # squatted `::1` (#57609, #59968). The recorded eventual shape is baking
   # curl/jq/git into the task images so that no lane runs apt at all; that is
   # a separate change and explicitly not this one. `guard` and `doc-drift`
-  # moved first, onto `pwsh-git` (TheHub #62351), so they run no apt at all.
+  # moved first, onto `pwsh-git` (TheHub #62351), so they run no apt at all;
+  # external-exposure and netassess-freshness followed (TheHub #62389).
 
   # -- PS-12: retry the fetch, never the verdict ---------------------------
   #
@@ -2791,22 +2798,29 @@ jobs:
     # a private job answers /jobs/<name> fine and returns 401 only on
     # /builds/<id>/events. So this costs the platform nothing; it reads
     # status, not logs (mykronos-concourse-is-readable-without-fly).
+    #
+    # TheHub #62389: nothing here runs apt. #20 (and netassess-freshness #23)
+    # died at 01:35Z on 2026-12-03 inside a 150s apt deadline on worker-1,
+    # where dpkg, not the mirror, is the slow part (the #62351 measurement).
+    # The verdict task runs on `pwsh-git`, which already carries pwsh and the
+    # CA bundle; the upload hook runs on `checkov`, which already carries
+    # python and git. Both are pinned by digest above.
     plan:
       - get: weekly
         attempts: *retry_fetch
         trigger: true
       - get: source
         attempts: *retry_fetch
-      - get: pwsh
+      - get: pwsh-git
         attempts: *retry_fetch
-      - get: python
+      - get: checkov
         attempts: *retry_fetch
       # PS-2: the upload below talks to Mykronos.
       - *preflight
       - task: shodan-internetdb
         # PS-7. 15m from 4 observed run(s): median 95s, slowest 207s.
         timeout: 15m
-        image: pwsh
+        image: pwsh-git
         config:
           platform: linux
           inputs: [{ name: source }]
@@ -2817,27 +2831,8 @@ jobs:
               - -ec
               - |
                 set -uo pipefail
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "2";\n' > /etc/apt/apt.conf.d/99timeouts
-                timeout --kill-after=10s 150s sh -c 'apt-get update -qq && apt-get install -y -qq ca-certificates >/dev/null' \
-                  || { apt_rc=$?
-                    if [ "$apt_rc" -eq 124 ] || [ "$apt_rc" -eq 137 ]; then
-                      reason="INFRASTRUCTURE, NOT A VERDICT: apt did not finish inside its 150s deadline (exit ${apt_rc}), so this task stopped before anything was judged. Re-run the job once the network is back."
-                      echo "::error:: ${reason}" >&2
-                      wrote_infra=0
-                      for dir in infra ../infra; do
-                        if [ -d "$dir" ]; then printf '%s\n' "$reason" > "$dir/reason"; wrote_infra=1; break; fi
-                      done
-                      if [ "$wrote_infra" -eq 0 ]; then
-                        echo "::error:: this task declares no infra output, so the check reports failure, not cancelled. Nothing was judged either way." >&2
-                      fi
-                      exit 75
-                    fi
-                    echo "::error:: apt failed (exit ${apt_rc}) before this task reached anything to judge." >&2
-                    exit 1; }
+                # TheHub #62389: no apt. It installed ca-certificates, which
+                # this image already ships (.NET validates TLS against it).
 
                 # TheHub #60852 (option C). This lane used to print "Ports are
                 # visible from the internet" and exit 0 -- build #10 showed 7547
@@ -2916,19 +2911,23 @@ jobs:
         # scan -> exit 0, because the task above already judged that run.
         ensure:
           task: upload-network-findings
-          # PS-7. An apt install of git, a pip install of the uploader and one
-          # upload: the secrets lane does the same last two in under 3m.
+          # PS-7. A pip install of the uploader and one upload: the secrets
+          # lane does the same two in under 3m.
           #
           # [TheHub #61842] The worst case before the upload, with the network
           # black-holed: up to 130s of container creation (the slowest
-          # measured, builds 1333-1341; this clock includes it) + apt 150s +
-          # the uploader install 240s, each deadline plus its 10s KILL grace,
-          # = 540s, inside these 600s. In a full blackhole the install fails
-          # first and the upload is never reached. The upload itself retries
-          # each request at a 60s HTTP timeout; a network that dies in the
-          # middle of it is still ended by this cap, red, as before.
+          # measured, builds 1333-1341; this clock includes it) + the uploader
+          # install 240s and its 10s KILL grace = 380s, inside these 600s
+          # (540s while this hook still ran apt; TheHub #62389 took that out).
+          # In a full blackhole the install fails first and the upload is
+          # never reached. The upload itself retries each request at a 60s
+          # HTTP timeout; a network that dies in the middle of it is still
+          # ended by this cap, red, as before.
           timeout: 10m
-          image: python
+          # TheHub #62389: `checkov`, not `python`, so that pip can fetch the
+          # uploader over git with no apt install of git first. The `iac`
+          # lane installs the uploader on this same image, the same way.
+          image: checkov
           params:
             MYKRONOS_INSTALL_UPLOADER: *install_uploader
             MYKRONOS_URL: ((mykronos-url))
@@ -2963,36 +2962,18 @@ jobs:
                     echo "NO MYKRONOS TOKEN - the verdict above stands, but nothing was filed."
                     exit 0
                   fi
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  # [TheHub #61842] netassess-freshness #19 hit this hook's
-                  # timeout inside the apt/pip install, before the uploader sent
-                  # a byte. apt (120s) and pip (15s x 5 retries) have default
-                  # deadlines, but they are per request and too long for a
-                  # lane, and the git clone pip runs has none. Measured against
-                  # a live WAN blackhole on 2026-11-18, apt alone took 354s even
-                  # with the stall deadlines below. So each install also runs
-                  # under a hard `timeout`, and an outage fails inside the
-                  # budget and names itself.
-                  printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "2";\n' > /etc/apt/apt.conf.d/99timeouts
-                  timeout --kill-after=10s 150s sh -c 'apt-get update -qq && apt-get install -y -qq git >/dev/null' \
-                    || { apt_rc=$?
-                      if [ "$apt_rc" -eq 124 ] || [ "$apt_rc" -eq 137 ]; then
-                        reason="INFRASTRUCTURE, NOT A VERDICT: apt did not finish inside its 150s deadline (exit ${apt_rc}), so this task stopped before anything was judged. Re-run the job once the network is back."
-                        echo "::error:: ${reason}" >&2
-                        wrote_infra=0
-                        for dir in infra ../infra; do
-                          if [ -d "$dir" ]; then printf '%s\n' "$reason" > "$dir/reason"; wrote_infra=1; break; fi
-                        done
-                        if [ "$wrote_infra" -eq 0 ]; then
-                          echo "::error:: this task declares no infra output, so the check reports failure, not cancelled. Nothing was judged either way." >&2
-                        fi
-                        exit 75
-                      fi
-                      echo "::error:: apt failed (exit ${apt_rc}) before this task reached anything to judge." >&2
-                      exit 1; }
+                  # TheHub #62389: no apt. This image already carries git, which
+                  # is all the apt step installed. The uploader still comes from
+                  # pip at ((mykronos-ref)), into a venv of its own as in `iac`,
+                  # so its dependencies never touch checkov's. That install is
+                  # bounded: the stall deadlines below, three attempts (the
+                  # `install_uploader` anchor) and a hard 240s `timeout` over
+                  # all of it. [TheHub #61842] pip and git have no lane-sized
+                  # deadline of their own; netassess-freshness #19 spent this
+                  # hook's whole cap in the install before the uploader sent a
+                  # byte.
+                  python -m venv /tmp/uploader
+                  export PATH="/tmp/uploader/bin:$PATH"
                   export PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=2 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
                   if timeout --kill-after=10s 240s bash -ec '
                     bash -c "$MYKRONOS_INSTALL_UPLOADER"
@@ -3512,23 +3493,28 @@ jobs:
     # a private job answers /jobs/<name> fine and returns 401 only on
     # /builds/<id>/events. So this costs the platform nothing; it reads
     # status, not logs (mykronos-concourse-is-readable-without-fly).
+    #
+    # TheHub #62389: nothing here runs apt, for the reason on
+    # external-exposure (#23 died in the same 150s apt deadline at 01:35Z on
+    # 2026-12-03). check-age is bash, curl and coreutils, all already in
+    # `pwsh-git`; the upload hook runs on `checkov`, as external-exposure's.
     plan:
       - get: weekly
         attempts: *retry_fetch
         trigger: true
-      - get: pwsh
+      - get: pwsh-git
         attempts: *retry_fetch
       # For the upload hook: the commit it files against, and its image.
       - get: source
         attempts: *retry_fetch
-      - get: python
+      - get: checkov
         attempts: *retry_fetch
       # PS-2: the upload below talks to Mykronos.
       - *preflight
       - task: check-age
         # PS-7. 15m from 4 observed run(s): median 95s, slowest 228s.
         timeout: 15m
-        image: pwsh
+        image: pwsh-git
         params:
           MINIO_ENDPOINT: ((minio-endpoint))
           # Pinned and verified where it is fetched (PS-8). dl.min.io now
@@ -3549,32 +3535,14 @@ jobs:
               - -ec
               - |
                 set -uo pipefail
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
+                # TheHub #62389: no apt. It installed curl, which this image
+                # already ships.
+                #
                 # [TheHub #61842] Every network call in this task has a
                 # deadline well inside its 15m cap. Unbounded, a stalled
                 # download or an unreachable store holds the step until
                 # Concourse kills it, and the task never writes the result
                 # that says why it could not finish.
-                printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "2";\n' > /etc/apt/apt.conf.d/99timeouts
-                timeout --kill-after=10s 150s sh -c 'apt-get update -qq && apt-get install -y -qq curl >/dev/null' \
-                  || { apt_rc=$?
-                    if [ "$apt_rc" -eq 124 ] || [ "$apt_rc" -eq 137 ]; then
-                      reason="INFRASTRUCTURE, NOT A VERDICT: apt did not finish inside its 150s deadline (exit ${apt_rc}), so this task stopped before anything was judged. Re-run the job once the network is back."
-                      echo "::error:: ${reason}" >&2
-                      wrote_infra=0
-                      for dir in infra ../infra; do
-                        if [ -d "$dir" ]; then printf '%s\n' "$reason" > "$dir/reason"; wrote_infra=1; break; fi
-                      done
-                      if [ "$wrote_infra" -eq 0 ]; then
-                        echo "::error:: this task declares no infra output, so the check reports failure, not cancelled. Nothing was judged either way." >&2
-                      fi
-                      exit 75
-                    fi
-                    echo "::error:: apt failed (exit ${apt_rc}) before this task reached anything to judge." >&2
-                    exit 1; }
                 # dl.min.io returns 410 Gone: MinIO archived the open-source
                 # client and stopped serving it, so `curl -f` fails and this
                 # task dies before it starts. Pinned GitHub release instead,
@@ -3647,19 +3615,23 @@ jobs:
         # scan -> exit 0, because the task above already judged that run.
         ensure:
           task: upload-network-findings
-          # PS-7. An apt install of git, a pip install of the uploader and one
-          # upload: the secrets lane does the same last two in under 3m.
+          # PS-7. A pip install of the uploader and one upload: the secrets
+          # lane does the same two in under 3m.
           #
           # [TheHub #61842] The worst case before the upload, with the network
           # black-holed: up to 130s of container creation (the slowest
-          # measured, builds 1333-1341; this clock includes it) + apt 150s +
-          # the uploader install 240s, each deadline plus its 10s KILL grace,
-          # = 540s, inside these 600s. In a full blackhole the install fails
-          # first and the upload is never reached. The upload itself retries
-          # each request at a 60s HTTP timeout; a network that dies in the
-          # middle of it is still ended by this cap, red, as before.
+          # measured, builds 1333-1341; this clock includes it) + the uploader
+          # install 240s and its 10s KILL grace = 380s, inside these 600s
+          # (540s while this hook still ran apt; TheHub #62389 took that out).
+          # In a full blackhole the install fails first and the upload is
+          # never reached. The upload itself retries each request at a 60s
+          # HTTP timeout; a network that dies in the middle of it is still
+          # ended by this cap, red, as before.
           timeout: 10m
-          image: python
+          # TheHub #62389: `checkov`, not `python`, so that pip can fetch the
+          # uploader over git with no apt install of git first. The `iac`
+          # lane installs the uploader on this same image, the same way.
+          image: checkov
           params:
             MYKRONOS_INSTALL_UPLOADER: *install_uploader
             MYKRONOS_URL: ((mykronos-url))
@@ -3694,36 +3666,18 @@ jobs:
                     echo "NO MYKRONOS TOKEN - the verdict above stands, but nothing was filed."
                     exit 0
                   fi
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  # [TheHub #61842] netassess-freshness #19 hit this hook's
-                  # timeout inside the apt/pip install, before the uploader sent
-                  # a byte. apt (120s) and pip (15s x 5 retries) have default
-                  # deadlines, but they are per request and too long for a
-                  # lane, and the git clone pip runs has none. Measured against
-                  # a live WAN blackhole on 2026-11-18, apt alone took 354s even
-                  # with the stall deadlines below. So each install also runs
-                  # under a hard `timeout`, and an outage fails inside the
-                  # budget and names itself.
-                  printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "2";\n' > /etc/apt/apt.conf.d/99timeouts
-                  timeout --kill-after=10s 150s sh -c 'apt-get update -qq && apt-get install -y -qq git >/dev/null' \
-                    || { apt_rc=$?
-                      if [ "$apt_rc" -eq 124 ] || [ "$apt_rc" -eq 137 ]; then
-                        reason="INFRASTRUCTURE, NOT A VERDICT: apt did not finish inside its 150s deadline (exit ${apt_rc}), so this task stopped before anything was judged. Re-run the job once the network is back."
-                        echo "::error:: ${reason}" >&2
-                        wrote_infra=0
-                        for dir in infra ../infra; do
-                          if [ -d "$dir" ]; then printf '%s\n' "$reason" > "$dir/reason"; wrote_infra=1; break; fi
-                        done
-                        if [ "$wrote_infra" -eq 0 ]; then
-                          echo "::error:: this task declares no infra output, so the check reports failure, not cancelled. Nothing was judged either way." >&2
-                        fi
-                        exit 75
-                      fi
-                      echo "::error:: apt failed (exit ${apt_rc}) before this task reached anything to judge." >&2
-                      exit 1; }
+                  # TheHub #62389: no apt. This image already carries git, which
+                  # is all the apt step installed. The uploader still comes from
+                  # pip at ((mykronos-ref)), into a venv of its own as in `iac`,
+                  # so its dependencies never touch checkov's. That install is
+                  # bounded: the stall deadlines below, three attempts (the
+                  # `install_uploader` anchor) and a hard 240s `timeout` over
+                  # all of it. [TheHub #61842] pip and git have no lane-sized
+                  # deadline of their own; netassess-freshness #19 spent this
+                  # hook's whole cap in the install before the uploader sent a
+                  # byte.
+                  python -m venv /tmp/uploader
+                  export PATH="/tmp/uploader/bin:$PATH"
                   export PIP_DEFAULT_TIMEOUT=30 PIP_RETRIES=2 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
                   if timeout --kill-after=10s 240s bash -ec '
                     bash -c "$MYKRONOS_INSTALL_UPLOADER"
