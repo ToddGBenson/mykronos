@@ -214,8 +214,8 @@ anchors:
   # backend/tests/test_ci_tools_image.py holds the pins to one value.
   ci_tools: &ci_tools
     type: registry-image
-    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261202, insecure: true }
-    version: { digest: "sha256:67c01566b6a2838ae71e8df2cd89a43fb4fc9da23e263513dd8c64c525bd28a9" }
+    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261203, insecure: true }
+    version: { digest: "sha256:fe0a34c0927100adcfc457fb3bcb96997f43f06b2db6ebf5b04b9ce1ac78a766" }
 
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
   #

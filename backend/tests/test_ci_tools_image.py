@@ -217,6 +217,45 @@ def test_the_dockerfile_bakes_the_tools_and_the_estate_reader_at_the_pipelines_r
     assert re.search(rf"(?m)^ARG MYKRONOS_REF={re.escape(str(ref))}$", text)
 
 
+def _instructions(text: str) -> list[str]:
+    """The Dockerfile's instructions, comments dropped and continuations joined."""
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    joined = re.sub(r"\\\n", " ", "\n".join(lines))
+    return [i.strip() for i in re.split(r"\n(?=\S)", joined) if i.strip()]
+
+
+def test_the_image_ships_without_pip() -> None:
+    """oracle-gate 299 on cf0df860: 5 of the 84 introduced HIGHs were pip's
+    vendored copies (pip/_vendor/vendor.txt): setuptools 70.3.0, msgpack
+    1.1.2, urllib3 2.7.0. pip 26.3 still vendors setuptools 70.3.0, so the
+    image drops pip after its last install, and the build proves it gone."""
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    script = " ".join(i for i in _instructions(text) if i.startswith("RUN "))
+    last_install = max(m.end() for m in re.finditer(r"\bpip3?\s+install\b", script))
+    uninstall = re.search(r"python3?\s+-m\s+pip\s+uninstall\s+(?:--yes|-y)\s+pip\b", script)
+    assert uninstall, "the image keeps pip, and with it pip's vendored setuptools/msgpack/urllib3"
+    assert uninstall.start() > last_install, "pip is removed before an install that needs it"
+    assert re.search(r"!\s*python3?\s+-m\s+pip\s+--version", script[uninstall.end():]), (
+        "the build does not prove pip is gone"
+    )
+
+
+@pytest.mark.parametrize("pipeline", sorted(PLUMBING))
+def test_no_task_on_the_tools_image_calls_pip(pipeline: str) -> None:
+    """The image has no pip, so no task that runs on it, plumbing or not,
+    may call it."""
+    pip = re.compile(r"(?<![\w.-])pip3?(?![\w-])")
+    def on_tools_image(task: dict[str, Any]) -> bool:
+        res = (task.get("config") or {}).get("image_resource") or {}
+        return bool(res.get("source", {}).get("repository") == REPOSITORY)
+
+    offenders = sorted(
+        {f"{job}/{t['task']}" for job, t in _tasks(pipeline)
+         if on_tools_image(t) and pip.search(_script(t))}
+    )
+    assert not offenders, f"{pipeline}: pip on the pip-less tools image: {offenders}"
+
+
 @pytest.mark.parametrize(("pipeline", "name"), sorted(FLOOR_MINUTES))
 def test_no_plumbing_cap_is_lowered(pipeline: str, name: str) -> None:
     """AC7."""
