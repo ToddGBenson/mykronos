@@ -77,7 +77,9 @@ INSTALL_FORMS: dict[str, re.Pattern[str]] = {
     "apk": re.compile(r"\bapk\s+(?:-\S+\s+)*add\b"),
     "pip": re.compile(r"\b(?:pip3?|python3?\s+-m\s+pip|uv\s+pip)\s+install\b"),
     "uploader": re.compile(r"\$\{?MYKRONOS_INSTALL_UPLOADER\b"),
-    "Install-Module": re.compile(r"\b(?:Install-Module|Install-PSResource|Install-Package)\b", re.I),
+    "Install-Module": re.compile(
+        r"\b(?:Install-Module|Install-PSResource|Install-Package)\b", re.I
+    ),
     "dotnet tool": re.compile(r"\bdotnet\s+tool\s+(?:install|update|restore)\b"),
 }
 
@@ -190,7 +192,11 @@ def test_the_scope_is_every_job_but_slice_1s() -> None:
 @pytest.mark.parametrize(
     "line,form",
     [
-        ("timeout --kill-after=10s 150s sh -c 'apt-get update -qq && apt-get install -y -qq git'", "apt"),
+        (
+            "timeout --kill-after=10s 150s sh -c "
+            "'apt-get update -qq && apt-get install -y -qq git'",
+            "apt",
+        ),
         ("apt install -y curl", "apt"),
         ("dpkg -i ./tool.deb", "dpkg"),
         ("apk add --no-cache git", "apk"),
@@ -240,7 +246,8 @@ def test_every_kept_install_is_still_there() -> None:
     cannot outlive their reason."""
     for (job, name), forms in KEPT.items():
         found = set(_installs(_code(_task(job, name))))
-        assert forms <= found, f"{job}/{name} no longer runs {sorted(forms - found)}; drop it from KEPT"
+        gone = sorted(forms - found)
+        assert not gone, f"{job}/{name} no longer runs {gone}; drop it from KEPT"
 
 
 @pytest.mark.parametrize(
@@ -298,8 +305,8 @@ def test_the_ci_tools_pin_is_the_one_mykronos_and_thehub_use() -> None:
     resource = _resource("ci-tools")
     assert resource is not None, "personal-soc has no `ci-tools` resource"
     theirs = yaml.safe_load(MYKRONOS_PIPELINE.read_text(encoding="utf-8"))["anchors"]["ci_tools"]
-    assert resource["source"] == theirs["source"], "repository, tag or insecure differ from mykronos.yml"
-    assert resource["version"] == theirs["version"], "the digest differs from mykronos.yml's ci_tools"
+    assert resource["source"] == theirs["source"], "repository, tag or insecure differ"
+    assert resource["version"] == theirs["version"], "the digest differs from ci_tools"
 
 
 def test_no_job_in_scope_fetches_an_image_it_no_longer_uses() -> None:
