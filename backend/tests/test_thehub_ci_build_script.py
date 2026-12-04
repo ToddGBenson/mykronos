@@ -35,12 +35,22 @@ pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 DOCKER_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_LOG/docker"
+# Git Bash rewrites a /path argument of a native Windows program (docker)
+# unless MSYS_NO_PATHCONV=1, so each call records what it would have had.
+printf '%s MSYS_NO_PATHCONV=%s\n' "$1" "${MSYS_NO_PATHCONV-unset}" >> "$STUB_LOG/docker-env"
 case "$1" in
   build)
     ctx="${@: -1}"
     cp "$ctx/requirements.txt" "$STUB_LOG/seen-requirements.txt" ;;
   run) printf '%s\n' "$STUB_IMAGE_SHA" ;;
-  inspect) printf '%s\n' "localhost:5000/mykronos/thehub-ci@$STUB_DIGEST" ;;
+  inspect)
+    # RepoDigests in the order docker lists them; `index ... 0` gets only the first.
+    {
+      if [ -n "${STUB_OTHER_DIGEST:-}" ]; then
+        printf '%s\n' "localhost:5000/elsewhere/thehub-ci@$STUB_OTHER_DIGEST"
+      fi
+      printf '%s\n' "localhost:5000/mykronos/thehub-ci@$STUB_DIGEST"
+    } | case "$*" in *"index .RepoDigests 0"*) head -n 1 ;; *) cat ;; esac ;;
 esac
 """
 
@@ -75,7 +85,8 @@ def _thehub(tmp_path: Path, committed: bytes = DEVELOP) -> tuple[Path, str]:
 
 
 def _run(tmp_path: Path, repo: Path, *, clock: str = "12:00", image_sha: str | None = None,
-         extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+         extra: tuple[str, ...] = (), env_extra: dict[str, str] | None = None,
+         ) -> subprocess.CompletedProcess[str]:
     log = tmp_path / "log"
     log.mkdir(exist_ok=True)
     bin_dir = tmp_path / "bin"
@@ -85,6 +96,8 @@ def _run(tmp_path: Path, repo: Path, *, clock: str = "12:00", image_sha: str | N
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", STUB_LOG=str(log),
                STUB_DIGEST=DIGEST, THEHUB_CI_BUILD_CLOCK=clock,
                STUB_IMAGE_SHA=image_sha or hashlib.sha256(DEVELOP).hexdigest())
+    env.pop("MSYS_NO_PATHCONV", None)
+    env.update(env_extra or {})
     return subprocess.run(["bash", str(SCRIPT), "--thehub", str(repo), "--no-fetch", *extra],
                           env=env, capture_output=True, text=True, timeout=60)
 
@@ -155,6 +168,69 @@ def test_an_image_that_does_not_carry_the_hash_is_not_pushed(tmp_path: Path) -> 
     r = _run(tmp_path, repo, image_sha="e" * 64)
     assert r.returncode != 0
     assert not any(ln.startswith("push ") for ln in _log(tmp_path, "docker").splitlines())
+
+
+def test_only_the_container_path_docker_run_skips_git_bash_path_conversion(
+    tmp_path: Path,
+) -> None:
+    # Review BL1: on the Concourse host docker is a native Windows program, so
+    # Git Bash rewrites `cat /opt/thehub-ci/...` into C:/Program Files/Git/opt/...
+    # and the check fails after the whole build. The build's -f and context
+    # are host paths and NEED the conversion, so only the run skips it.
+    repo, _ = _thehub(tmp_path)
+    assert _run(tmp_path, repo).returncode == 0
+    calls = dict(ln.split(" ", 1) for ln in _log(tmp_path, "docker-env").splitlines())
+    assert calls["run"] == "MSYS_NO_PATHCONV=1"
+    assert calls["build"] == "MSYS_NO_PATHCONV=unset"
+    (run_line,) = [ln for ln in SCRIPT.read_text(encoding="utf-8").splitlines()
+                   if "/opt/thehub-ci/" in ln and "docker" in ln]
+    assert "MSYS_NO_PATHCONV=1 docker run" in run_line
+
+
+def test_the_cr_checks_read_binary_so_git_bash_grep_sees_a_cr() -> None:
+    # Review N-a: Git Bash's grep strips CRs in text mode, so `grep -q $'\r'`
+    # never matches there; -U reads the bytes as they are.
+    lines = [ln for ln in SCRIPT.read_text(encoding="utf-8").splitlines()
+             if "grep" in ln and "$'\\r'" in ln]
+    assert len(lines) == 2 and all("grep -qU " in ln for ln in lines), lines
+
+
+def test_the_blob_check_hashes_the_bytes_unfiltered_under_autocrlf(tmp_path: Path) -> None:
+    # Review N-b: with core.autocrlf=true, a plain hash-object hashes a CRLF
+    # copy as the LF blob, so the byte-for-byte check passed what it should
+    # refuse. A git that hands back CRLF bytes must fail that check.
+    repo, _ = _thehub(tmp_path)
+    _git(repo, "config", "core.autocrlf", "true")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    real_git = shutil.which("git")
+    (bin_dir / "git").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$3" = cat-file ]; then\n'
+        f'  "{real_git}" "$@" | sed \'s/$/\\r/\'\n'
+        "else\n"
+        f'  exec "{real_git}" "$@"\n'
+        "fi\n")
+    (bin_dir / "git").chmod(0o755)
+    r = _run(tmp_path, repo)
+    assert r.returncode != 0 and "byte for byte" in r.stderr, r.stderr
+    assert _log(tmp_path, "docker") == ""
+
+
+def test_the_pinned_digest_is_this_repositorys_not_the_first_listed(tmp_path: Path) -> None:
+    # Review N-d: `index .RepoDigests 0` took whichever digest came first.
+    repo, _ = _thehub(tmp_path)
+    other = "sha256:" + "a" * 64
+    r = _run(tmp_path, repo, env_extra={"STUB_OTHER_DIGEST": other})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"THEHUB_CI_DIGEST: \"{DIGEST}\"" in r.stdout
+    assert other not in r.stdout
+
+
+def test_the_header_asks_for_free_docker_vm_memory_first() -> None:
+    # Review N-c: --exclusive --no-container skips the lock's memory reading.
+    head = SCRIPT.read_text(encoding="utf-8").split("set -euo pipefail", 1)[0]
+    assert "4 GB" in head
 
 
 def test_the_script_names_no_private_path() -> None:

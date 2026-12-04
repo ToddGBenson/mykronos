@@ -9,15 +9,23 @@
 # What it guards against:
 #   * The working tree. That checkout has core.autocrlf, so its
 #     requirements.txt is CRLF and hashes as nothing develop ever had; the
-#     pin would read stale every night. The file is origin/develop's blob,
-#     checked byte for byte against the blob id, and refused if it has a CR.
+#     pin would read stale every night. The file is origin/develop's blob
+#     (git cat-file), its bytes hashed unfiltered (hash-object --no-filters)
+#     against the blob id. A blob that itself holds a CR is refused, and so
+#     is a CR in this checkout's Dockerfile or test-constraints.txt; nothing
+#     else is checked for CRs.
 #   * The 02:40-04:15Z backup window: refused inside it.
 #   * The host: the build runs under TheHub's own docker-test lock,
 #     --exclusive (it is uncapped, ~2.3 GB and ~5 minutes). The lock is the
 #     one in the TheHub checkout it is given; this script names no path.
 #   * --provenance=false, so the registry gets one image manifest, the digest
 #     Concourse pulls by, not an index with an attestation beside it.
-#   * The image is checked for the hash before it is pushed.
+#   * The image is checked for the hash before it is pushed. That check
+#     names a path inside the container, so it runs with MSYS_NO_PATHCONV=1:
+#     Git Bash would otherwise rewrite /opt/... into a Windows path.
+#
+# Before running it, check the Docker VM has at least 4 GB of memory free:
+# --exclusive with --no-container skips the lock's own memory reading.
 #
 # The tag and repository are thehub.yml's `thehub_ci` anchor; the base is
 # the Dockerfile's pinned BASE_IMAGE default. A refresh edits those first.
@@ -61,13 +69,13 @@ BLOB="$(git -C "$THEHUB" rev-parse --verify "$DEVELOP:backend/requirements.txt")
 CTX="$(mktemp -d)"
 trap 'rm -rf "$CTX"' EXIT
 git -C "$THEHUB" cat-file blob "$BLOB" > "$CTX/requirements.txt"
-[ "$(git -C "$THEHUB" hash-object "$CTX/requirements.txt")" = "$BLOB" ] \
+[ "$(git -C "$THEHUB" hash-object --no-filters "$CTX/requirements.txt")" = "$BLOB" ] \
   || die "requirements.txt is not byte for byte develop's blob $BLOB"
-if grep -q $'\r' "$CTX/requirements.txt"; then
+if grep -qU $'\r' "$CTX/requirements.txt"; then
   die "develop's requirements.txt blob has CR line endings; fix it in TheHub first"
 fi
 for f in Dockerfile test-constraints.txt; do
-  if grep -q $'\r' "$HERE/$f"; then
+  if grep -qU $'\r' "$HERE/$f"; then
     die "$f in this checkout has CR line endings; check it out again (.gitattributes keeps it LF)"
   fi
   cp "$HERE/$f" "$CTX/$f"
@@ -81,7 +89,8 @@ set -euo pipefail
 docker build --provenance=false \
   --build-arg BASE_IMAGE="$BASE" --build-arg APT_REFRESH="${TAG##*-p}" \
   -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX"
-GOT="$(docker run --rm --network none "$IMAGE" cat /opt/thehub-ci/requirements.sha256)"
+# Only this line: the build's -f and context paths above NEED the conversion.
+GOT="$(MSYS_NO_PATHCONV=1 docker run --rm --network none "$IMAGE" cat /opt/thehub-ci/requirements.sha256)"
 if [ "$GOT" != "$SHA256" ]; then
   echo "build.sh: the image carries requirements sha256 ${GOT:-nothing}, not $SHA256; not pushed" >&2
   exit 1
@@ -95,9 +104,11 @@ if [ "$PUSH" = 0 ]; then
   echo "thehub-ci: built $IMAGE and not pushed (--no-push); nothing to pin."
   exit 0
 fi
-REF="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+# The digest for this repository: an image can carry several RepoDigests.
+REF="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" \
+  | grep -F "${IMAGE%:*}@" | head -n 1 || true)"
 DIGEST="${REF##*@}"
-[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "no pushed digest for $IMAGE (got '$REF')"
+[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "no pushed digest for ${IMAGE%:*} on $IMAGE (got '$REF')"
 cat <<PIN
 thehub-ci pushed. Pin these, and nothing else, in one pin-only commit:
   deploy/concourse/pipelines/thehub.yml (anchor thehub_ci):
