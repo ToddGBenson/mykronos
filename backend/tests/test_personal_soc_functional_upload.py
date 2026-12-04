@@ -133,7 +133,9 @@ def test_a_missing_report_is_not_skipped_as_if_nothing_happened() -> None:
 def test_a_failing_report_is_written_before_anything_runs() -> None:
     script = _script(_task())
     marker_at = script.index("cat > results/functional.xml")
-    for later in ("apt-get", "pwsh -NonInteractive"):
+    # TheHub #62389: no apt any more; the first thing that can fail is the
+    # check that the image carries git and pwsh.
+    for later in ("command -v", "pwsh -NonInteractive"):
         assert marker_at < script.index(later), f"the placeholder is written after `{later}`"
 
     result = normalize(_marker().encode(), _context())
