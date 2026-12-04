@@ -95,7 +95,9 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # thehub 60 -> 63 (TheHub #62673): unit's pwsh download, once in
 # `pytest-on-linux` and twice in its alias `pytest` on this host (the walker
 # reaches it under on_error and on_failure, as for #62325 above).
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 63, "personal-soc": 6}
+# personal-soc 9 since TheHub #62389: the gitleaks download (secrets) and
+# the bundle's zip writer and lister (package) replaced curl, zip and unzip.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 63, "personal-soc": 9}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:

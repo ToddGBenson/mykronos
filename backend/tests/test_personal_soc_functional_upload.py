@@ -106,8 +106,10 @@ def test_the_result_is_uploaded_as_functional_junit() -> None:
 
 def test_the_uploader_has_its_image_and_the_job_probes_mykronos_first() -> None:
     plan = _job()["plan"]
-    assert any(step.get("get") == "python" for step in plan), "the upload runs in `python`"
-    assert _hook()["image"] == "python"
+    # `checkov` since TheHub #62389: it carries git and pip, so the upload
+    # installs no package before the uploader.
+    assert any(step.get("get") == "checkov" for step in plan), "the upload runs in `checkov`"
+    assert _hook()["image"] == "checkov"
     assert any(step.get("task") == "preflight" for step in plan), "PS-2"
 
 
