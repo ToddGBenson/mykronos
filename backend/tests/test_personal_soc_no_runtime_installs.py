@@ -32,7 +32,12 @@ of an apt call is not an apt call.
 
 from __future__ import annotations
 
+import http.server
 import re
+import socket
+import subprocess
+import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -70,12 +75,17 @@ HOOKS = ("on_success", "on_failure", "on_error", "on_abort", "ensure")
 
 #: Each form a run-time install takes in this estate's pipelines. A form is
 #: matched anywhere on a code line, so `timeout 150s sh -c 'apt-get install'`
-#: is caught as well as a bare `apt-get install`.
+#: is caught as well as a bare `apt-get install`. Options may stand between the
+#: tool and its verb, and an option may take a value (`apt-get -o Key=value
+#: install`, `pip --no-cache-dir install`).
+_OPTS = r"(?:-\S+\s+(?:[^-\s]\S*\s+)?)*?"
 INSTALL_FORMS: dict[str, re.Pattern[str]] = {
-    "apt": re.compile(r"\b(?:apt-get|apt|aptitude)\s+(?:-\S+\s+)*(?:update|install|upgrade)\b"),
+    "apt": re.compile(
+        rf"\b(?:apt-get|apt|aptitude)\s+{_OPTS}(?:update|install|upgrade)\b"
+    ),
     "dpkg": re.compile(r"\bdpkg\s+(?:-\S+\s+)*(?:-i|--install)\b"),
-    "apk": re.compile(r"\bapk\s+(?:-\S+\s+)*add\b"),
-    "pip": re.compile(r"\b(?:pip3?|python3?\s+-m\s+pip|uv\s+pip)\s+install\b"),
+    "apk": re.compile(rf"\bapk\s+{_OPTS}add\b"),
+    "pip": re.compile(rf"\b(?:pip3?|python3?\s+-m\s+pip|uv\s+pip)\s+{_OPTS}install\b"),
     "uploader": re.compile(r"\$\{?MYKRONOS_INSTALL_UPLOADER\b"),
     "Install-Module": re.compile(
         r"\b(?:Install-Module|Install-PSResource|Install-Package)\b", re.I
@@ -203,6 +213,13 @@ def test_the_scope_is_every_job_but_slice_1s() -> None:
         ('pip install --quiet "$spec" && exit 0', "pip"),
         ("python3 -m pip install checkov", "pip"),
         ("uv pip install requests", "pip"),
+        # Options between the tool and its verb, including one that takes a
+        # value (review of #1267, F3).
+        ("apt-get -o Acquire::ForceIPv4=true install -y git", "apt"),
+        ("apt-get -o Dpkg::Use-Pty=0 -qq update", "apt"),
+        ("pip --no-cache-dir install requests", "pip"),
+        ("python -m pip --quiet install checkov", "pip"),
+        ("python3 -m pip --disable-pip-version-check -q install x", "pip"),
         ('bash -c "$MYKRONOS_INSTALL_UPLOADER"', "uploader"),
         ("Install-Module PSScriptAnalyzer -Scope CurrentUser -Force", "Install-Module"),
         ("Install-PSResource Pester", "Install-Module"),
@@ -220,6 +237,9 @@ def test_the_detector_catches_each_install_form(line: str, form: str) -> None:
         "git config --global --add safe.directory \"$PWD\"",
         "curl -sSfL --connect-timeout 20 -o /tmp/gitleaks.tar.gz https://example.invalid/x",
         "pwsh -NonInteractive -NoProfile -File source/skills/x.ps1",
+        "pip --version",
+        "python -m pip --quiet list",
+        "apt-get -o Debug::NoLocking=1 --help",
     ],
 )
 def test_the_detector_ignores_lines_that_install_nothing(line: str) -> None:
@@ -330,3 +350,107 @@ def test_no_job_in_scope_fetches_an_image_it_no_longer_uses() -> None:
             if resource and resource["type"] == "registry-image" and name not in used:
                 idle.append(f"{job['name']}: get {name}")
     assert not idle, "image fetched but no task runs on it:\n" + "\n".join(idle)
+
+
+def _gitleaks_fetch() -> str:
+    """The inline python that fetches the pinned gitleaks release."""
+    script = str(_task("secrets", "gitleaks")["config"]["run"]["args"][1])
+    start = script.index("python3 -c '\n") + len("python3 -c '\n")
+    end = script.index("\n' https://github.com/gitleaks/", start)
+    return script[start:end]
+
+
+class _TruncatedThenWhole(http.server.BaseHTTPRequestHandler):
+    """First request: a chunked body cut off mid-stream, which urllib reports
+    as http.client.IncompleteRead (an HTTPException, not an OSError). Every
+    later request: the whole body."""
+
+    protocol_version = "HTTP/1.1"
+    body = b"the pinned gitleaks bytes"
+    served = 0
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server's name
+        type(self).served += 1
+        self.send_response(200)
+        if type(self).served == 1:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"5\r\nthe p\r\n")
+            self.close_connection = True
+            return
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        self.wfile.write(self.body)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+def test_the_gitleaks_fetch_retries_a_truncated_download(tmp_path: Path) -> None:
+    """A download cut off mid-body raises IncompleteRead, which is not an
+    OSError, so the fetch must catch it to retry it (review of #1267, F4)."""
+    _TruncatedThenWhole.served = 0
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncatedThenWhole)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        dest = tmp_path / "gitleaks.tar.gz"
+        url = f"http://127.0.0.1:{server.server_address[1]}/gitleaks.tar.gz"
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _gitleaks_fetch(), url, str(dest)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert proc.returncode == 0, proc.stderr
+    assert "attempt 1 of 3 failed" in proc.stderr
+    assert dest.read_bytes() == _TruncatedThenWhole.body
+    assert _TruncatedThenWhole.served == 2
+
+
+def test_the_gitleaks_fetch_still_fails_closed(tmp_path: Path) -> None:
+    """Nothing listening: every attempt fails, and the fetch exits non-zero,
+    so `sha256sum -c` and the scan never run on a missing file."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            _gitleaks_fetch(),
+            f"http://127.0.0.1:{port}/x",
+            str(tmp_path / "x"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "attempt 3 of 3 failed" in proc.stderr
+
+
+def _unpack_ps1() -> str:
+    script = str(_task("netassess-ingest", "verify-and-diff")["config"]["run"]["args"][1])
+    start = script.index("cat > /tmp/unpack.ps1 <<'PS'\n")
+    return script[start : script.index("\nPS\n", start)]
+
+
+def test_unpack_compares_paths_ordinally() -> None:
+    """`String.StartsWith(string)` is culture-sensitive. Under ICU a zero-width
+    joiner is ignorable, so `/w/T<U+200D>/x` "starts with" `/w/T/`, and an
+    entry named `../T<U+200D>/x` passed the traversal guard into a sibling
+    directory (review of #1267, F1). Every path comparison in unpack.ps1
+    names the ordinal comparison."""
+    ps = _unpack_ps1()
+    calls = re.findall(r"\.(StartsWith|EndsWith)\(((?:[^()]|\([^()]*\))*)\)", ps)
+    assert calls, "unpack.ps1 has no StartsWith/EndsWith; the guard moved"
+    for method, args in calls:
+        assert args.rstrip().endswith("[System.StringComparison]::Ordinal"), (
+            f".{method}({args}) is culture-sensitive"
+        )

@@ -922,9 +922,11 @@ jobs:
                 for tool in git python3 pip sha256sum tar; do command -v "$tool" >/dev/null || { echo "::error:: the checkov image carries no ${tool}; nothing was scanned." >&2; exit 1; }; done
                 # The image has no curl, so python fetches the pinned release.
                 # Bounded as curl was: a 20s socket timeout, three attempts,
-                # and a hard deadline over all of them.
+                # and a hard deadline over all of them. A body cut off
+                # mid-download raises http.client.IncompleteRead, which is no
+                # OSError, so both are retried; the last failure still exits 1.
                 timeout --kill-after=10s 200s python3 -c '
-                import sys, time, urllib.request
+                import http.client, sys, time, urllib.request
                 url, dest = sys.argv[1], sys.argv[2]
                 for attempt in (1, 2, 3):
                     try:
@@ -932,7 +934,7 @@ jobs:
                             while chunk := r.read(1 << 16):
                                 f.write(chunk)
                         sys.exit(0)
-                    except OSError as e:
+                    except (OSError, http.client.HTTPException) as e:
                         print(f"gitleaks download: attempt {attempt} of 3 failed: {e}", file=sys.stderr)
                         if attempt < 3:
                             time.sleep(5)
@@ -3114,8 +3116,14 @@ jobs:
                 # that contract with .NET's zip reader. It does what unzip did
                 # with a Windows archive: a backslash in an entry's name is a
                 # directory separator, and the archive is extracted with exit 1
-                # as the warning. An entry that would land outside the target is
-                # refused (exit 3), where unzip would have stripped the `../`.
+                # as the warning. .NET on Linux does not rewrite the backslash in
+                # an entry's FullName (measured on this image's pwsh 7.6 for
+                # archives marked as made on Windows and on Unix), so that
+                # branch is live, not dead code. An entry that would land
+                # outside the target is refused (exit 3), where unzip would
+                # have stripped the `../`. The containment test is ordinal: a
+                # culture-aware StartsWith ignores a zero-width joiner, which
+                # let `../T<U+200D>/x` into a sibling of the target.
                 cat > /tmp/unpack.ps1 <<'PS'
                 param([string]$Archive, [string]$Target)
                 $ErrorActionPreference = 'Stop'
@@ -3129,11 +3137,11 @@ jobs:
                     $name = $entry.FullName
                     if ($name.Contains('\')) { $name = $name.Replace('\', '/'); $warned = $true }
                     $dest = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($root, $name))
-                    if (-not ($dest + $sep).StartsWith($root + $sep)) {
+                    if (-not ($dest + $sep).StartsWith($root + $sep, [System.StringComparison]::Ordinal)) {
                       Write-Host "::error:: entry '$($entry.FullName)' in $Archive leaves the target directory; refusing the archive."
                       exit 3
                     }
-                    if ($name.EndsWith('/')) { [void][System.IO.Directory]::CreateDirectory($dest); continue }
+                    if ($name.EndsWith('/', [System.StringComparison]::Ordinal)) { [void][System.IO.Directory]::CreateDirectory($dest); continue }
                     [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($dest))
                     [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
                   }
