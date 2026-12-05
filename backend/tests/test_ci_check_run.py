@@ -797,7 +797,8 @@ class TestDetailIsMasked:
         token = issue_token(client, REPO)
         secret = "ghp_" + "m" * 36
 
-        assert _end(client, token, detail=f"tests/test_a.py::test_one[x_{secret}]").status_code == 200
+        detail = f"tests/test_a.py::test_one[x_{secret}]"
+        assert _end(client, token, detail=detail).status_code == 200
 
         (run,) = _runs(github)
         with client.app.state.db.session() as session:  # type: ignore[attr-defined]
@@ -943,7 +944,7 @@ class TestWhatTheCheckSaysAboutTheDetail:
         description = CheckRunReport.model_fields["detail"].description or ""
 
         assert "other invisible characters" not in description
-        assert "not every character that draws as blank" in description
+        assert "not every character that draws as blank" in description.lower()
 
     @pytest.mark.parametrize("char", ["\u3164", "\u00a0", "\u2003", "\u2800"])
     def test_a_character_that_draws_as_blank_but_is_not_refused_is_accepted(

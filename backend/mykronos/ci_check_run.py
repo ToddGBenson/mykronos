@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,7 +51,7 @@ from mykronos.db.models import CiCheckRun
 from mykronos.github import GitHubClient
 from mykronos.github.client import GitHubError
 from mykronos.logsafe import scrub
-from mykronos.schemas import CHECK_RUN_DETAIL_MAX_BACKTICK_RUN, utcnow
+from mykronos.schemas import CHECK_RUN_DETAIL_MAX_BACKTICK_RUN, longest_backtick_run, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +81,13 @@ class Posted:
     outcome: str
 
 
-#: Says where the platform's words end and the pipeline's begin.
-DETAIL_LABEL = "The pipeline sent this with its report. It is shown as sent:"
+#: Says where the platform's words end and the pipeline's begin, and what the
+#: platform did to the pipeline's words: it masks credential-shaped values and
+#: folds CRLF to newlines, and shows the rest as sent (TheHub #62782 N2).
+DETAIL_LABEL = (
+    "The pipeline sent this with its report. Credential-shaped values are masked "
+    "and CRLF line ends are folded to newlines; the rest is shown as sent:"
+)
 
 
 def fenced(text: str) -> str:
@@ -102,9 +106,9 @@ def fenced(text: str) -> str:
     with `ValueError`, and the fence is never longer than 33. The schema
     refuses such a detail first; this holds without it, because this function
     is public. It refuses rather than alter the text, because the label above
-    the block tells the reader it is shown as sent.
+    the block tells the reader the rest is shown as sent.
     """
-    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    longest = longest_backtick_run(text)
     if longest > CHECK_RUN_DETAIL_MAX_BACKTICK_RUN:
         raise ValueError(
             f"text has a run of {longest} backticks; at most "
@@ -187,6 +191,10 @@ async def report(
     # `[redacted]` can be longer than what it replaces (`token=x` becomes
     # `token=[redacted]`), so the stored text can grow, by at most 17 bytes
     # per 8 sent: 8704 bytes, far inside GitHub's 65535-character summary.
+    #
+    # This runs on the event loop, not in a thread (TheHub #62782): a regex
+    # match holds the GIL, so a thread would stall the loop just the same. The
+    # shapes are linear in the text instead, and a test holds them to it.
     if detail is not None:
         detail = mask_credentials(detail)
     name = check_name_for(repo_full_name)

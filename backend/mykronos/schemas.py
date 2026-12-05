@@ -1044,8 +1044,16 @@ def _refused_character(value: str) -> tuple[str, str] | None:
     return None
 
 
-def _longest_backtick_run(value: str) -> int:
-    return max((len(run) for run in re.findall(r"`+", value)), default=0)
+_BACKTICK_RUN = re.compile(r"`+")
+
+
+def longest_backtick_run(value: str) -> int:
+    """The length of the longest run of backticks in `value`, 0 if none.
+
+    The one definition: the schema bounds a `detail` with it and
+    `ci_check_run.fenced` sizes its fence with it (TheHub #62782 N4).
+    """
+    return max((len(run) for run in _BACKTICK_RUN.findall(value)), default=0)
 
 
 class CheckRunReport(BaseModel):
@@ -1082,9 +1090,13 @@ class CheckRunReport(BaseModel):
             "per line, only with phase `end`. At most 4096 bytes of UTF-8 as sent, "
             "CRLF counted as one newline. Refused with a 422 that names the code "
             "point or the limit: control characters other than newline and tab, "
-            "format characters (bidi controls, zero-width and other invisible "
-            "characters), private-use and unassigned code points, U+2028 and "
-            "U+2029, and a run of more than 32 backticks. Values shaped like "
+            "Unicode format characters (the bidi controls, zero-width space and "
+            "joiners, the byte order mark, the soft hyphen and the rest of "
+            "category Cf), lone surrogates, private-use and unassigned code points, "
+            "U+2028 and U+2029, and a run of more than 32 backticks. Not every "
+            "character that draws as blank is refused: letters and symbols that "
+            "render empty, such as U+3164, and non-ASCII spaces are text and are "
+            "accepted. Values shaped like "
             "credentials are masked before it is stored or shown. It is shown "
             "after the platform's verdict, in a code block that GitHub's renderer "
             "cannot close, so no heading, link, image, mention or HTML in it is "
@@ -1121,7 +1133,7 @@ class CheckRunReport(BaseModel):
                 f"detail carries U+{ord(char):04X}, {kind}; only visible characters, "
                 "spaces, newline and tab are accepted."
             )
-        longest = _longest_backtick_run(value)
+        longest = longest_backtick_run(value)
         if longest > CHECK_RUN_DETAIL_MAX_BACKTICK_RUN:
             raise ValueError(
                 f"detail has a run of {longest} backticks; at most "
