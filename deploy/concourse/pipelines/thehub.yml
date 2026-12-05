@@ -5490,6 +5490,12 @@ jobs:
                   echo "kaniko: $DOCKERFILE copies the root of the frontend stage, which kaniko cannot save (TheHub #61640)" >&2
                   exit 1
                 fi
+                # [TheHub #62896] --compressed-caching=false, as publish-frontend
+                # has had since TheHub #61246: kaniko otherwise holds each layer
+                # compressed in memory, and #280, #285 and #299 were SIGKILLed
+                # (137) at "Taking snapshot of full filesystem" on a worker
+                # capped at 3 GiB with no swap. It costs build time, not
+                # correctness.
                 /kaniko/executor \
                   --context source/backend \
                   --dockerfile "$DOCKERFILE" \
@@ -5498,7 +5504,8 @@ jobs:
                   --destination "${REGISTRY}/thehub:${SHA}" \
                   --digest-file meta/digest \
                   --insecure --skip-tls-verify \
-                  --single-snapshot
+                  --single-snapshot \
+                  --compressed-caching=false
                 # The digest container-tiers' verdict will name (#62421), printed
                 # as the one line TheHub's risk_gate.py digest-verdict reads:
                 # `pushed <ref>/thehub:<sha> at sha256:<64 hex>`.
@@ -9785,6 +9792,9 @@ jobs:
                       name=$(printf '%s' "$candidate" | sed 's/[^A-Za-z0-9._-]/_/g')
                       echo "Building $candidate from $context"
                       # $args is a deliberate word list of --build-arg=K=V flags.
+                      # [TheHub #62896] --compressed-caching=false, as in
+                      # publish-frontend (TheHub #61246): kaniko otherwise holds
+                      # each layer compressed in memory while it snapshots.
                       /kaniko/executor \
                         --context "source/$context" \
                         --dockerfile "source/$context/Dockerfile" \
@@ -9793,6 +9803,7 @@ jobs:
                         --no-push \
                         --tar-path "images/$name.tar" \
                         --single-snapshot \
+                        --compressed-caching=false \
                         --cleanup \
                         --ignore-path=/busybox
                     done < refresh/plan.tsv

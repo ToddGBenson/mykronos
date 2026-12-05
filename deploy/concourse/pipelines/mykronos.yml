@@ -4510,6 +4510,10 @@ jobs:
                   name=$(printf '%s' "$candidate" | sed 's/[^A-Za-z0-9._-]/_/g')
                   echo "Building $candidate from $context"
                   # $args is a deliberate word list of --build-arg=K=V flags.
+                  # [TheHub #62896] --compressed-caching=false, as in
+                  # publish-frontend (TheHub #61246): kaniko otherwise holds each
+                  # layer compressed in memory, and #45 was SIGKILLed (137) at
+                  # "Taking snapshot of full filesystem" on a 3 GiB worker.
                   /kaniko/executor \
                     --context "source/$context" \
                     --dockerfile "source/$context/Dockerfile" \
@@ -4518,6 +4522,7 @@ jobs:
                     --no-push \
                     --tar-path "images/$name.tar" \
                     --single-snapshot \
+                    --compressed-caching=false \
                     --cleanup \
                     --ignore-path=/busybox
                 done < refresh/plan.tsv
