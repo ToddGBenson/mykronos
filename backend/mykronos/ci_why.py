@@ -83,18 +83,42 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 #: Shapes a credential takes in this estate's output. Masked, not dropped, so
 #: a reader sees that something was there.
+#:
+#: The prefixed token shapes have no `\b` in front (TheHub #62782). `\b` holds
+#: only between a word character and a non-word one, and `_` is a word
+#: character, so `x_ghp_...` or `id7ghp_...` was not a boundary and the token
+#: was shown. Each prefix is distinctive enough to mask wherever it appears;
+#: the cost is that a longer word that happens to contain one is masked too,
+#: the safe direction for a mask.
+#:
+#: The last shape, a secret-looking name followed by `=` or `:` and a value,
+#: is written so that no input makes it backtrack through a long word. Its
+#: first form was `\b([A-Za-z0-9_]*(?:token|...)[A-Za-z0-9_]*)` then the
+#: separator: on `token` repeated 819 times (4095 bytes, the largest check-run
+#: `detail`) it tried the keyword at every repeat and ran each one's suffix to
+#: the end of the word, about 74 ms. The regex engine holds the GIL for the
+#: whole match, so that stalled the event loop however it was called.
+#:
+#: Here a lookahead scans the word once for a keyword, and the name is then
+#: taken possessively (`*+`): once the whole word is consumed nothing
+#: backtracks into it, which loses no match, because a shorter name would be
+#: followed by a word character, never by the separator. `api-key` is the one
+#: keyword that spans two words (a hyphen is not a word character), so it has
+#: its own branch. What it masks is the same as before; the test file holds
+#: the earlier pattern and compares the two.
 _SECRET_SHAPES = (
-    re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}"),
-    re.compile(r"\bmka_[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"\bhvs\.[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{8,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}"),
+    re.compile(r"mka_[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"hvs\.[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}\b"),
+    re.compile(r"xox[abprs]-[A-Za-z0-9\-]{8,}"),
+    re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
     re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}"),
     re.compile(r"(?i)://[^/\s:@]+:[^/\s@]+@"),
     re.compile(
-        r"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key)[A-Za-z0-9_]*)"
+        r"(?i)\b((?=[A-Za-z0-9_]*?(?:token|secret|password|passwd|api_?key))[A-Za-z0-9_]*+"
+        r"|[A-Za-z0-9_]*?api-key[A-Za-z0-9_]*+)"
         r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
     ),
 )
@@ -122,6 +146,10 @@ def mask_credentials(text: str) -> str:
     budget elsewhere: a check run's `detail` (TheHub #62721). It only removes
     characters and adds `[redacted]`, ` `, `://` and `@`, so it never adds a
     control character or a backtick.
+
+    Linear in the length of `text` (TheHub #62782): it is called on the event
+    loop with text a pull request wrote, and a regex match cannot be
+    interrupted, so no input may make a shape backtrack. See `_SECRET_SHAPES`.
     """
     for shape in _SECRET_SHAPES:
         text = shape.sub(_mask, text)
