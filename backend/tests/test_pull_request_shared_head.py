@@ -624,11 +624,10 @@ def _listings(github) -> int:
 
 
 class TestThePassPastTheCap:
-    """Past the cap the pass cannot see who shares a head. A sharer in the
-    unlisted tail (the newest) left an approval that was already green
-    green, when its own delivery was lost: deliveries are lost on every
-    backend restart. Nobody is ruled out, so every green approval of the
-    repository is held."""
+    """Past the cap the pass cannot see who shares a head. With a sharer in
+    the unlisted tail (the newest) and its own webhook delivery lost, an
+    approval that was already green stayed green. Nobody is ruled out, so
+    every green approval of the repository is held."""
 
     def test_an_approval_already_green_is_held_when_its_sharer_is_past_the_cap(
         self, client, admin_auth, github, monkeypatch
