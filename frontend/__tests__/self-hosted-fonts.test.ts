@@ -44,7 +44,7 @@ const SHA256: Record<string, string> = {
   "IBMPlexMono-Regular-Latin1.woff2": "e8993d946649b9d01abb1ed06d574b19d8ea3e66b5c3948602db335c44c18e56",
   "IBMPlexMono-Medium-Latin1.woff2": "41201b658a328b9d00368215c2f1102770f80b15952ab82631e4006255e6365d",
   "IBMPlexMono-SemiBold-Latin1.woff2": "b7acd05041ab65f3b7039e218ddd893065e11a07e85ea85019473152a51b6b7d",
-  "OFL-1.1-LICENSE.txt": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da",
+  "OFL-1.1-LICENSE.txt": "37784b44044a4ffd9256702b7c0982c37e5c8887ba90c6dca0479aea93dc898d",
 };
 
 describe("no build-time font fetch", () => {
@@ -86,12 +86,18 @@ describe("the vendored faces", () => {
   it("every vendored file is present and is the file that was pinned", () => {
     for (const [file, sha] of Object.entries(SHA256)) {
       expect(existsSync(`${FONTS}${file}`), file).toBe(true);
-      expect(createHash("sha256").update(readFileSync(`${FONTS}${file}`)).digest("hex"), file).toBe(sha);
+      // The licence is text and a checkout may give it back with either line
+      // ending (IBM ships CRLF, the repo stores LF), so it is hashed as LF.
+      const bytes = readFileSync(`${FONTS}${file}`);
+      const hashed = file.endsWith(".txt")
+        ? Buffer.from(bytes.toString("utf8").replace(/\r\n/g, "\n"))
+        : bytes;
+      expect(createHash("sha256").update(hashed).digest("hex"), file).toBe(sha);
     }
   });
 
   it("carries nothing but what it pins, and names the licence", () => {
-    const present = readdirSync(FONTS).filter((f) => f !== "README.md");
+    const present = readdirSync(FONTS).filter((f) => f !== "README.md" && !f.startsWith("."));
     expect(present.sort()).toEqual(Object.keys(SHA256).sort());
     expect(readFileSync(`${FONTS}OFL-1.1-LICENSE.txt`, "utf8")).toContain("SIL Open Font License, Version 1.1");
   });

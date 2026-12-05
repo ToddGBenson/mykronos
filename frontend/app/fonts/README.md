@@ -37,7 +37,7 @@ bdb53f2af84b15e0a742428f5e199dacc3e6fd60776f0aebd9f700e2c97c960f  IBMPlexSans-Re
 e8993d946649b9d01abb1ed06d574b19d8ea3e66b5c3948602db335c44c18e56  IBMPlexMono-Regular-Latin1.woff2
 41201b658a328b9d00368215c2f1102770f80b15952ab82631e4006255e6365d  IBMPlexMono-Medium-Latin1.woff2
 b7acd05041ab65f3b7039e218ddd893065e11a07e85ea85019473152a51b6b7d  IBMPlexMono-SemiBold-Latin1.woff2
-7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da  OFL-1.1-LICENSE.txt
+37784b44044a4ffd9256702b7c0982c37e5c8887ba90c6dca0479aea93dc898d  OFL-1.1-LICENSE.txt   (LF form; as IBM ships it, CRLF: 7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da)
 ```
 
 `__tests__/self-hosted-fonts.test.ts` checks these hashes and that the folder
