@@ -77,6 +77,7 @@ METHOD_PERMISSIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "update_pull_request": (("pull_requests", "write"),),
     "get_pull_request": (("pull_requests", "read"),),
     "list_open_pull_requests": (("pull_requests", "read"),),
+    "list_all_open_pull_requests": (("pull_requests", "read"),),
     "pull_request_files": (("pull_requests", "read"),),
     "compare": (("contents", "read"),),
     "list_commits": (("contents", "read"),),
@@ -315,6 +316,19 @@ class PullRequest:
     labels: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class OpenPullRequests:
+    """Every open pull request GitHub listed, and whether that was all of them.
+
+    `complete` is False when the listing stopped at its page cap with the
+    last page full: GitHub has not said there are no more, so a caller asking
+    "is there another at this head?" has no answer (TheHub #62869).
+    """
+
+    pulls: list[PullRequest]
+    complete: bool
+
+
 @dataclass
 class PullRequestFile:
     """One file a pull request changes, as GitHub's `/pulls/{n}/files` lists it.
@@ -425,6 +439,26 @@ def _label_names(item: dict[str, Any]) -> tuple[str, ...]:
         str(label.get("name") or "")
         for label in item.get("labels") or []
         if isinstance(label, dict) and label.get("name")
+    )
+
+
+def _listed_pull_request(item: dict[str, Any]) -> PullRequest:
+    """One item of `GET /pulls`, which carries no `changed_files`."""
+    return PullRequest(
+        number=int(item["number"]),
+        url=str(item["html_url"]),
+        head_branch=(item.get("head") or {}).get("ref", ""),
+        state=str(item.get("state", "open")),
+        merged=bool(item.get("merged_at")),
+        draft=bool(item.get("draft", False)),
+        title=str(item.get("title", "")),
+        created_at=_parse_time(item.get("created_at")),
+        changed_files=None,
+        head_sha=str((item.get("head") or {}).get("sha", "")),
+        base_branch=str((item.get("base") or {}).get("ref", "")),
+        body=str(item.get("body") or ""),
+        author=str((item.get("user") or {}).get("login") or ""),
+        labels=_label_names(item),
     )
 
 
@@ -550,6 +584,21 @@ class GitHubClient(Protocol):
         nothing for a repository with fifteen open. A security platform that
         cannot see the changes people are actually proposing is looking at the
         wrong half of the repository.
+        """
+        ...
+
+    async def list_all_open_pull_requests(
+        self, repo_full_name: str, *, max_pages: int = 10
+    ) -> OpenPullRequests:
+        """Every open pull request, page after page, oldest first, up to
+        `max_pages` pages of a hundred (TheHub #62869).
+
+        For a question one page cannot answer: whether any other open pull
+        request shares a head. A repository with at most a hundred open costs
+        the one call `list_open_pull_requests` does. Oldest first, so a pull
+        request opened while the pages are read lands after them rather than
+        pushing one already listed onto a page already read. Past the cap the
+        result says it is not complete; errors propagate.
         """
         ...
 
@@ -1121,6 +1170,18 @@ class FakeGitHubClient:
             for pr in self._repo(repo_full_name).pull_requests
             if pr.state == "open" and not pr.merged
         ][:limit]
+
+    async def list_all_open_pull_requests(
+        self, repo_full_name: str, *, max_pages: int = 10
+    ) -> OpenPullRequests:
+        self.calls.append(("list_all_open_pull_requests", repo_full_name))
+        pulls = [
+            pr
+            for pr in self._repo(repo_full_name).pull_requests
+            if pr.state == "open" and not pr.merged
+        ]
+        cap = 100 * max_pages
+        return OpenPullRequests(pulls[:cap], complete=len(pulls) < cap)
 
     async def get_pull_request(
         self, repo_full_name: str, number: int
@@ -1986,25 +2047,31 @@ class RestGitHubClient:
             },
         )
         items = payload if isinstance(payload, list) else []
-        return [
-            PullRequest(
-                number=int(item["number"]),
-                url=str(item["html_url"]),
-                head_branch=(item.get("head") or {}).get("ref", ""),
-                state=str(item.get("state", "open")),
-                merged=bool(item.get("merged_at")),
-                draft=bool(item.get("draft", False)),
-                title=str(item.get("title", "")),
-                created_at=_parse_time(item.get("created_at")),
-                changed_files=None,
-                head_sha=str((item.get("head") or {}).get("sha", "")),
-                base_branch=str((item.get("base") or {}).get("ref", "")),
-                body=str(item.get("body") or ""),
-                author=str((item.get("user") or {}).get("login") or ""),
-                labels=_label_names(item),
+        return [_listed_pull_request(item) for item in items[:limit]]
+
+    async def list_all_open_pull_requests(
+        self, repo_full_name: str, *, max_pages: int = 10
+    ) -> OpenPullRequests:
+        listed: dict[int, PullRequest] = {}
+        for page in range(1, max_pages + 1):
+            payload = await self._json(
+                "GET",
+                f"/repos/{repo_full_name}/pulls",
+                params={
+                    "state": "open",
+                    "sort": "created",
+                    "direction": "asc",
+                    "per_page": 100,
+                    "page": page,
+                },
             )
-            for item in items[:limit]
-        ]
+            items = payload if isinstance(payload, list) else []
+            for item in items:
+                pr = _listed_pull_request(item)
+                listed[pr.number] = pr
+            if len(items) < 100:
+                return OpenPullRequests(list(listed.values()), complete=True)
+        return OpenPullRequests(list(listed.values()), complete=False)
 
     async def pull_request_files(
         self, repo_full_name: str, number: int

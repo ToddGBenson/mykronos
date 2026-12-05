@@ -224,6 +224,7 @@ class TestAnApprovalAtASharedHead:
 
         with monkeypatch.context() as patched:
             patched.setattr(github, "list_open_pull_requests", down)
+            patched.setattr(github, "list_all_open_pull_requests", down)
             assert _decide(client, admin_auth, body).json()["state"] == "approved"
             assert _latest(github)["conclusion"] is None
 
