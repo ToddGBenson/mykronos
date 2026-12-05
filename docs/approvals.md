@@ -91,6 +91,17 @@ Edits that don't change the base do nothing, and a replayed delivery finds
 nothing left to do. If that read fails, the delivery still gets a 200 and the
 next pass catches the retarget.
 
+It also covers one pull request (TheHub #62711). GitHub keeps the check run on
+the commit, so every pull request whose head is that commit reads it, whatever
+branch it merges into. An approval is posted as success only while every other
+open pull request at the same head, drafts included, holds an approval of its
+own there. Otherwise the check is held in progress, titled with the pull
+request that has none, and the approval's stamp is recorded as `held`. It
+turns green once that pull request is approved or closed. The pass checks every
+open head, and a signed `pull_request` delivery for `opened`, `reopened` or
+`synchronize` checks that pull request's head at once. If GitHub can't list the
+open pull requests, no success is posted and the job asks again.
+
 The check's summary names the requesting and approving principals. That is
 the record an audit cites, because every GitHub action reads as one shared
 account.

@@ -441,6 +441,40 @@ async def handle_pull_request_edited(payload: dict[str, Any], state: Any) -> dic
     return result
 
 
+async def handle_pull_request_head(payload: dict[str, Any], state: Any) -> dict[str, Any]:
+    """`pull_request.opened`, `reopened`, `synchronize` - a head another pull
+    request's approval may already be green on (TheHub #62711).
+
+    The `independent-review` check is the commit's, so a pull request opened
+    at a head approved for another reads that approval. `on_head` holds the
+    check until this one has an approval of its own. Same posture as
+    `handle_pull_request_edited`: the payload is a trigger, a failure is
+    logged and answered 200, and the `pull-request-stamps` pass retries.
+    """
+    action = str(payload.get("action") or "")
+    repo = str((payload.get("repository") or {}).get("full_name") or "")
+    number = int((payload.get("pull_request") or {}).get("number") or 0)
+    if not repo or not number:
+        return {"ignored": f"pull_request.{action} without a pull request"}
+
+    from mykronos.approvals import pull_requests
+    from mykronos.approvals.policy import cached_policy
+
+    result: dict[str, Any] = {"handled": f"pull_request.{action}", "held": []}
+    try:
+        policy = cached_policy(state.settings.approval_policy_path)
+        result |= await pull_requests.on_head(
+            state.db, policy, state.github_factory, repo, number
+        )
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        logger.warning(
+            "Could not check who shares the head of %s#%s; the next pass will: %s",
+            repo, number, exc,
+        )
+        result["error"] = type(exc).__name__
+    return result
+
+
 HANDLERS = {
     "installation": handle_installation,
     "installation_repositories": handle_installation_repositories,
@@ -451,6 +485,9 @@ HANDLERS = {
 #: `event.action` deliveries whose handler awaits GitHub; the rest are sync.
 ASYNC_HANDLERS = {
     "pull_request.edited": handle_pull_request_edited,
+    "pull_request.opened": handle_pull_request_head,
+    "pull_request.reopened": handle_pull_request_head,
+    "pull_request.synchronize": handle_pull_request_head,
 }
 
 
