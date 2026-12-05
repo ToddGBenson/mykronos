@@ -598,7 +598,8 @@ class GitHubClient(Protocol):
         the one call `list_open_pull_requests` does. Oldest first, so a pull
         request opened while the pages are read lands after them rather than
         pushing one already listed onto a page already read. Past the cap the
-        result says it is not complete; errors propagate.
+        result says it is not complete; errors propagate, and a page that is
+        not a list raises `GitHubError` rather than ending the listing.
         """
         ...
 
@@ -2065,11 +2066,18 @@ class RestGitHubClient:
                     "page": page,
                 },
             )
-            items = payload if isinstance(payload, list) else []
-            for item in items:
+            if not isinstance(payload, list):
+                # Only a short page says there are no more. An object, or an
+                # empty body (`_json` reads it as {}), says nothing: read as
+                # the end, it would call a partial listing complete.
+                raise GitHubError(
+                    f"GET /repos/{repo_full_name}/pulls page {page} returned "
+                    f"{type(payload).__name__}, not a list of pull requests"
+                )
+            for item in payload:
                 pr = _listed_pull_request(item)
                 listed[pr.number] = pr
-            if len(items) < 100:
+            if len(payload) < 100:
                 return OpenPullRequests(list(listed.values()), complete=True)
         return OpenPullRequests(list(listed.values()), complete=False)
 

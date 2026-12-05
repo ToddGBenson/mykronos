@@ -63,7 +63,7 @@ from mykronos.db.models import (
     RepoOnboarding,
 )
 from mykronos.github import GitHubClient, GitHubError, PullRequest
-from mykronos.github.client import Comparison
+from mykronos.github.client import Comparison, OpenPullRequests
 from mykronos.github.factory import GitHubClientFactory
 from mykronos.schemas import utcnow
 
@@ -431,9 +431,25 @@ def _approved_at(db: Any, sha: str) -> dict[str, str]:
 
 
 #: How many pages of a hundred open pull requests the sharer lookup reads
-#: before it stops and calls the answer incomplete (TheHub #62869). A
-#: repository with more open than this has every approval held, not green.
+#: before it stops and calls the answer incomplete (TheHub #62869). When
+#: every page read is full, nobody is ruled out, so a repository with at
+#: least this many hundred open has its approvals held, not green: a
+#: decision posts held (`publish`), and the pass holds every approval whose
+#: check shows green (`_hold_shared_heads`), its webhook delivered or not.
+#: Once fewer are open, the job posts green again each approval requested
+#: within its window (`publish_due`); an older one stays held (TheHub 62870).
 OPEN_PULL_REQUEST_PAGES = 10
+
+#: Why the sharer lookup could not rule out another pull request at a head:
+#: every page it read was full (`CAPPED`), or GitHub's listing raised and only
+#: the pull request the caller already knew of counted (`UNLISTED`).
+CAPPED = "capped"
+UNLISTED = "unlisted"
+
+
+def _listing_cap() -> int:
+    """How many open pull requests the sharer lookup reads at most."""
+    return 100 * OPEN_PULL_REQUEST_PAGES
 
 
 async def _unapproved_sharers(
@@ -444,10 +460,12 @@ async def _unapproved_sharers(
     number: int,
     *,
     known: int | None = None,
-) -> tuple[list[int], bool] | None:
+    listing: OpenPullRequests | None = None,
+) -> tuple[list[int], str | None] | None:
     """The open pull requests other than `number` whose head is `sha` and
-    that hold no approval of their own at it, and whether GitHub listed every
-    open pull request; None when it did not answer and nothing is known.
+    that hold no approval of their own at it, and why another is not ruled
+    out (`CAPPED`, `UNLISTED`), None when the listing was complete; None
+    altogether when GitHub did not answer and nothing is known.
 
     The check run is the commit's, not the pull request's: branch protection
     reads the newest `independent-review` on the head commit, whatever base
@@ -459,52 +477,74 @@ async def _unapproved_sharers(
     them was missed and the check stayed green. `known` is a pull request the
     caller has just read from GitHub open at `sha`: it counts whatever the
     listing says, since a listing can lag a pull request opened a moment ago,
-    or fail.
+    or fail. `listing` is one the caller has just read (the pass's), used
+    instead of reading the repository again for each approval.
     """
-    github = client_for(db, github_factory, repo)
-    if github is None:
-        return [], True
     others = {known} if known is not None and known != number else set()
-    complete = False
-    try:
-        listed = await github.list_all_open_pull_requests(
-            repo, max_pages=OPEN_PULL_REQUEST_PAGES
-        )
-    except Exception as exc:  # noqa: BLE001 - not answered is not "nobody shares it"
-        logger.warning("Could not list who shares %s@%s: %s", repo, sha, exc)
-        if not others:
-            return None
-    else:
-        complete = listed.complete
-        if not complete:
-            logger.warning(
-                "%s has more than %d pages of open pull requests; whether another "
-                "shares %s is not known",
-                repo, OPEN_PULL_REQUEST_PAGES, sha,
+    gap: str | None = UNLISTED
+    if listing is None:
+        github = client_for(db, github_factory, repo)
+        if github is None:
+            return [], None
+        try:
+            listing = await github.list_all_open_pull_requests(
+                repo, max_pages=OPEN_PULL_REQUEST_PAGES
             )
-        others |= {p.number for p in listed.pulls if p.head_sha == sha and p.number != number}
+        except Exception as exc:  # noqa: BLE001 - not answered is not "nobody shares it"
+            logger.warning("Could not list who shares %s@%s: %s", repo, sha, exc)
+            if not others:
+                return None
+        else:
+            if not listing.complete:
+                logger.warning(
+                    "%s has at least %d open pull requests, as many as the sharer "
+                    "lookup reads; whether another shares %s is not known",
+                    repo, _listing_cap(), sha,
+                )
+    if listing is not None:
+        gap = None if listing.complete else CAPPED
+        others |= {p.number for p in listing.pulls if p.head_sha == sha and p.number != number}
     if not others:
-        return [], complete
+        return [], gap
     approved = _approved_at(db, sha)
     sharers = [n for n in sorted(others) if subject_ref(repo, n, sha).casefold() not in approved]
-    return sharers, complete
+    return sharers, gap
+
+
+def _not_ruled_out(gap: str) -> str:
+    """Why another pull request at the commit is not ruled out, and what ends it."""
+    if gap == CAPPED:
+        cap = _listing_cap()
+        return (
+            f"This repository has at least {cap:,} open pull requests and MyKronos reads "
+            f"only the oldest {cap:,}, so whether a newer one shares this commit is not "
+            f"known: the check is held until fewer than {cap:,} are open, and closing "
+            "some clears that."
+        )
+    return (
+        "GitHub did not answer when MyKronos listed this repository's open pull "
+        "requests, so whether another one shares this commit is not known; the next "
+        "pass lists them again."
+    )
 
 
 def _held(
-    request_id: str, number: int, sharers: list[int], body: str, *, complete: bool = True
+    request_id: str, number: int, sharers: list[int], body: str, *, gap: str | None = None
 ) -> tuple[str, str]:
-    unlisted = (
-        "GitHub did not list every open pull request in this repository, so whether "
-        "another one shares this commit is not known, and the check is not shown as "
-        "green until it does."
-    )
     if not sharers:
-        title = "Held: GitHub did not list every open pull request, so a sharer is not ruled out"
+        title = (
+            f"Held: this repository has at least {_listing_cap():,} open pull requests, "
+            "so another at this commit is not ruled out"
+            if gap == CAPPED
+            else "Held: GitHub did not list the open pull requests, so another at this "
+            "commit is not ruled out"
+        )
         summary = "\n".join(
             [
                 f"**Approval record** `{request_id}` approved pull request #{number} at this "
                 "commit. GitHub keeps this check on the commit, not on a pull request, so "
-                f"every pull request whose head is this commit reads it. {unlisted}",
+                "every pull request whose head is this commit reads it. "
+                + _not_ruled_out(gap or UNLISTED),
                 "",
                 body,
             ]
@@ -526,7 +566,7 @@ def _held(
             "check is not shown as green for any of them. Ask for an approval of "
             f"{'it' if one else 'each'} (`POST {ROUTE}`), or close "
             f"{'it' if one else 'them'}; the check turns green once none is left."
-            + ("" if complete else f" {unlisted}"),
+            + ("" if gap is None else f" {_not_ruled_out(gap)}"),
             "",
             body,
         ]
@@ -543,6 +583,7 @@ async def publish(
     reopen: bool = False,
     recheck: bool = False,
     sharer: int | None = None,
+    listing: OpenPullRequests | None = None,
 ) -> ApprovalStamp | None:
     """Post the check run for a request's current state, if it is not posted yet.
 
@@ -560,8 +601,10 @@ async def publish(
     `recheck` asks that of an approval whose success is already posted: a
     pull request at its head may have opened since. `sharer` is one the
     caller knows is open at the head with no approval (`on_head`), held on
-    whatever the listing says (TheHub #62869). A listing GitHub cut short at
-    `OPEN_PULL_REQUEST_PAGES` is no answer, and holds the check too.
+    whatever the listing says (TheHub #62869). A listing that stopped at
+    `OPEN_PULL_REQUEST_PAGES` full pages is no answer, and holds the check
+    too. `listing` is the pass's, read once for the repository and used
+    for each approval it rechecks instead of a listing per approval.
     """
     with db.session() as session:
         request = session.get(ApprovalRequest, request_id)
@@ -584,17 +627,15 @@ async def publish(
 
     if state == "approved":
         found = await _unapproved_sharers(
-            db, github_factory, repo, sha, number, known=sharer
+            db, github_factory, repo, sha, number, known=sharer, listing=listing
         )
         if found is None:
             return None
-        sharers, complete = found
-        if sharers or not complete:
+        sharers, gap = found
+        if sharers or gap is not None:
             if held_before:
                 return None
-            held_title, held_summary = _held(
-                request_id, number, sharers, summary, complete=complete
-            )
+            held_title, held_summary = _held(request_id, number, sharers, summary, gap=gap)
             return await _post(
                 db, github_factory, request_id, repo, sha, HELD, None, held_title, held_summary
             )
@@ -1080,11 +1121,13 @@ async def request_missing(
             logger.warning("Could not list pull requests for %s: %s", repo, exc)
             continue
         if not every.complete:
-            # What was listed is still asked about and held; an approval
-            # this pass re-posts is held for the gap itself (`publish`).
+            # What was listed is still asked about. Past the cap nobody is
+            # ruled out at any head: `_hold_shared_heads` holds every
+            # approval of the repository whose check shows green.
             logger.warning(
-                "%s has more open pull requests than %d pages; listed %d",
-                repo, OPEN_PULL_REQUEST_PAGES, len(pulls),
+                "%s has at least %d open pull requests, as many as the pass reads; "
+                "listed %d",
+                repo, _listing_cap(), len(pulls),
             )
         tips: dict[str, str] = {}
         for pr in pulls:
@@ -1129,7 +1172,7 @@ async def request_missing(
             _first_seen.pop(ref, None)
             await publish(db, policy, github_factory, request.id)
             opened.append(request.id)
-        await _hold_shared_heads(db, policy, github_factory, repo, pulls)
+        await _hold_shared_heads(db, policy, github_factory, repo, every)
     return opened
 
 
@@ -1138,7 +1181,7 @@ async def _hold_shared_heads(
     policy: ApprovalPolicy,
     github_factory: GitHubClientFactory,
     repo: str,
-    pulls: Collection[PullRequest],
+    listing: OpenPullRequests,
 ) -> None:
     """Hold every approval whose head is now also the head of another open
     pull request with no approval of its own (TheHub #62711).
@@ -1147,12 +1190,18 @@ async def _hold_shared_heads(
     draft to leave draft would last until the pass after it did. So does an
     approval whose own pull request has closed: its check is still the
     newest on the commit.
+
+    A listing that stopped at the cap rules nobody out (TheHub #62869): a
+    pull request past it, the newest, can be at any approved head, and its
+    webhook delivery can be lost. So every approval of the repository whose
+    check shows green is held. Each decision reads `listing`, not a listing
+    of its own.
     """
     heads: dict[str, set[int]] = {}
-    for pr in pulls:
+    for pr in listing.pulls:
         if pr.head_sha:
             heads.setdefault(pr.head_sha, set()).add(pr.number)
-    if not heads:
+    if not heads and listing.complete:
         return
     # One read for the repository, as `request_missing` reads what is held.
     with db.session() as session:
@@ -1161,14 +1210,28 @@ async def _hold_shared_heads(
                 ApprovalRequest.duty == DUTY, ApprovalRequest.state == "approved"
             )
         ).all()
-    approved: dict[tuple[int, str], str] = {}
-    for request_id, ref in rows:
-        parsed = _parse_ref(str(ref))
-        if parsed is not None and parsed[0] == repo.casefold() and parsed[2] in heads:
-            approved[(parsed[1], parsed[2])] = str(request_id)
-    for (number, sha), request_id in approved.items():
-        if any((n, sha) not in approved for n in heads[sha] - {number}):
-            await publish(db, policy, github_factory, request_id, recheck=True)
+        mine: dict[tuple[int, str], str] = {}
+        for request_id, ref in rows:
+            parsed = _parse_ref(str(ref))
+            if parsed is not None and parsed[0] == repo.casefold():
+                mine[(parsed[1], parsed[2])] = str(request_id)
+        if listing.complete:
+            approved = {key: rid for key, rid in mine.items() if key[1] in heads}
+            due = [
+                request_id
+                for (number, sha), request_id in approved.items()
+                if any((n, sha) not in approved for n in heads[sha] - {number})
+            ]
+        else:
+            # Held ones are left alone: each green one is posted held once.
+            due = [
+                request_id
+                for request_id in mine.values()
+                if (last := _last_stamp(session, request_id)) is not None
+                and last.state == "approved"
+            ]
+    for request_id in due:
+        await publish(db, policy, github_factory, request_id, recheck=True, listing=listing)
 
 
 async def on_head(
