@@ -107,9 +107,11 @@
 .PARAMETER Tag
     REQUIRED. The commit sha to deploy - 7 to 40 hex characters, validated.
 
-    Rollback is the same command with the previous sha, plus -Restore when
-    the ratchet cannot be asked (the failed deploy took the backend down):
-    see .PARAMETER Restore. The deploy reads
+    Rollback after a failed deploy is -Restore with the previous sha: see
+    .PARAMETER Restore. Any other deploy of a sha production already
+    contains (an ancestor of the running MYKRONOS_BUILD_SHA) is a downgrade,
+    and it is refused unless -AllowDowngrade is given: see .PARAMETER
+    AllowDowngrade. The deploy reads
     the running container's `MYKRONOS_BUILD_SHA` afterwards and says whether
     the running commit is the one requested, because "healthy" and "running what you asked for" are different
     facts and only the second one is the deploy's job.
@@ -158,6 +160,23 @@
 .PARAMETER ForceReason
     Why this refused or unjudged sha ships anyway. Recorded, not just printed.
 
+.PARAMETER AllowDowngrade
+    Deploy a -Tag that production already contains (TheHub #62904). Without
+    it, a -Tag that is an ancestor of the running MYKRONOS_BUILD_SHA, and not
+    that sha itself, refuses before anything moves (`downgrade_refused`): a
+    stale offer (main read before a wait, while a newer main shipped) must
+    not undo what runs. A rollback stays possible on purpose: after a failed
+    deploy, -Restore ships the sha that deploy replaced and is not asked
+    this; any other rollback is `-Tag <older sha> -AllowDowngrade`, which
+    still goes through the ratchet (-Force is separate). The running sha is
+    read with `docker exec mykronos-backend printenv MYKRONOS_BUILD_SHA` and
+    placed with git in this checkout (one `git fetch origin` when either sha
+    is missing). If the -Tag cannot be placed it refuses as
+    `downgrade_unverified`, which -AllowDowngrade also passes. With no
+    running backend to read there is nothing to downgrade from, and the
+    check is skipped with a line that says so. Recorded in the ledger
+    either way.
+
 .PARAMETER Fast
     Deploy the digests promote's stored verdict names, without waiting for
     the gate, then watch 15 minutes and switch back on a breach (TheHub
@@ -197,8 +216,9 @@ param(
     # every deploy for months passed `-Tag <sha>` because `:latest` could not
     # be trusted -- and D-125 makes the practice the contract.
     #
-    # Rollback is the same command with the previous sha; -Restore ships that
-    # sha without asking the ratchet (D-183), and only that sha.
+    # Rollback after a failed deploy is -Restore with the previous sha: it
+    # ships that sha without asking the ratchet (D-183), and only that sha.
+    # Any other older sha needs -AllowDowngrade (TheHub #62904).
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[0-9a-f]{7,40}$')]
     [string]$Tag,
@@ -226,7 +246,10 @@ param(
     [switch]$NoStart,
     # Deploy the digests the stored verdict names, no wait, a 15-minute watch
     # and a switch-back (TheHub #62424). See .PARAMETER Fast.
-    [switch]$Fast
+    [switch]$Fast,
+    # Deploy a sha production already contains (TheHub #62904). See
+    # .PARAMETER AllowDowngrade.
+    [switch]$AllowDowngrade
 )
 
 $ErrorActionPreference = "Stop"
@@ -293,6 +316,87 @@ function Get-RunningBuildSha {
         }
     }
     return $null
+}
+
+function Read-RunningShaForDowngrade {
+    # [TheHub #62904] The commit mykronos-backend runs, for the downgrade
+    # check: the one named variable, never the container's environment.
+    # $null when the backend is not running (exec fails) or the value is not
+    # a sha.
+    try {
+        $out = @(docker exec mykronos-backend printenv MYKRONOS_BUILD_SHA 2>$null)
+        if ($LASTEXITCODE -ne 0) { return $null }
+        $value = "$($out | Select-Object -First 1)".Trim().ToLowerInvariant()
+        if ($value -match '^[0-9a-f]{7,40}$') { return $value }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
+function Resolve-CheckoutCommit {
+    # [TheHub #62904] The full sha git knows $Sha by in $RepoPath, or $null
+    # (not in the checkout, or a prefix that names two commits).
+    param([string]$RepoPath, [string]$Sha)
+    try {
+        $out = @(git -C $RepoPath rev-parse --verify --quiet "$Sha^{commit}" 2>$null)
+        if ($LASTEXITCODE -ne 0) { return $null }
+        $value = "$($out | Select-Object -First 1)".Trim().ToLowerInvariant()
+        if ($value -match '^[0-9a-f]{40}$') { return $value }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
+function Get-DowngradeCheck {
+    <#
+        [TheHub #62904] Is $Tag a commit production already contains? Placed
+        with git in this checkout; one `git fetch origin` when either sha is
+        missing (production may run a main newer than this checkout has seen).
+        Returns @{ State; Running; Behind; Reason }, State one of:
+          no_running - no running sha was read: nothing to downgrade from
+          same       - $Tag is the running commit
+          forward    - the running commit is an ancestor of $Tag
+          diverged   - neither contains the other
+          downgrade  - $Tag is an ancestor of the running commit, and not it
+          unknown    - git could not place them, even after the fetch
+    #>
+    param([string]$Tag, [string]$Running, [string]$RepoPath)
+    if (-not $Running) {
+        return @{ State = "no_running"; Running = $null; Behind = 0; Reason = "no running MYKRONOS_BUILD_SHA was read" }
+    }
+    $tagFull = Resolve-CheckoutCommit -RepoPath $RepoPath -Sha $Tag
+    $runFull = Resolve-CheckoutCommit -RepoPath $RepoPath -Sha $Running
+    if (-not $tagFull -or -not $runFull) {
+        try { git -C $RepoPath fetch --quiet origin 2>$null | Out-Null } catch { $null = $_ }
+        $tagFull = Resolve-CheckoutCommit -RepoPath $RepoPath -Sha $Tag
+        $runFull = Resolve-CheckoutCommit -RepoPath $RepoPath -Sha $Running
+    }
+    if (-not $tagFull -or -not $runFull) {
+        $missing = @($(if (-not $tagFull) { "-Tag $Tag" }), $(if (-not $runFull) { "the running $Running" }) | Where-Object { $_ }) -join " and "
+        return @{ State = "unknown"; Running = $Running; Behind = 0
+            Reason = "$missing is not a commit in the checkout at $RepoPath, even after git fetch origin" }
+    }
+    if ($tagFull -eq $runFull) { return @{ State = "same"; Running = $Running; Behind = 0; Reason = $null } }
+    try {
+        git -C $RepoPath merge-base --is-ancestor $tagFull $runFull 2>$null | Out-Null
+        $tagIsOlder = $LASTEXITCODE
+        if ($tagIsOlder -eq 0) {
+            $behind = 0
+            $count = @(git -C $RepoPath rev-list --count "$tagFull..$runFull" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and "$($count | Select-Object -First 1)".Trim() -match '^\d+$') { $behind = [int]"$($count | Select-Object -First 1)".Trim() }
+            return @{ State = "downgrade"; Running = $Running; Behind = $behind; Reason = $null }
+        }
+        if ($tagIsOlder -eq 1) {
+            git -C $RepoPath merge-base --is-ancestor $runFull $tagFull 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { return @{ State = "forward"; Running = $Running; Behind = 0; Reason = $null } }
+            if ($LASTEXITCODE -eq 1) { return @{ State = "diverged"; Running = $Running; Behind = 0; Reason = $null } }
+        }
+    } catch {
+        return @{ State = "unknown"; Running = $Running; Behind = 0; Reason = "git merge-base failed: $($_.Exception.Message)" }
+    }
+    return @{ State = "unknown"; Running = $Running; Behind = 0; Reason = "git merge-base --is-ancestor exited $LASTEXITCODE" }
 }
 
 function Invoke-DeployRecorder {
@@ -755,6 +859,71 @@ $gateToken = Read-EnvValue $backendEnv "MYKRONOS_GATE_TOKEN"
 # is the deployment) or refuses with baseline_unknown.
 $previousSha = Get-RunningBuildSha -Quiet
 if ($previousSha -notmatch '^[0-9a-f]{7,40}$') { $previousSha = $null }
+
+# [TheHub #62904] NEVER A SILENT DOWNGRADE. A -Tag that production already
+# contains (an ancestor of the running commit, and not that commit) would
+# take commits out of production, and neither the ratchet (it compares
+# scores, not order) nor promote's verdict stops it. The case that found it:
+# Start-Here read main as A, waited for Delivery, Auto Deploy shipped B in
+# the meantime, and A was still offered. Refused before anything moves,
+# unless -AllowDowngrade. -Restore is not asked: it is the ledger-bound
+# rollback, a downgrade by design, and ships only the sha the most recent
+# deploy replaced.
+if (-not $Restore) {
+    $downgrade = Get-DowngradeCheck -Tag $Tag -Running (Read-RunningShaForDowngrade) -RepoPath (Join-Path $here "..\..")
+    $tagShort = Format-Short $Tag
+    $runShort = Format-Short $downgrade.Running
+    switch ($downgrade.State) {
+        "no_running" {
+            Write-Host ("No running mykronos-backend to read MYKRONOS_BUILD_SHA from, so the downgrade check skipped: " +
+                "nothing runs to downgrade from.") -ForegroundColor DarkGray
+        }
+        "diverged" {
+            Write-Host ("$tagShort and the running $runShort are on different lines of history (neither contains the other): " +
+                "not a downgrade by ancestry. The ratchet judges it.") -ForegroundColor Yellow
+        }
+        { $_ -in @("downgrade", "unknown") } {
+            $isDowngrade = ($downgrade.State -eq "downgrade")
+            if ($AllowDowngrade) {
+                $allowed = $(if ($isDowngrade) {
+                        "DOWNGRADE ALLOWED (-AllowDowngrade): production already contains $tagShort; deploying it takes the $($downgrade.Behind) commit(s) after it, up to $runShort, out of production. The ratchet still judges it."
+                    } else {
+                        "DOWNGRADE NOT RULED OUT, ALLOWED (-AllowDowngrade): $($downgrade.Reason). The ratchet still judges it."
+                    })
+                Write-Host $allowed -ForegroundColor Yellow
+                Write-RiskLedger @{ event = "downgrade_allowed"; tag = $Tag; state = $downgrade.State;
+                    deployed = $downgrade.Running; behind = $downgrade.Behind; reason = $downgrade.Reason } | Out-Null
+            } elseif ($isDowngrade) {
+                Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "downgrade"; kind = "downgrade_refused";
+                    deployed = $downgrade.Running; behind = $downgrade.Behind } | Out-Null
+                Stop-BeforeMove -Kind "downgrade_refused" -Message ((@(
+                            "DOWNGRADE REFUSED - production already contains ${tagShort}: it is an ancestor of $runShort, the commit mykronos-backend runs, $($downgrade.Behind) commit(s) behind it.",
+                            "Deploying it would take those commits out of production. The usual cause is a stale offer: main was read, then a newer main shipped.",
+                            "Nothing has been pulled.",
+                            "",
+                            "To roll back on purpose (the ratchet still judges it):",
+                            "  .\deploy.ps1 -Tag $Tag -AllowDowngrade",
+                            "After a failed deploy, -Restore ships the sha that deploy replaced without asking the ratchet."
+                        )) -join [Environment]::NewLine)
+            } else {
+                Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "downgrade"; kind = "downgrade_unverified";
+                    deployed = $downgrade.Running; reason = $downgrade.Reason } | Out-Null
+                Stop-BeforeMove -Kind "downgrade_unverified" -Message ((@(
+                            "DOWNGRADE NOT RULED OUT - could not tell whether production ($runShort) already contains ${tagShort}: $($downgrade.Reason).",
+                            "Nothing has been pulled.",
+                            "",
+                            "Fix the checkout (git fetch origin) and re-run, or, if $tagShort is meant to ship whatever runs:",
+                            "  .\deploy.ps1 -Tag $Tag -AllowDowngrade"
+                        )) -join [Environment]::NewLine)
+            }
+        }
+        default {
+            if ($AllowDowngrade) {
+                Write-Host "-AllowDowngrade was passed but $tagShort is not older than what runs ($runShort); there was nothing to allow." -ForegroundColor DarkGray
+            }
+        }
+    }
+}
 
 # Repeated as the very last line of the run. The banner below scrolls away
 # behind a pull, a health wait and a briefing; this does not.
