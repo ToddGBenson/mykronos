@@ -24,6 +24,11 @@ separation lives here instead:
   base that moves so the merge base changes, supersedes the request and the
   platform asks again on the new diff; a base that only moves forward leaves
   the diff as it was, and the approval carries, recorded on its chain.
+- **...and of one pull request** (TheHub #62711). GitHub keeps the check on
+  the commit, so every pull request whose head is that commit reads it. The
+  check shows an approval as green only while every open pull request at that
+  head holds an approval of its own there; otherwise it is held in progress,
+  naming the one that has none.
 
 The check run is the stamp: it names the requesting and approving principals
 and the record, which is what an audit cites instead of the GitHub account.
@@ -396,6 +401,86 @@ def _unavailable_shown(stamp: ApprovalStamp | None) -> bool:
     )
 
 
+#: The stamp state of an approval the check does not show as green, because
+#: another open pull request at the same head has no approval of its own
+#: (TheHub #62711). Posted in progress: that one is waiting for a decision.
+HELD = "held"
+
+
+def _parse_ref(ref: str) -> tuple[str, int, str] | None:
+    """`repo#number@sha` -> (repo casefolded, number, sha), or None."""
+    repo, _, rest = ref.partition("#")
+    number, _, sha = rest.partition("@")
+    if not repo or not number.isdigit() or not sha:
+        return None
+    return repo.casefold(), int(number), sha
+
+
+def _approved_at(db: Any, sha: str) -> dict[str, str]:
+    """Approved requests for any pull request whose head was `sha`:
+    casefolded subject_ref -> request id."""
+    with db.session() as session:
+        rows = session.execute(
+            select(ApprovalRequest.id, ApprovalRequest.subject_ref).where(
+                ApprovalRequest.duty == DUTY,
+                ApprovalRequest.state == "approved",
+                ApprovalRequest.subject_ref.endswith(f"@{sha}", autoescape=True),
+            )
+        ).all()
+    return {str(ref).casefold(): str(request_id) for request_id, ref in rows}
+
+
+async def _unapproved_sharers(
+    db: Any, github_factory: GitHubClientFactory, repo: str, sha: str, number: int
+) -> list[int] | None:
+    """The open pull requests other than `number` whose head is `sha` and
+    that hold no approval of their own at it; None when GitHub did not say.
+
+    The check run is the commit's, not the pull request's: branch protection
+    reads the newest `independent-review` on the head commit, whatever base
+    the pull request merges into. An approval of #A at X is green for #B at X
+    too, and base binding (#62675) cannot void it, because #B has no request
+    to bind. So an approval is shown as green only when no such #B is open.
+    """
+    github = client_for(db, github_factory, repo)
+    if github is None:
+        return []
+    try:
+        pulls = await github.list_open_pull_requests(repo)
+    except Exception as exc:  # noqa: BLE001 - not answered is not "nobody shares it"
+        logger.warning("Could not list who shares %s@%s: %s", repo, sha, exc)
+        return None
+    others = sorted({p.number for p in pulls if p.head_sha == sha and p.number != number})
+    if not others:
+        return []
+    approved = _approved_at(db, sha)
+    return [n for n in others if subject_ref(repo, n, sha).casefold() not in approved]
+
+
+def _held(request_id: str, number: int, sharers: list[int], body: str) -> tuple[str, str]:
+    names = ", ".join(f"#{n}" for n in sharers)
+    one = len(sharers) == 1
+    title = (
+        f"Held: pull request{'' if one else 's'} {names} "
+        f"{'shares' if one else 'share'} this commit and "
+        f"{'has' if one else 'have'} no approval of {'its' if one else 'their'} own"
+    )
+    summary = "\n".join(
+        [
+            f"**Approval record** `{request_id}` approved pull request #{number} at this "
+            "commit. GitHub keeps this check on the commit, not on a pull request, so every "
+            f"pull request whose head is this commit reads it. {names} "
+            f"{'is' if one else 'are'} open at this commit without an approval, so the "
+            "check is not shown as green for any of them. Ask for an approval of "
+            f"{'it' if one else 'each'} (`POST {ROUTE}`), or close "
+            f"{'it' if one else 'them'}; the check turns green once none is left.",
+            "",
+            body,
+        ]
+    )
+    return title, summary
+
+
 async def publish(
     db: Any,
     policy: ApprovalPolicy,
@@ -403,6 +488,7 @@ async def publish(
     request_id: str,
     *,
     reopen: bool = False,
+    recheck: bool = False,
 ) -> ApprovalStamp | None:
     """Post the check run for a request's current state, if it is not posted yet.
 
@@ -412,19 +498,46 @@ async def publish(
     `reopen` is for a review that ran and left the request pending: a check
     that said the reviewer could not run goes back to in progress. The job
     never passes it, so it does not undo that check on its own.
+
+    An approval is posted green only when no other open pull request at the
+    same head lacks one (`_unapproved_sharers`, TheHub #62711); otherwise the
+    check is held in progress, and the job posts the success once none is
+    left. When GitHub cannot say, nothing is posted and the job asks again.
+    `recheck` asks that of an approval whose success is already posted: a
+    pull request at its head may have opened since.
     """
     with db.session() as session:
         request = session.get(ApprovalRequest, request_id)
         if request is None or request.duty != DUTY or request.state not in CONCLUSIONS:
             return None
         last = _last_stamp(session, request_id)
-        unchanged = last is not None and last.state == request.state
-        if unchanged and not (reopen and _unavailable_shown(last)):
-            return None
         state = request.state
+        unchanged = last is not None and last.state == state
+        if (
+            unchanged
+            and not (reopen and _unavailable_shown(last))
+            and not (recheck and state == "approved")
+        ):
+            return None
+        held_before = last is not None and last.state == HELD
         repo = str(request.evidence.get("repo", ""))
         sha = str(request.evidence.get("head_sha", ""))
+        number = int(request.evidence.get("number") or 0)
         title, summary = _summary(session, policy, request)
+
+    if state == "approved":
+        sharers = await _unapproved_sharers(db, github_factory, repo, sha, number)
+        if sharers is None:
+            return None
+        if sharers:
+            if held_before:
+                return None
+            held_title, held_summary = _held(request_id, number, sharers, summary)
+            return await _post(
+                db, github_factory, request_id, repo, sha, HELD, None, held_title, held_summary
+            )
+        if unchanged:
+            return None
 
     return await _post(
         db, github_factory, request_id, repo, sha, state, CONCLUSIONS[state], title, summary
@@ -942,4 +1055,77 @@ async def request_missing(
             _first_seen.pop(ref, None)
             await publish(db, policy, github_factory, request.id)
             opened.append(request.id)
+        await _hold_shared_heads(db, policy, github_factory, repo, pulls)
     return opened
+
+
+async def _hold_shared_heads(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    repo: str,
+    pulls: Collection[PullRequest],
+) -> None:
+    """Hold every approval whose head is now also the head of another open
+    pull request with no approval of its own (TheHub #62711).
+
+    Drafts count: the check is the commit's, and a green that waited for a
+    draft to leave draft would last until the pass after it did. So does an
+    approval whose own pull request has closed: its check is still the
+    newest on the commit.
+    """
+    heads: dict[str, set[int]] = {}
+    for pr in pulls:
+        if pr.head_sha:
+            heads.setdefault(pr.head_sha, set()).add(pr.number)
+    if not heads:
+        return
+    # One read for the repository, as `request_missing` reads what is held.
+    with db.session() as session:
+        rows = session.execute(
+            select(ApprovalRequest.id, ApprovalRequest.subject_ref).where(
+                ApprovalRequest.duty == DUTY, ApprovalRequest.state == "approved"
+            )
+        ).all()
+    approved: dict[tuple[int, str], str] = {}
+    for request_id, ref in rows:
+        parsed = _parse_ref(str(ref))
+        if parsed is not None and parsed[0] == repo.casefold() and parsed[2] in heads:
+            approved[(parsed[1], parsed[2])] = str(request_id)
+    for (number, sha), request_id in approved.items():
+        if any((n, sha) not in approved for n in heads[sha] - {number}):
+            await publish(db, policy, github_factory, request_id, recheck=True)
+
+
+async def on_head(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    repo: str,
+    number: int,
+) -> dict[str, list[str]]:
+    """`_hold_shared_heads` for one pull request now, on GitHub saying it was
+    opened, reopened or pushed to (TheHub #62711), instead of on the next pass.
+
+    As for a retarget (`on_retarget`), the delivery is only the trigger: the
+    pull request is read from GitHub again. GitHub errors propagate, holding
+    nothing, and the pass retries.
+    """
+    github = client_for(db, github_factory, repo)
+    if github is None:
+        return {"held": []}
+    pr = await github.get_pull_request(repo, number)
+    if pr is None or pr.merged or pr.state != "open" or not pr.head_sha:
+        return {"held": []}
+    approved = _approved_at(db, pr.head_sha)
+    if subject_ref(repo, number, pr.head_sha).casefold() in approved:
+        return {"held": []}
+    held: list[str] = []
+    for ref, request_id in approved.items():
+        parsed = _parse_ref(ref)
+        if parsed is None or parsed[0] != repo.casefold():
+            continue
+        stamp = await publish(db, policy, github_factory, request_id, recheck=True)
+        if stamp is not None and stamp.state == HELD:
+            held.append(request_id)
+    return {"held": held}
