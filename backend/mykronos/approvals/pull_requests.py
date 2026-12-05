@@ -1072,14 +1072,14 @@ async def request_missing(
                     continue
             # Every page: a pull request past the first hundred is still
             # one to ask about and one that can share a head (TheHub #62869).
-            listed = await github.list_all_open_pull_requests(
+            every = await github.list_all_open_pull_requests(
                 repo, max_pages=OPEN_PULL_REQUEST_PAGES
             )
-            pulls = listed.pulls
+            pulls = every.pulls
         except Exception as exc:  # noqa: BLE001 - one repository never stops the rest
             logger.warning("Could not list pull requests for %s: %s", repo, exc)
             continue
-        if not listed.complete:
+        if not every.complete:
             # What was listed is still asked about and held; an approval
             # this pass re-posts is held for the gap itself (`publish`).
             logger.warning(

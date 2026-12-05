@@ -409,6 +409,23 @@ class TestASharerPastTheFirstHundred:
         assert all(c["conclusion"] is None for c in _checks(github))
         assert "did not list" in _latest(github)["title"]
 
+    def test_the_pass_lists_every_repository_not_only_the_first(
+        self, client, admin_auth, github
+    ) -> None:
+        """The pass's listing for one repository must not stand in for the
+        next one's settings (a name clash would skip every repository after
+        the first)."""
+        other = "acme/second"
+        github.add_repo(other)
+        github.repos[other].branch_protection[MAIN] = {
+            "required_status_checks": {"checks": [{"context": pull_requests.CHECK_NAME}]}
+        }
+        assert onboard(client, admin_auth, repo=other).status_code in (200, 201)
+
+        _poll(client, utcnow())
+
+        assert ("list_all_open_pull_requests", other) in github.calls
+
     def test_a_full_page_and_no_sharer_is_still_green(self, client, admin_auth, github) -> None:
         """Paginating is not failing closed: 150 open, none at the head."""
         _pr(github, 7, SIDE)
