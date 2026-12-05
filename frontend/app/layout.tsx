@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
-import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
+import localFont from "next/font/local";
 import Link from "next/link";
 
 import { Feedback } from "@/components/feedback";
@@ -28,20 +28,30 @@ export const metadata: Metadata = {
  * as one voice. `libc6 2.41-12+deb13u3` beside "no fixed version has been
  * published" made the reader separate them by meaning rather than by sight.
  *
- * Self-hosted through `next/font` rather than linked from a CDN: this platform
- * runs on a LAN and is read during incidents, and a typeface that needs the
- * internet is one that disappears exactly when it is most needed.
+ * Vendored under `app/fonts/` and loaded with `next/font/local`, not linked
+ * from a CDN and not fetched from Google at build time: this platform runs on
+ * a LAN and is read during incidents, and a typeface that needs the internet is
+ * one that disappears exactly when it is most needed. The build needs the
+ * internet too if it fetches (publish-frontend/319 failed that way, TheHub
+ * #62777). Weights 400, 500 and 600, latin subset, from the official IBM Plex
+ * release; provenance and sha256s are in `app/fonts/README.md`.
  */
-const sans = IBM_Plex_Sans({
-  subsets: ["latin"],
-  weight: ["400", "500", "600"],
+const sans = localFont({
+  src: [
+    { path: "./fonts/IBMPlexSans-Regular-Latin1.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/IBMPlexSans-Medium-Latin1.woff2", weight: "500", style: "normal" },
+    { path: "./fonts/IBMPlexSans-SemiBold-Latin1.woff2", weight: "600", style: "normal" },
+  ],
   variable: "--font-plex-sans",
   display: "swap",
 });
 
-const mono = IBM_Plex_Mono({
-  subsets: ["latin"],
-  weight: ["400", "500", "600"],
+const mono = localFont({
+  src: [
+    { path: "./fonts/IBMPlexMono-Regular-Latin1.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/IBMPlexMono-Medium-Latin1.woff2", weight: "500", style: "normal" },
+    { path: "./fonts/IBMPlexMono-SemiBold-Latin1.woff2", weight: "600", style: "normal" },
+  ],
   variable: "--font-plex-mono",
   display: "swap",
 });
