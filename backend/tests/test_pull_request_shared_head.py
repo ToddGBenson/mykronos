@@ -290,3 +290,131 @@ class TestTheWebhook:
 
         assert response.status_code == 200, response.text
         assert response.json()["error"] == "GitHubError"
+
+
+def _fillers(github, count: int = 99, first: int = 9) -> None:
+    """`count` open pull requests at heads of their own, opened after #7."""
+    repo = github.repos[REPO]
+    for number in range(first, first + count):
+        repo.pull_requests.append(
+            PullRequest(
+                number=number,
+                url=f"https://github.test/{REPO}/pull/{number}",
+                head_branch=f"feat/{number}",
+                title="Another change",
+                head_sha=f"{number:040x}",
+                base_branch=MAIN,
+            )
+        )
+
+
+class TestASharerPastTheFirstHundred:
+    """TheHub #62869. GitHub lists open pull requests a hundred to a page, and
+    the sharer lookup read one page: with #7 approved, 99 other pull requests
+    and #8 at #7's head as the 101st, nothing saw #8 and the check stayed
+    green, after the pass and after #8's own delivery."""
+
+    def test_the_pass_holds_the_check(self, client, admin_auth, github) -> None:
+        _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _fillers(github)
+        _second(github)
+
+        _poll(client, utcnow())
+
+        assert _latest(github)["conclusion"] is None, "#8 must not merge on #7's approval"
+        assert "#8" in _latest(github)["title"]
+
+    def test_the_approval_itself_is_not_posted_green(self, client, admin_auth, github) -> None:
+        _pr(github, 7, SIDE)
+        _diff(github, SIDE, DOCS, SIDE_BASE)
+        _fillers(github)
+        _second(github)
+        body = _request(client, _agent(client, admin_auth)).json()
+
+        assert _decide(client, admin_auth, body).json()["state"] == "approved"
+
+        assert all(c["conclusion"] is None for c in _checks(github))
+        assert "#8" in _latest(github)["title"]
+
+    def test_the_sharer_s_own_delivery_holds_the_check(self, client, admin_auth, github) -> None:
+        _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _fillers(github)
+        _second(github)
+
+        response = deliver(client, "pull_request", _opened("synchronize"))
+
+        assert response.status_code == 200, response.text
+        assert _latest(github)["conclusion"] is None
+        assert "#8" in _latest(github)["title"]
+
+    def test_the_delivery_holds_even_when_the_listing_misses_the_sharer(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """on_head has read #8 from GitHub and knows it is open at the head
+        with no approval: that is the decision's input, whatever a listing
+        says (one that lags behind a just-opened pull request, say)."""
+        _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _second(github)
+        only_seven = [p for p in github.repos[REPO].pull_requests if p.number == 7]
+
+        async def lagging(*_: Any, **__: Any) -> Any:
+            return only_seven
+
+        async def lagging_all(*_: Any, **__: Any) -> Any:
+            from mykronos.github.client import OpenPullRequests  # type: ignore[attr-defined]
+
+            return OpenPullRequests(only_seven, complete=True)
+
+        monkeypatch.setattr(github, "list_open_pull_requests", lagging)
+        monkeypatch.setattr(github, "list_all_open_pull_requests", lagging_all, raising=False)
+
+        response = deliver(client, "pull_request", _opened("opened"))
+
+        assert response.status_code == 200, response.text
+        assert _latest(github)["conclusion"] is None
+        assert "#8" in _latest(github)["title"]
+
+    def test_the_delivery_holds_even_when_github_cannot_list(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _second(github)
+
+        async def down(*_: Any, **__: Any) -> Any:
+            raise GitHubError("pulls -> 502", status=502)
+
+        monkeypatch.setattr(github, "list_open_pull_requests", down)
+        monkeypatch.setattr(github, "list_all_open_pull_requests", down, raising=False)
+
+        response = deliver(client, "pull_request", _opened("opened"))
+
+        assert response.status_code == 200, response.text
+        assert _latest(github)["conclusion"] is None
+        assert "#8" in _latest(github)["title"]
+
+    def test_a_listing_cut_short_is_no_answer_so_no_green(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """Past the page cap GitHub has not said who shares the head: the
+        approval is held, not posted green, though no sharer was seen."""
+        monkeypatch.setattr(pull_requests, "OPEN_PULL_REQUEST_PAGES", 1, raising=False)
+        _pr(github, 7, SIDE)
+        _diff(github, SIDE, DOCS, SIDE_BASE)
+        _fillers(github)
+        body = _request(client, _agent(client, admin_auth)).json()
+
+        assert _decide(client, admin_auth, body).json()["state"] == "approved"
+
+        assert all(c["conclusion"] is None for c in _checks(github))
+        assert "did not list" in _latest(github)["title"]
+
+    def test_a_full_page_and_no_sharer_is_still_green(self, client, admin_auth, github) -> None:
+        """Paginating is not failing closed: 150 open, none at the head."""
+        _pr(github, 7, SIDE)
+        _diff(github, SIDE, DOCS, SIDE_BASE)
+        _fillers(github, count=149)
+        body = _request(client, _agent(client, admin_auth)).json()
+
+        assert _decide(client, admin_auth, body).json()["state"] == "approved"
+
+        assert _latest(github)["conclusion"] == "success"
