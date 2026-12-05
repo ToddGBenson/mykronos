@@ -8,8 +8,11 @@ run per commit however many reports arrive, and no raw error text back.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -17,7 +20,8 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from mykronos.ci_check_run import fenced
+from mykronos import ci_check_run, schemas
+from mykronos.ci_check_run import fenced, report
 from mykronos.db.models import AuditLogEntry, CiCheckRun
 from mykronos.github import FakeGitHubClient
 from mykronos.schemas import CheckRunReport
@@ -343,7 +347,10 @@ FAILURE_TITLE = "Not verified: sast did not pass"
 
 FAILING_IDS = "tests/test_a.py::test_one\ntests/test_b.py::TestB::test_two[param]"
 
-DETAIL_LABEL = "The pipeline sent this with its report. It is shown as sent:"
+DETAIL_LABEL = (
+    "The pipeline sent this with its report. Credential-shaped values are masked "
+    "and CRLF line ends are folded to newlines; the rest is shown as sent:"
+)
 
 #: The longest backtick run `detail` may carry. A literal rather than the
 #: code's constant: this is the contract.
@@ -754,6 +761,54 @@ class TestDetailIsMasked:
             ).scalars().all()
         assert kept.detail["pipeline_detail"] == "push [redacted]"
 
+    @pytest.mark.parametrize("onboarded", [True, False], ids=["github refused", "not onboarded"])
+    def test_a_post_failed_audit_holds_the_detail_masked(
+        self,
+        client: TestClient,
+        admin_auth: dict[str, str],
+        github: FakeGitHubClient,
+        onboarded: bool,
+    ) -> None:
+        """TheHub #62782 N5: nothing pinned `pipeline_detail` as masked in the
+        audit entry of a report that could not be posted. Two ways it fails:
+        GitHub refuses (502), and the repository has no installation (409)."""
+        if onboarded:
+            onboard(client, admin_auth)
+            github.permissions.pop("checks")
+        token = issue_token(client, REPO)
+        secret = "ghp_" + "n" * 36
+
+        response = _end(client, token, detail=f"tests/test_a.py::test_one[{secret}]")
+
+        assert response.status_code == (502 if onboarded else 409)
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            (failed,) = session.execute(
+                select(AuditLogEntry).where(AuditLogEntry.action == "ci_check_run.post_failed")
+            ).scalars().all()
+            assert session.execute(select(CiCheckRun)).first() is None
+        assert failed.detail["pipeline_detail"] == "tests/test_a.py::test_one[[redacted]]"
+        assert secret not in json.dumps(failed.detail)
+
+    def test_a_credential_glued_to_a_word_is_masked_everywhere_it_lands(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        """TheHub #62782 N6, through the endpoint: `x_ghp_...` was shown."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        secret = "ghp_" + "m" * 36
+
+        assert _end(client, token, detail=f"tests/test_a.py::test_one[x_{secret}]").status_code == 200
+
+        (run,) = _runs(github)
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            (row,) = session.execute(select(CiCheckRun)).scalars().all()
+            (posted,) = session.execute(
+                select(AuditLogEntry).where(AuditLogEntry.action == "ci_check_run.posted")
+            ).scalars().all()
+        for landed in (run["summary"], row.detail, posted.detail["pipeline_detail"]):
+            assert secret not in landed
+            assert "tests/test_a.py::test_one[x_[redacted]]" in landed
+
     def test_the_bound_is_on_the_detail_as_sent_so_masking_may_grow_it(
         self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
     ) -> None:
@@ -769,6 +824,140 @@ class TestDetailIsMasked:
             (row,) = session.execute(select(CiCheckRun)).scalars().all()
         assert row.detail == "token=[redacted]\n" * 512
         assert len(row.detail.encode("utf-8")) == 8704
+
+
+class TestReportDoesNotBlockTheLoop:
+    """TheHub #62782 AC1. `report` masks the detail on the event loop, and the
+    key-value shape took about 74 ms on the largest detail the schema accepts
+    (`token` x 819, 4095 bytes): every other request waited for it, behind a
+    valid ingestion token and the per-token rate limit.
+
+    The cost is in the regex, and a thread would not remove it: the engine
+    holds the GIL for the whole of a match. So the fix is a pattern that does
+    not backtrack, and this measures what a request behind this one would
+    feel: the longest the loop goes without getting a turn.
+
+    The clock is a parameter and the bound is relative: the stall under the
+    worst-case detail against the stall under an ordinary detail of the same
+    size, each the best of several runs, so a slow or busy runner moves both.
+    """
+
+    WORST = "token" * 819
+    ORDINARY = ("tests/test_a.py::test_one\n" * 158)[:4095]
+
+    @staticmethod
+    async def _longest_stall(work: Any, clock: Callable[[], float]) -> float:
+        """The longest gap between two turns of the loop while `work` runs."""
+        gaps: list[float] = []
+        done = asyncio.Event()
+
+        async def ticker() -> None:
+            last = clock()
+            while not done.is_set():
+                await asyncio.sleep(0)
+                now = clock()
+                gaps.append(now - last)
+                last = now
+
+        beat = asyncio.create_task(ticker())
+        await asyncio.sleep(0)
+        try:
+            await work
+        finally:
+            done.set()
+            await beat
+        return max(gaps)
+
+    async def _stall_reporting(
+        self,
+        client: TestClient,
+        github: FakeGitHubClient,
+        detail: str,
+        clock: Callable[[], float],
+    ) -> float:
+        work = report(
+            client.app.state.db,  # type: ignore[attr-defined]
+            github,
+            asyncio.Lock(),
+            repo_full_name=REPO,
+            commit_sha=SHA,
+            job="sast",
+            phase="end",
+            conclusion="failure",
+            timeout=10.0,
+            detail=detail,
+        )
+        return await self._longest_stall(work, clock)
+
+    async def test_the_worst_case_detail_does_not_stall_the_loop_more_than_an_ordinary_one(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        onboard(client, admin_auth)
+        assert len(self.WORST.encode()) == 4095 <= 4096
+        clock = time.perf_counter
+
+        ordinary = min([await self._stall_reporting(client, github, self.ORDINARY, clock)
+                        for _ in range(3)])
+        worst = min([await self._stall_reporting(client, github, self.WORST, clock)
+                     for _ in range(3)])
+
+        assert worst < ordinary * 5 + 0.015, (
+            f"worst-case detail stalled the loop {worst * 1000:.1f} ms against "
+            f"{ordinary * 1000:.1f} ms for an ordinary one"
+        )
+
+    async def test_the_worst_case_detail_is_stored_as_sent_when_nothing_in_it_is_a_secret(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        onboard(client, admin_auth)
+
+        await self._stall_reporting(client, github, self.WORST, time.perf_counter)
+
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            (row,) = session.execute(select(CiCheckRun)).scalars().all()
+        assert row.detail == self.WORST
+
+
+class TestWhatTheCheckSaysAboutTheDetail:
+    """TheHub #62782 N2 to N4: the words and the one copy of a helper."""
+
+    def test_the_label_says_what_was_changed_before_it_says_shown_as_sent(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        """The detail is masked and its CRLF folded before it is shown, so
+        "shown as sent" alone is not true. The label says what was changed."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        assert _end(client, token, detail=FAILING_IDS).status_code == 200
+
+        (run,) = _runs(github)
+        assert f"\n\n{DETAIL_LABEL}\n\n" in run["summary"]
+        assert ci_check_run.DETAIL_LABEL == DETAIL_LABEL
+        assert "masked" in DETAIL_LABEL and "folded" in DETAIL_LABEL
+
+    def test_the_schema_does_not_claim_every_invisible_character_is_refused(self) -> None:
+        """Only Unicode format characters, private-use and unassigned code
+        points, separators and controls are refused. A letter that draws as
+        nothing (U+3164) and a non-ASCII space are text, and are accepted."""
+        description = CheckRunReport.model_fields["detail"].description or ""
+
+        assert "other invisible characters" not in description
+        assert "not every character that draws as blank" in description
+
+    @pytest.mark.parametrize("char", ["\u3164", "\u00a0", "\u2003", "\u2800"])
+    def test_a_character_that_draws_as_blank_but_is_not_refused_is_accepted(
+        self, client: TestClient, admin_auth: dict[str, str], char: str
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        assert _end(client, token, detail=f"tests/test_a.py::ok{char}test_b").status_code == 200
+
+    def test_there_is_one_longest_backtick_run_and_both_modules_use_it(self) -> None:
+        assert schemas.longest_backtick_run("a``b```c`") == 3
+        assert schemas.longest_backtick_run("none") == 0
+        assert ci_check_run.longest_backtick_run is schemas.longest_backtick_run
 
 
 class TestDetailIsBounded:
