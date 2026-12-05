@@ -98,6 +98,11 @@ exit 1
     }
 }
 
+AfterAll {
+    # git writes its objects read-only, which TestDrive's own cleanup cannot delete.
+    Remove-Item -LiteralPath $script:Base -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Describe 'deploy.ps1 refuses a downgrade unless -AllowDowngrade (TheHub #62904)' {
 
     It 'refuses a -Tag that is an ancestor of the running sha, before anything moves' {

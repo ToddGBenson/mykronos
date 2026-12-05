@@ -624,13 +624,28 @@ and a second one exits 75 with nothing pulled.
 The watcher judges the result itself: both containers healthy and the
 backend's `MYKRONOS_BUILD_SHA` equal to the sha it asked for. If the stack
 changed and is not healthy on the new sha, it **rolls back** by running
-`deploy.ps1` again with the sha that was running before (recorded before the
+`deploy.ps1 -Restore` with the sha that was running before (recorded before the
 attempt), with `-GateWaitMinutes 0`, and opens one Hub incident (room devops,
 `source_ref mykronos-auto-deploy:<sha>`). If `deploy.ps1` refused before it
 changed anything (the risk gate, a failed pull), production is untouched and
-there is nothing to roll back; the incident still opens. The rollback goes
-through the risk gate like any deploy and is not forced, so a previous sha the
-gate never scored is refused and the incident says `rollback_failed`.
+there is nothing to roll back; the incident still opens. `-Restore` does not
+ask the risk gate (D-183): it ships only the sha the failed deploy's ledger
+line recorded replacing, and refuses anything else (`restore_refused`, and the
+incident says `rollback_failed`).
+
+**A hand rollback names `-AllowDowngrade` (TheHub #62904).** `deploy.ps1`
+refuses a `-Tag` that production already contains (an ancestor of the running
+`MYKRONOS_BUILD_SHA`, and not that sha) before anything moves
+(`downgrade_refused`), so a stale offer can never undo what runs. To roll back
+on purpose to any older sha:
+
+    .\deploy\mykronos\deploy.ps1 -Tag <older sha> -AllowDowngrade
+
+The risk gate still judges it (`-Force` is separate), and the ledger records
+`downgrade_allowed`. Right after a failed deploy, `-Restore` is the shorter way
+back and needs no `-AllowDowngrade`. If `deploy.ps1` cannot tell whether the
+sha is older (it is not in the checkout even after `git fetch origin`), it
+refuses as `downgrade_unverified`; `-AllowDowngrade` passes that too.
 
 The failed sha is **not retried**. A new promoted main head re-arms the
 watcher. To retry the same sha after fixing the cause, remove its entry from
@@ -647,7 +662,8 @@ moves nothing either. The watcher needs the failing exit and the line
 together; the memo then
 records `result: not_attempted`, `attempted: false` and `reason: <kind>`
 (`risk_refused`, `risk_not_judged`, `lock_held`, `pull_failed`,
-`override_unrecorded`, `env_missing`, `usage`), the Hub run summary carries
+`override_unrecorded`, `env_missing`, `usage`, `downgrade_refused`,
+`downgrade_unverified`), the Hub run summary carries
 `attempted` and `reason`, the decision ignores that entry, and the next tick
 that passes every rule tries the same head again. No hand edit is needed.
 Anything else is an attempt: once `deploy.ps1` is past those checks, a
@@ -684,7 +700,7 @@ checks and removes the lock directory.
 - `running_unread` while the backend container is down: with no running sha
   there is nothing to roll back to, so the watcher will not deploy over it.
   Deploy by hand.
-- A hand rollback is not undone: the rolled-back-from sha was attempted, and
+- A hand rollback (`-AllowDowngrade`, or `-Restore`) is not undone: the rolled-back-from sha was attempted, and
   the watcher waits for a newer promote.
 
 ---
