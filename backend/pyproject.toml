@@ -126,7 +126,8 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "N"]
+# PLE2502, PLE2510, PLE2512-PLE2515 (PLE2511 does not exist in ruff): refuse literal bidi and invisible characters in source (TheHub #62783).
+select = ["E", "F", "I", "UP", "B", "SIM", "N", "PLE2502", "PLE2510", "PLE2512", "PLE2513", "PLE2514", "PLE2515"]
 
 [tool.mypy]
 python_version = "3.11"
