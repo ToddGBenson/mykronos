@@ -12,6 +12,7 @@ carries, and the carry is recorded on its chain.
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -19,7 +20,8 @@ from sqlalchemy import select
 
 from mykronos.approvals import pull_requests
 from mykronos.approvals.engine import canonical_digest
-from mykronos.db.models import ApprovalEvent, ApprovalRequest
+from mykronos.approvals.policy import cached_policy
+from mykronos.db.models import ApprovalEvent, ApprovalRequest, AuditLogEntry
 from mykronos.github.client import (
     Comparison,
     GitHubError,
@@ -35,7 +37,7 @@ from tests.test_pull_request_review import _agent, _checks, _decide, _poll, _req
 SHA = "a" * 40
 SIDE, MAIN = "feat/stack", "main"
 SIDE_BASE, MAIN_BASE, MOVED_BASE = "1" * 40, "2" * 40, "3" * 40
-TIP, NEXT_TIP = "4" * 40, "5" * 40
+TIP, NEXT_TIP, LATER_TIP = "4" * 40, "5" * 40, "6" * 40
 DOCS = ["docs/a.md"]
 #: What the head changes against main when the side branch carried a policy edit.
 DOCS_AND_POLICY = ["docs/a.md", "approval-policy-v1.yaml"]
@@ -108,6 +110,52 @@ def _events(client, request_id: str) -> list[tuple[str, dict[str, Any]]]:
 def _pending(client, admin_auth) -> list[dict[str, Any]]:
     listed = client.get("/api/approvals?state=pending", headers=admin_auth).json()
     return [r for r in listed if r["duty"] == pull_requests.DUTY]
+
+
+def _publish_due(client) -> int:
+    """One run of the `pull-request-stamps` job's publish step."""
+    policy = cached_policy(client.app.state.settings.approval_policy_path)
+    return asyncio.run(
+        pull_requests.publish_due(client.app.state.db, policy, client.app.state.github_factory)
+    )
+
+
+def _audit(client, request_id: str) -> list[tuple[str, dict[str, Any]]]:
+    with client.app.state.db.session() as session:
+        return [
+            (a, d)
+            for a, d in session.execute(
+                select(AuditLogEntry.action, AuditLogEntry.detail)
+                .where(AuditLogEntry.entity_id == request_id)
+                .order_by(AuditLogEntry.created_at)
+            ).all()
+        ]
+
+
+def _requests_at_head(client) -> list[str]:
+    with client.app.state.db.session() as session:
+        return list(
+            session.execute(
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.subject_ref == f"{REPO}#7@{SHA}"
+                )
+            ).scalars()
+        )
+
+
+def _fails_once(monkeypatch, owner: Any, name: str, exc: Exception) -> list[int]:
+    """`owner.name` raises `exc` on its first call, then behaves as before."""
+    real = getattr(owner, name)
+    calls: list[int] = []
+
+    async def once(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise exc
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, once)
+    return calls
 
 
 class TestARetargetVoidsTheApproval:
@@ -323,6 +371,150 @@ class TestApprovalsGrantedBeforeTheDeploy:
         assert _state(client, old["id"]) == "superseded"
         assert _events(client, old["id"])[-2][1]["reason"] == "unbound"
         assert _checks(github)[-1]["conclusion"] is None
+
+
+class TestAVoidThatSettles:
+    """TheHub #62713: a base void reaches GitHub even when its first post
+    fails, a voided head is asked about without the grace period, and a
+    comparison with no merge base settles instead of re-voiding every pass."""
+
+    def test_an_unheard_base_void_is_retried(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC1 and AC5: the failure post errors once; the job re-posts it, so
+        the check does not stay at the old success."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _fails_once(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 502", status=502)
+        )
+
+        assert _poll(client, utcnow()) == []
+        assert _state(client, old["id"]) == "superseded"
+        assert _checks(github)[-1]["conclusion"] == "success", "GitHub did not hear the void"
+
+        _publish_due(client)
+
+        latest = _checks(github)[-1]
+        assert latest["conclusion"] == "failure"
+        assert "base changed" in latest["title"]
+        posted = len(_checks(github))
+        _publish_due(client)
+        assert len(_checks(github)) == posted, "re-posted until it lands, then not again"
+        stamps = [a for a, _ in _audit(client, old["id"]) if a.startswith("approval.stamp")]
+        assert stamps[-2:] == ["approval.stamp_failed", "approval.stamped"]
+
+    def test_a_base_voided_head_skips_the_grace(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC2: no request could be opened in place of the voided one; the
+        next pass opens it at once rather than waiting out REQUEST_GRACE."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _fails_once(
+            monkeypatch, pull_requests, "propose", GitHubError("pulls -> 502", status=502)
+        )
+        now = utcnow()
+
+        assert _poll(client, now) == []
+        assert _state(client, old["id"]) == "superseded"
+        assert _checks(github)[-1]["conclusion"] == "failure"
+
+        opened = _poll(client, now + timedelta(minutes=1))
+
+        assert len(opened) == 1, "asked again on the next pass, inside the grace period"
+        assert [(r["id"], r["tier"]) for r in _pending(client, admin_auth)] == [
+            (opened[0], "governance")
+        ]
+        assert _checks(github)[-1]["conclusion"] is None
+
+    def test_no_merge_base_settles(self, client, admin_auth, github) -> None:
+        """AC3: GitHub names no merge base for three passes. One void, one
+        failure check saying so, and no request per pass; asked again an
+        hour on, at most."""
+        github.repos[REPO].branch_heads = {MAIN: TIP}
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        github.repos[REPO].branch_heads = {MAIN: NEXT_TIP}
+        _diff(github, MAIN, DOCS, "")
+        posted = len(_checks(github))
+        now = utcnow()
+
+        for minutes in (0, 2, 4):
+            assert _poll(client, now + timedelta(minutes=minutes)) == []
+
+        assert _requests_at_head(client) == [old["id"]], "no request per pass"
+        assert _state(client, old["id"]) == "superseded"
+        voids = [p for e, p in _events(client, old["id"]) if e == "base_moved"]
+        assert [p["reason"] for p in voids] == ["merge_base_unknown"]
+        new = _checks(github)[posted:]
+        assert [c["conclusion"] for c in new] == ["failure"], "one failure check"
+        assert "merge base unknown" in new[0]["title"].lower()
+
+        again = _poll(client, now + timedelta(minutes=61))
+        assert len(again) == 1, "asked again once the hour is up"
+        assert _poll(client, now + timedelta(minutes=63)) == []
+        assert _state(client, again[0]) == "superseded"
+        assert len(_requests_at_head(client)) == 2
+        assert _checks(github)[-1]["conclusion"] == "failure"
+
+    def test_base_void_is_audited(self, client, admin_auth, github) -> None:
+        """A guard: the void is in the audit log with its reason."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+
+        _poll(client, utcnow())
+
+        assert ("approval.base_changed", {"reason": "retargeted"}) in _audit(client, old["id"])
+
+    def test_a_failing_tip_read_voids_nothing(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """A guard: a base tip GitHub did not give is not a moved base. The
+        request is left exactly as it was, and the next pass asks again."""
+        github.repos[REPO].branch_heads = {MAIN: TIP}
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        github.repos[REPO].branch_heads = {MAIN: NEXT_TIP}
+        _fails_once(
+            monkeypatch, github, "get_branch_sha", GitHubError("git/ref -> 502", status=502)
+        )
+        before = _events(client, old["id"])
+        posted = len(_checks(github))
+
+        assert _poll(client, utcnow()) == []
+
+        assert _state(client, old["id"]) == "approved"
+        assert _events(client, old["id"]) == before, "no change recorded"
+        assert len(_checks(github)) == posted
+
+        assert _poll(client, utcnow()) == []
+        assert _events(client, old["id"])[-1][1]["base_sha"] == NEXT_TIP, "asked again"
+
+    def test_the_carry_records_the_tip_it_compared(self, client, admin_auth, github) -> None:
+        """The tip moves between the read and the comparison. What is recorded
+        as seen is the tip the gate compared, so the next pass compares like
+        with like (and, at worst, asks GitHub once more)."""
+        github.repos[REPO].branch_heads = {MAIN: TIP}
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        github.repos[REPO].branch_heads = {MAIN: NEXT_TIP}
+        github.repos[REPO].comparisons[(MAIN, SHA)] = Comparison(
+            files=[
+                PullRequestFile(
+                    filename="docs/a.md", status="modified", additions=1, deletions=1, patch="@@ +x"
+                )
+            ],
+            merge_base_sha=MAIN_BASE,
+            base_sha=LATER_TIP,
+        )
+
+        assert _poll(client, utcnow()) == []
+
+        assert _state(client, old["id"]) == "approved"
+        event, carry = _events(client, old["id"])[-1]
+        assert event == "base_moved" and carry["carried"] is True
+        assert (carry["previous_base_sha"], carry["base_sha"]) == (TIP, NEXT_TIP)
 
 
 class TestTheClientReadsTheBase:
