@@ -724,6 +724,20 @@ services:
       args: { MYKRONOS_REF: v18 }
     profiles: [ci-tools]
 
+  # [TheHub #62438] TheHub's pre-baked unit environment, not a service: the
+  # profile keeps `up` from starting it. Declared so the containers lane
+  # scans it as a tool. No x-mykronos-build recipe: its build context is a
+  # temp directory deploy/images/thehub-ci/build.sh assembles from TheHub
+  # develop's requirements.txt blob (from git, never a working tree) and
+  # that directory's Dockerfile and test-constraints.txt, which image-refresh
+  # cannot make, so a refresh is Delivery's build.sh run and a pin-only
+  # commit (gate-smoke's thehub-ci-drift says when). The tag and digest are
+  # thehub.yml's `thehub_ci`; a test holds the two to one value.
+  thehub-ci:
+    image: ${REGISTRY:-localhost:5000}/mykronos/thehub-ci:1-p20261203@sha256:1d411d3bd947e044ca0ead2ebfb9358d4955ff943bcc29d53befb1b43f0f51ce
+    x-mykronos-role: tool
+    profiles: [thehub-ci]
+
 volumes:
   vault-data:
   registry-data:

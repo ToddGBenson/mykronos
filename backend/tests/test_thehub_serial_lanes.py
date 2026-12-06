@@ -88,6 +88,9 @@ LIGHT_HOST_TASKS = {
     # TheHub #62433: a `git ls-remote` of the branch head, and a fetch only
     # when it moved (5m cap; each call has its own 45s deadline).
     "superseded",
+    # TheHub #62438: a hash of develop's requirements.txt and, on drift,
+    # one POST to the Hub (10m cap: the start wait, not the work).
+    "thehub-ci-drift",
 }
 LIGHT_HOST_CAP_MINUTES = 15
 
