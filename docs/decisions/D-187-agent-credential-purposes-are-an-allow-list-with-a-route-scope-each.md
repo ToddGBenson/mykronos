@@ -226,7 +226,8 @@ this an agent-minted child named `security-champion` (which the inventory
 measures) would be invisible to the report, and after Part 2 it would hold
 `finding-dispositions` and `risk-acceptance-proposals`, which its `author`
 parent does not. The same rule covers a row written by code that does not
-mint.
+mint, but only when that code sets `lineage` or `platform_started`: a row
+written with neither reads as a person's, whoever wrote it.
 
 #### 1.3 Validation at load (each failure stops startup)
 
@@ -284,10 +285,13 @@ mint.
    row is free text, and containment would make `auto-triage`,
    `triage-helper`, `secrets-scan` or `ci-triage-watch` stop every deploy,
    because `triage` and `secrets` are six letters or more. Those rows are
-   off-list and follow the mode (`report` by default); none of them is equal
-   to or one edit from a listed `viewer` purpose. A live row that is off-list
-   only by its minter (§1.2) has an exact listed name, so it is not a near
-   miss either: it follows the mode.
+   off-list: in the deploy check they follow the deploy check's mode
+   (`report` until the layer ships, `refuse` after), and at request time the
+   layer refuses them. None of them is equal to or one edit from a listed
+   `viewer` purpose. A live row that is off-list only by its minter (§1.2)
+   has an exact listed name, so it is not a near miss either: in the deploy
+   check it follows the deploy check's mode, and at request time the layer
+   refuses it (§1.5 has the table).
 4. Every route-group entry is a route the app serves, checked against
    `app.routes` at startup. A `writes` group holds only mutating methods, and
    a `reads` group only GETs.
@@ -358,11 +362,13 @@ it gives the actor, the instance, `ascii(purpose)`, the minter, the expiry and
   - `refuse`: startup raises with the same list. The container never becomes
     healthy, and `deploy.ps1`'s existing switch-back keeps the old images and
     writes `event=switch_back` to the ledger.
-- **A near miss always refuses,** whatever the mode. A near miss is a live
-  credential whose purpose is not exactly listed and whose skeleton is equal
-  to, or one edit from (both six letters or more), a listed `viewer`
+- **A near miss always refuses,** whatever the deploy check's mode. A near
+  miss is a live credential whose purpose is not exactly listed and whose
+  skeleton is equal to, or one edit from (both six letters or more), a listed `viewer`
   purpose's. Containment does not apply to a live row (§1.3, rule 3), and a
-  row that is off-list only by its minter is not a near miss. It is the one
+  row that is off-list only by its minter is not a near miss: in the deploy
+  check it follows the deploy check's mode (`report` until the layer ships,
+  `refuse` after), and at request time the layer refuses it. It is the one
   case that fails open today: someone meant a read-only credential and got
   a writer. The fix is a person's revoke
   (`POST /api/agents/credentials/{instance}/revoke`).
@@ -384,6 +390,22 @@ to `refuse` in the same change that starts refusing off-list credentials at
 request time. From then on, a deploy that would strand a live agent stops
 before it serves. (Open question 1.) The security review agreed: before
 request time refuses, a refused deploy protects nothing.
+
+**A live row that is off-list only by its minter** (an exact listed name,
+minted by a kind outside its `minted_by`) meets two checks, and they act at
+different times:
+
+| Check | Until the layer ships (Part 2) | From the layer's pull request |
+|---|---|---|
+| The deploy check (the deploy check's mode) | reported; the deploy continues (`report`) | the default is `refuse`: the deploy stops |
+| Request time (the layer's point 1, option A) | nothing: there is no layer yet | 403 from the first day, in no report-only window |
+| The near-miss rule ("a near miss always refuses the deploy") | never: it is not a near miss | never |
+
+There is no contradiction between "it follows the deploy check's mode"
+and "request time refuses it from the first day": the first is the deploy
+check, the second is the layer. Mint refuses such rows from 63020 on and credentials live at most
+168 hours, so by the time the layer ships (once the report reads zero, §1.6
+step 4) no row that mint produced can still be one.
 
 #### 1.6 Migration of the purposes that exist today
 
@@ -420,9 +442,11 @@ four ways:
 
 0. **Before 63020 merges, a person lists the live purposes.** The existing
    listing, `GET /api/agents/credentials` with the operator's credential,
-   shows each live row's purpose, minter, lineage and `platform_started`, and
-   never a token. The person revokes any near miss of a listed `viewer`
-   purpose (§1.5) before the merge. Deploys are unattended, so one near miss
+   shows each live row's `purpose`, `minted_by` and `lineage` (its response
+   model, `AgentOut`, has no `platform_started`), and never a token. That is
+   enough for this step: a near miss is read from the purpose, and an
+   agent-minted row from its `lineage`. The person revokes any near miss of
+   a listed `viewer` purpose (§1.5) before the merge. Deploys are unattended, so one near miss
    left live stops the 63020 deploy, and every deploy after it, until a
    person revokes it. If a near miss comes back after a revoke, an agent on
    the old image is minting it: revoke that agent's root credential (the
@@ -430,7 +454,8 @@ four ways:
 1. Merge and deploy 63020. The startup check reports.
 2. The mint step changes as above.
 3. A person revokes whatever the report names, or lets it expire.
-4. Part 2 ships once the report reads zero.
+4. Part 2 ships once the report reads zero. This is an acceptance criterion
+   of 63018 (criterion 6 below), not only an order.
 
 #### 1.7 What 63020 does not change, and its tests
 
@@ -487,6 +512,10 @@ class in `approval-policy-v1.yaml`. That edit is itself a governance change.
 4. A STRIDE note (§2.2).
 5. A production check (see open question 4: the path the story names is not a
    route).
+6. **Added by this ADR:** before Part 2 ships, the deploy-check report reads
+   zero off-list rows (§1.5), minter-only rows included, on the production
+   database. The evidence is the `mykronos agent-purposes check` output with
+   its exit code 0, taken before the layer's pull request merges.
 
 #### The options
 
@@ -615,9 +644,11 @@ the start (option A, "Delivery in two pull requests").
      §1.2 are then measured rather than estimated from "no recorded use"
      (open question 2). After the window, a governance pull request adjusts
      `writes` from the data and the layer enforces for every purpose. The
-     off-list rule in step 1 (a purpose not listed, or a minter outside
-     `minted_by`) enforces from the first day for every purpose; it is not
-     part of the report-only window.
+     layer's off-list refusal (point 1 of the layer above: a purpose not
+     listed, or a minter outside `minted_by`) answers 403 at request time
+     from the day the layer ships, for every purpose; it is not part of the
+     report-only window. The same pull request sets the deploy check's mode
+     to `refuse` by default (§1.5).
 
 #### Option B: the role from the list, and per-route dependencies
 
@@ -704,7 +735,7 @@ then `adminauth`, then the handler.
 | | An agent on the old image mints a near miss (`v3rifier`) again after each revoke, so every deploy of 63020 stops | n/a | Low, visible (the report names it, the audit log names the minter) and no worse than today: it lasts until a person revokes the minting agent's root credential, which the row's `lineage` names; step 0 (§1.6) finds it before the merge | ends once 63020 serves: mint refuses the spelling |
 | **E**levation of privilege | A read-only purpose writes beside the perimeter token or with no gate | **61 routes** (the finding) | unchanged (63020 changes no request-time check) | refused before routing |
 | | A writer writes routes outside its job | any agent writes all 61 | unchanged | `writes` only |
-| | A live credential holds a purpose its minter may not mint (an agent-minted `security-champion`) | any agent beside the token mints it; it writes the 61 | mint refuses it (`minted_by`, `may_mint`); a live one is off-list in the deploy check | off-list: refused at request time (option A, step 1) |
+| | A live credential holds a purpose its minter may not mint (an agent-minted `security-champion`) | any agent beside the token mints it; it writes the 61 | mint refuses it (`minted_by`, `may_mint`); a live one is off-list in the deploy check | off-list: refused at request time (option A, the layer's point 1) |
 | | An agent takes a person's decision | refused: 20 `HumanDep` and 6 admin-only handlers | unchanged | unchanged |
 
 #### 2.3 The gate's raw-path logging
@@ -733,8 +764,17 @@ LF or ESC in it.
 
 ### Open questions for the operator (through the PO)
 
-1. **The deploy check's default.** `report` until Part 2 ships, then
-   `refuse` (recommended), or `refuse` from the start?
+1. **The deploy check's mode by default.** `report` until Part 2 ships, then
+   `refuse` (recommended), or `refuse` from the start? The question is only
+   about the deploy check; request time refuses off-list rows from the day
+   the layer ships either way (§1.5). **What "`refuse` from the start"
+   costs:** every live off-list row stops the 63020 deploy, and every deploy
+   after it, until a person revokes the row or it expires. That includes
+   rows off-list only by their minter: for example, a sub-agent credential
+   that an agent minted today under another purpose (an agent-minted
+   `security-champion`), which stays live for up to 168 hours. Before the
+   layer ships such a row can do nothing a person-minted credential of the
+   same name cannot, so the stopped deploy protects nothing in that time.
 2. **The writes that rest on no recorded use.** `delivery`,
    `hubops-reviewer`, `secrets`, `ux` and `ci-triage` are proposed read-only.
    Should Delivery request reviews with its own credential (it would gain
@@ -765,10 +805,15 @@ LF or ESC in it.
    `DELETE /api/exposure/endpoints/<a random uuid>`. The expected answers
    under option A:
 
-   | Purpose | Beside the perimeter token | Alone at the gate |
-   |---|---|---|
-   | `delivery`, `verifier` (`alone_at_gate: true`) | 403, the purpose layer's text | 403, the gate's "reads only" |
-   | `hubops-reviewer`, `secrets`, `ux`, `ci-triage`, `docs`, `triage` | 403, the purpose layer's text | **401**, the gate's |
+   | Purpose | Beside the perimeter token | Alone at the gate, off the tunnel (the mint step calling the backend directly) | Alone, through the tunnel |
+   |---|---|---|---|
+   | `delivery`, `verifier` (`alone_at_gate: true`) | 403, the purpose layer's text | 403, the gate's "reads only" | **401**, the gate's |
+   | `hubops-reviewer`, `secrets`, `ux`, `ci-triage`, `docs`, `triage` | 403, the purpose layer's text | **401**, the gate's | **401**, the gate's |
+
+   The "alone" 403 for `delivery` and `verifier` holds only off the tunnel.
+   Through the tunnel every purpose alone gets 401 (the carrier table in the
+   context section), so a check run through the tunnel must expect 401 there,
+   or a correct fix fails it.
 
    The layer sits behind the gate, and the gate answers first, so a
    purpose that may not pass the gate alone gets the gate's 401 there, fix
