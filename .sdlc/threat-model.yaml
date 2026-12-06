@@ -376,7 +376,11 @@ trust_boundaries:
       GETs in gate.AGENT_READ only, served as a viewer and audited per use;
       any other request it makes is a 403, and a request carrying a proxy
       header (Cf-Connecting-Ip, X-Forwarded-For) is not offered this, so the
-      tunnel still requires the token.
+      tunnel still requires the token. Those two are read-only at this gate
+      only: beside the token, or on an exempt path, they are full agents.
+      Since TheHub #62766 a verifier-purpose credential reads on the same
+      terms and is refused every other request with a 403 wherever it goes
+      (gate.VerifierScope, behind the gate, installed with or without it).
     exposure: internet
     evidence_ref: backend/mykronos/gate.py
 

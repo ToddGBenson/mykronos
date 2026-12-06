@@ -41,6 +41,28 @@ TOKEN_BYTES = 32
 DEFAULT_TTL_HOURS = 12
 MAX_TTL_HOURS = 24 * 7
 
+#: [TheHub #62766] The read-only purpose, and deny-by-default: a credential
+#: of this purpose may make the GETs in `gate.AGENT_READ` and nothing else,
+#: whatever else the request carries (`gate.VerifierScope`), and is served as
+#: a viewer (`adminauth.require_principal`). Every other purpose stays free
+#: text and is a full agent, as before.
+VERIFIER_PURPOSE = "verifier"
+
+
+def purpose_key(purpose: object) -> str:
+    """A purpose as it reads: invisible characters dropped, whitespace single,
+    casefolded. `Verifier`, or `verifier` with a zero-width space in it,
+    prints as `verifier` and is not it byte for byte."""
+    kept = "".join(c for c in str(purpose or "") if c.isprintable() or c.isspace())
+    return " ".join(kept.split()).casefold()
+
+
+def is_verifier(provenance: dict[str, Any]) -> bool:
+    """Whether a credential is held to the verifier's reads. By how its purpose
+    reads, not its exact bytes: a restriction that a near miss escaped would
+    fail open, so this one fails closed."""
+    return purpose_key(provenance.get("purpose")) == VERIFIER_PURPOSE
+
 
 class AgentCredentialError(ValueError):
     """A mint or revoke that the rules refuse. The message says which rule."""
@@ -89,6 +111,17 @@ def mint_agent_credential(
     family = (family or "").strip()
     if not family:
         raise AgentCredentialError("`family` is required: which model the agent runs as.")
+    purpose = (purpose or "").strip()
+    if purpose_key(purpose) == VERIFIER_PURPOSE and purpose != VERIFIER_PURPOSE:
+        # [TheHub #62766] A near miss of a purpose that RESTRICTS is the one
+        # mistake here that fails open: the operator meant a read-only
+        # credential and would be handed one that may write.
+        raise AgentCredentialError(
+            f"`purpose` {purpose!r} reads as {VERIFIER_PURPOSE!r} but is not spelled that "
+            f"way. A {VERIFIER_PURPOSE!r} credential is read-only and a near miss would "
+            f"be issued as an agent that may write: spell it exactly {VERIFIER_PURPOSE!r}, "
+            "or choose another purpose."
+        )
     if not 0 < ttl_hours <= MAX_TTL_HOURS:
         raise AgentCredentialError(
             f"`ttl_hours` must be between 0 and {MAX_TTL_HOURS}; an agent credential "
@@ -104,6 +137,13 @@ def mint_agent_credential(
         lineage: list[str] = []
         principal_for = (on_behalf_of or minted_by.actor).strip()
     elif minted_by.is_agent:
+        if not minted_by.may_write:
+            # [TheHub #62766] An agent served read-only - a verifier, or a
+            # read-only purpose let through the perimeter on its credential
+            # alone - mints nothing: its child could name any purpose and write.
+            raise AgentCredentialError(
+                "This agent is served read-only and may not mint agent credentials."
+            )
         if on_behalf_of and on_behalf_of != minted_by.provenance.get("on_behalf_of"):
             raise AgentCredentialError(
                 "An agent may mint only for its own principal: a sub-agent acts for "
@@ -130,7 +170,7 @@ def mint_agent_credential(
                 instance=instance,
                 lineage=lineage,
                 on_behalf_of=principal_for,
-                purpose=purpose.strip(),
+                purpose=purpose,
                 minted_by=minted_by.actor,
                 minted_at=now,
                 expires_at=expires_at,
@@ -146,7 +186,7 @@ def mint_agent_credential(
             family=family,
             lineage=lineage,
             on_behalf_of=principal_for,
-            purpose=purpose.strip(),
+            purpose=purpose,
             expires_at=expires_at.isoformat(),
         )
     return MintedCredential(

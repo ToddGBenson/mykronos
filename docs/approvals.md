@@ -152,6 +152,32 @@ the repository's mode, changes after it was posted, so an approval turns a
 times, then left until the next push. Request links in the check need
 `MYKRONOS_DASHBOARD_URL`; without it the check carries no links and says so.
 
+## A credential that only reads: `verifier`
+
+An agent that checks the platform's answers and must never change them gets a
+credential of purpose `verifier`, minted by a person:
+
+```
+POST /api/agents/credentials     {"family", "purpose": "verifier", "ttl_hours"}
+```
+
+It is deny-by-default (TheHub #62766). It may make the GETs in
+`mykronos.gate.AGENT_READ` (the approvals and their evidence and chain, risk
+acceptances, the briefings, triage, a finding, and a repository's findings,
+open findings, scan health and risk acceptances, and `whoami`) and nothing
+else. Every other request is a 403 before routing, whatever else it carries:
+alone, beside the perimeter token, on an exempt path, or on a host with no
+gate. It is served as a viewer, so raw output is withheld, and it cannot
+approve, decide, disposition, accept a risk, or mint. Alone it reads from the
+host directly; through the tunnel the perimeter token is still wanted. Every
+refused request is in the audit log as `verifier.refused`, or as
+`perimeter.agent_refused` where the perimeter refused it first.
+
+A purpose that only reads as `verifier` (`Verifier`, or one with an invisible
+character in it) is refused at mint: it would otherwise be issued as an agent
+that may write. The other purposes are free text, as before. No delegation
+makes a verifier an approver: the decision route is one it is refused.
+
 ## Letting an agent approve
 
 1. A person proposes a delegation: `POST /api/approvals/delegations` with the
