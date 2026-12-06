@@ -846,7 +846,7 @@ anchors:
             for f in HEAD pr-number; do
               [ -f "pr/.git/$f" ] && cp "pr/.git/$f" "pr-tree/.git/$f"
             done
-            for d in process-gates judge; do
+            for d in process-gates judge inventory; do
               [ -d "pr/.git/$d" ] && cp -R "pr/.git/$d" "pr-tree/.git/$d"
             done
             echo "exported pull request $(cat pr/.git/pr-number 2>/dev/null) at $(cat pr/.git/HEAD) with no history"
@@ -866,10 +866,10 @@ anchors:
     image: image-fetcher
     config:
       platform: linux
-      # `when` and `fallback` were pr-gates' until TheHub #62416: with
-      # ONLY_IF set and missing from `when` there is nothing to judge, so
-      # the small `fallback` image is handed over instead of TheHub's. No
-      # call site sets ONLY_IF now, so that branch never runs.
+      # `when` and `fallback`: with ONLY_IF set and missing from `when` there
+      # is nothing to judge, so the small `fallback` image is handed over
+      # instead of TheHub's. pr-gates sets it (TheHub #62988): the image is
+      # fetched only when pick made a merged tree for api-inventory.
       inputs:
         - { name: when, optional: true }
         - { name: fallback, optional: true }
@@ -3164,6 +3164,15 @@ jobs:
         attempts: *retry_fetch
       - get: python313
         attempts: *retry_fetch
+      # [TheHub #62988] develop's newest built commit, for its image only:
+      # the API inventory check runs the merged tree in it. Never a trigger,
+      # never judged (test_release_gates' guard allows exactly this get).
+      - get: built
+        resource: source
+        passed: [build]
+        attempts: *retry_fetch
+      - get: image-fetcher
+        attempts: *retry_fetch
       - <<: *preflight
         tags: [thehub]
       # Before `pick`, so a tick with no remote worker fails in 5m and posts
@@ -3504,6 +3513,52 @@ jobs:
                   mkdir -p pr/.git/judge
                   git -C pr archive "$BASE_SHA" | tar -x -C pr/.git/judge
                   # -- process-gate inputs, end
+
+                  # -- api-inventory tree, begin
+                  # [TheHub #62988] The API inventory check (#893 changed an
+                  # existing route's security and nothing caught it before the
+                  # merge) runs on the head MERGED with develop, in develop's
+                  # built image. The merge is made here, where git and the deploy
+                  # key already are; the task that runs the pull request's code
+                  # holds no credential. Only the trees of the two tips and their
+                  # merge base are needed, each fetched at depth 1. A change to
+                  # the dependencies or the Dockerfile cannot be judged in
+                  # develop's image: NOT JUDGED here, said so, and judged by the
+                  # post-merge api-inventory job in the commit's own image. Not
+                  # "cancelled": the check is required on develop (63016), and a
+                  # cancelled check would leave a dependency PR unmergeable.
+                  inv=pr/.git/inventory
+                  mkdir -p "$inv"
+                  printf '%s %s\n' "$BASE_SHA" "$MERGE_BASE" > "$inv/range"
+                  deps=$(grep -E '^backend/(requirements[^/]*\.txt|Dockerfile)$' "$pg/changed" | paste -sd ' ' -) || deps=""
+                  if [ -n "$deps" ]; then
+                    echo "api-inventory not judged: #$NUM changes $deps, so develop's built image does not hold what it would run with; the post-merge api-inventory job judges this in the commit's own image." > "$inv/not-judged"
+                  elif ! GIT_SSH_COMMAND="$ssh_cmd" git -C pr fetch -q --depth 1 "$REPO_URI" "$MERGE_BASE"; then
+                    echo "NO VERDICT: #$NUM's merge base $MERGE_BASE could not be fetched, so no merged tree was made and its API inventory was not checked." > "$inv/no-verdict"
+                  else
+                    mrc=0
+                    # Not piped into head: a conflict prints more than one line,
+                    # and an early close would turn exit 1 into a SIGPIPE.
+                    merged=$(git -C pr merge-tree --write-tree --merge-base="$MERGE_BASE" "$BASE_SHA" "$SHA") || mrc=$?
+                    TREE=${merged%%$'\n'*}
+                    if [ "$mrc" -eq 0 ] && [ -n "$TREE" ]; then
+                      # Not `git archive`: it honours the tree's own .gitattributes,
+                      # so a PR could mark a route file export-ignore and hide it
+                      # from the check. A private index and checkout-index write
+                      # every file of the tree.
+                      mkdir -p "$inv/tree"
+                      idx="$(mktemp -d)/index"
+                      GIT_INDEX_FILE="$idx" git -C pr read-tree "$TREE"
+                      GIT_INDEX_FILE="$idx" git -C pr checkout-index -a -f --prefix="$(cd "$inv/tree" && pwd)/"
+                      rm -rf "$(dirname "$idx")"
+                      echo "#$NUM merged with $THEHUB_BRANCH at ${BASE_SHA:0:12}: tree ${TREE:0:12} for the API inventory check"
+                    elif [ "$mrc" -eq 1 ]; then
+                      echo "NO VERDICT: #$NUM does not merge cleanly with $THEHUB_BRANCH at $BASE_SHA, so there is no merged tree whose API could be checked. Update the branch." > "$inv/no-verdict"
+                    else
+                      echo "NO VERDICT: git merge-tree exited $mrc for #$NUM against $THEHUB_BRANCH at $BASE_SHA, so no merged tree was made and its API inventory was not checked." > "$inv/no-verdict"
+                    fi
+                  fi
+                  # -- api-inventory tree, end
                 fi
       # [review of mykronos #1177] The pull request without its history: the
       # head's tree and the gate inputs `pick` wrote, made on this host.
@@ -4008,6 +4063,144 @@ jobs:
       # Last, so a refused report is a failed job and the hooks above say so
       # (the `oracle-gate` pattern). NO_COMMIT_OK: a tick that judged nothing
       # owes no report.
+      # [TheHub #62988] The API inventory check on the head merged with
+      # develop (pick made the tree), in develop's newest built image. The
+      # operator's narrow exception to Dev process v2 step 4 (2026-12-06):
+      # ONE develop image, for this task only, on a linux worker
+      # (test_thehub_pr_api_inventory.py pins it). Its verdict is this job's,
+      # in "Concourse / thehub". The image is fetched only when there is a
+      # merged tree to check; otherwise the task gets the small fallback.
+      - load_var: built_sha
+        file: built/.git/ref
+        format: trim
+        reveal: true
+      - <<: *fetch_image
+        input_mapping: { when: pr-tree, fallback: python313 }
+        params:
+          REPOSITORY: ((registry))/thehub
+          TAG: ((.:built_sha))
+          ONLY_IF: .git/inventory/tree/scripts/ci/api-inventory-ephemeral.sh
+      - do:
+          - task: api-inventory
+            tags: [linux]
+            container_limits: {cpu: 512}
+            image: thehub-image
+            input_mapping: { pr: pr-tree }
+            # The pull request's code runs here: no credential, only these.
+            params:
+              API_INVENTORY_DISPOSABLE: "1"
+              MEMORY_GUARD: *memory_guard
+              MEMORY_BUDGET_MB: "1536"
+            config:
+              platform: linux
+              inputs: [{ name: pr }]
+              # memory-infra: the installer never writes there (#61106), and
+              # only a case that judged nothing fills it, so linux-verdict
+              # carries it through and the check says "cancelled", with it.
+              outputs: [{ name: infra, path: memory-infra }, { name: ran }]
+              run:
+                path: bash
+                args:
+                  - -c
+                  - |
+                    set -uo pipefail
+                    # A signal is not an exit, as in the gates task (#62588,
+                    # #62719): the 25m wrapper's SIGTERM leaves no ran/rc, so
+                    # linux_absent reads the timeout as an outage, not a verdict.
+                    trap 'trap - EXIT; exit 143' TERM INT HUP PIPE
+                    trap 'printf "%s\n" "$?" > ran/rc' EXIT
+                    : > ran/commit
+                    if [ -f pr/.git/HEAD ]; then head -c 64 pr/.git/HEAD > ran/commit; fi
+                    if [ ! -f pr/.git/HEAD ]; then
+                      echo "No pull request head needs judging on this run."
+                      exit 0
+                    fi
+                    inv=pr/.git/inventory
+
+                    # NOT JUDGED: said, and the gates' verdict stands (exit 0, no
+                    # reason). Never a pass of the inventory: the post-merge
+                    # api-inventory job judges it in the commit's own image.
+                    if [ -s "$inv/not-judged" ]; then
+                      echo "$(head -c 1000 "$inv/not-judged")"
+                      exit 0
+                    fi
+
+                    no_verdict() {
+                      printf '%s\n' "$2" > memory-infra/reason
+                      echo "::error:: $2"
+                      exit "$1"
+                    }
+
+                    if [ -s "$inv/no-verdict" ]; then
+                      no_verdict 2 "$(head -c 1000 "$inv/no-verdict")"
+                    fi
+                    if [ ! -d "$inv/tree" ]; then
+                      no_verdict 2 "NO VERDICT: pick handed over no merged tree, so the API inventory was not checked."
+                    fi
+                    if [ ! -f "$inv/tree/scripts/ci/api-inventory-ephemeral.sh" ]; then
+                      no_verdict 2 "NO VERDICT: the merged tree has no scripts/ci/api-inventory-ephemeral.sh (TheHub #62487), so its API cannot be checked."
+                    fi
+                    echo "Pull request #$(cat pr/.git/pr-number 2>/dev/null) merged with develop: the API inventory check, in develop's image"
+
+                    tree="$(cd "$inv/tree" && pwd)"
+                    MEMGUARD="$(mktemp -d)"
+                    MEMORY_GUARD_DIR="$MEMGUARD" MEMORY_GUARD_LABEL="the api-inventory backend and check" \
+                      python -c "$MEMORY_GUARD" bash "$tree/scripts/ci/api-inventory-ephemeral.sh" "$tree" < /dev/null 2>&1
+                    rc=$?
+
+                    case "$rc" in
+                      0)
+                        echo "The committed inventory matches the API of this pull request merged with develop." ;;
+                      1)
+                        echo "::error::The API of this pull request merged with develop differs from docs/api/inventory.json."
+                        echo "          The lines above name each operation added, removed or changed. If the"
+                        echo "          change is intended, regenerate the inventory in this pull request."
+                        exit 1 ;;
+                      137)
+                        reason="$(head -c 1000 "$MEMGUARD/reason" 2>/dev/null || true)"
+                        no_verdict 137 "${reason:-INFRASTRUCTURE, NOT A VERDICT: killed: out of memory - the api-inventory backend and check exited 137, so the API was not checked.}" ;;
+                      75)
+                        # The backend died before /health or took over 180 s. Boot
+                        # develop's own tree (the gates' judge) in the same image to
+                        # tell why: if it starts, the pull request broke its backend
+                        # (pr-gates runs no app tests, so this is where it shows);
+                        # if it gives 75 too, develop is ahead of its newest built
+                        # image (build lag), which is not the pull request's to
+                        # answer. Anything else could not tell: cancelled.
+                        judge="$(cd pr/.git/judge 2>/dev/null && pwd)" || judge=""
+                        if [ -z "$judge" ] || [ ! -f "$judge/scripts/ci/api-inventory-ephemeral.sh" ]; then
+                          no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the backend did not start (exit 75) and there is no develop tree to compare with, so the API was not checked."
+                        fi
+                        echo "The backend did not start (exit 75); booting develop's own tree in the same image to tell why."
+                        MEMORY_GUARD_DIR="$MEMGUARD" MEMORY_GUARD_LABEL="develop's backend, for comparison" \
+                          python -c "$MEMORY_GUARD" bash "$judge/scripts/ci/api-inventory-ephemeral.sh" "$judge" < /dev/null 2>&1
+                        jrc=$?
+                        case "$jrc" in
+                          0|1)
+                            echo "::error::The pull request's backend does not start: it exited 75 before /health, where develop's"
+                            echo "          own tree starts in the same image. The lines above have its output."
+                            exit 1 ;;
+                          75)
+                            echo "api-inventory not judged: neither this pull request's backend nor develop's starts in develop's newest built image (exit 75 both): develop is ahead of that image. The post-merge api-inventory job judges this." ;;
+                          *)
+                            no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the backend did not start (exit 75), and develop's tree, booted to compare, exited ${jrc}, so the cause is unknown and the API was not checked." ;;
+                        esac ;;
+                      *)
+                        no_verdict "$rc" "NO VERDICT: api-inventory-ephemeral.sh exited ${rc} without checking the API (2 is a refusal: see the task's output)." ;;
+                    esac
+        # The check's own ~3m (backend boot and the check), plus the wait for a
+        # remote worker and the image artifact's stream to it (~1.45 GB, ~2m
+        # at 100 Mbit/s, ~6.5m at 30), as #62416's integration step was.
+        timeout: 25m
+        on_failure:
+          <<: *linux_absent
+          params: { LINUX_STEP: api-inventory }
+        on_error:
+          <<: *linux_absent
+          params: { LINUX_STEP: api-inventory }
+      - <<: *linux_verdict
+        input_mapping: { expect: pr-tree }
+        params: { EXPECT: .git/HEAD, LINUX_STEP: api-inventory }
       - <<: *check_run
         tags: [thehub]
         input_mapping: { source: pr }

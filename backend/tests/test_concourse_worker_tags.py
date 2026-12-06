@@ -107,6 +107,9 @@ REMOTE_COMPUTE: frozenset[tuple[str, str, str]] = frozenset(
         # same timed wrapper (test_thehub_pr_gates_node_suites.py).
         ("thehub", "pr-gates", "fetch-node"),
         ("thehub", "gate-smoke", "fetch-node"),
+        # TheHub #62988: the API inventory check on the head merged with
+        # develop, in develop's image (the operator's narrow step-4 exception).
+        ("thehub", "pr-gates", "api-inventory"),
         ("thehub", "container-tiers", "linux-worker-probe"),
         ("thehub", "container-tiers", "tiers"),
         ("mykronos", "coverage", "pytest-cov"),
@@ -202,6 +205,8 @@ REMOTE_INPUTS: dict[tuple[str, str, str], dict[str, str | None]] = {
     # TheHub #62807: `pr` only to see whether a head is there to judge.
     ("thehub", "pr-gates", "fetch-node"): {"pr": "pr-tree"},
     ("thehub", "gate-smoke", "fetch-node"): {"pr": "pr-tree"},
+    # TheHub #62988: the merged tree pick made, under pr/.git/inventory.
+    ("thehub", "pr-gates", "api-inventory"): {"pr": "pr-tree"},
     ("thehub", "container-tiers", "linux-worker-probe"): {},
     ("thehub", "container-tiers", "tiers"): {"source": "tree", "commit": None},
     # #1178's mykronos lanes: `source` is mykronos's own git get. Its history
@@ -229,6 +234,7 @@ REMOTE_INPUTS: dict[tuple[str, str, str], dict[str, str | None]] = {
 HOST_DECIDES = {
     ("thehub", "post-merge", "grade"): "report-verdict",
     ("thehub", "pr-gates", "gates"): "linux-verdict",
+    ("thehub", "pr-gates", "api-inventory"): "linux-verdict",
     ("thehub", "gate-smoke", "gates"): "linux-verdict",
     ("thehub", "container-tiers", "tiers"): "linux-verdict",
 }
@@ -476,8 +482,9 @@ def test_exactly_the_declared_remote_tasks_carry_the_remote_tag() -> None:
     tagged = set().union(*(_remote_tagged(p) for p in PIPELINES))
     # Pinned literally as well: widening the list is a reviewed change here.
     # #1177's 9 TheHub steps, #1178's 8 mykronos steps, #61951's 5 and
-    # #62325's 2, less pr-gates' `integration` (#62416), and #62807's 2.
-    assert len(REMOTE_COMPUTE) == 25
+    # #62325's 2, less pr-gates' `integration` (#62416), #62807's 2, and
+    # pr-gates' `api-inventory` (#62988, the operator's narrow exception).
+    assert len(REMOTE_COMPUTE) == 26
     assert ("thehub", "image-refresh", "build") in REMOTE_COMPUTE
     assert tagged == set(REMOTE_COMPUTE), {
         "tagged, not declared": sorted(tagged - REMOTE_COMPUTE),
