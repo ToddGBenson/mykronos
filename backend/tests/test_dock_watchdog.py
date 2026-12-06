@@ -96,7 +96,8 @@ class FakeHost:
                  wifi_lan_route: bool = True, dock_gateway: bool = True,
                  ping_missing: bool = False, answers_on_ping: int = 0,
                  nmcli_rc: int = 0, wifi_driver: str = "iwlwifi",
-                 wifi_marker: str = "wireless", wifi_dst: str = "10.9.9.0/24") -> None:
+                 wifi_marker: str = "wireless", wifi_dst: str = "10.9.9.0/24",
+                 ping_rc: int = 1) -> None:
         self.sys = tmp / "sys"
         self.state = tmp / "run"
         self.calls: list[list[str]] = []
@@ -109,6 +110,7 @@ class FakeHost:
         self.pings = 0
         self.nmcli_rc = nmcli_rc
         self.wifi_dst = wifi_dst
+        self.ping_rc = ping_rc  # what a ping that gets no answer exits with
         for name, driver, wireless in ((DOCK, "cdc_ncm", False), (WIFI, wifi_driver, True),
                                        (OTHER, "r8169", False)):
             dev = self.sys / "class" / "net" / name / "device"
@@ -146,7 +148,7 @@ class FakeHost:
             self.pings += 1
             if self.gateway_answers or self.pings == self.answers_on_ping:
                 return 0, ""
-            return 1, ""
+            return self.ping_rc, ""
         if argv[0] == "nmcli":
             if self.nmcli_rc:
                 return self.nmcli_rc, "Error: Device not found."
@@ -387,3 +389,57 @@ def test_the_unit_is_hardened() -> None:
     assert re.search(r"^RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET$", unit, re.M)
     assert re.search(r"^ProtectKernelTunables=yes$", unit, re.M)
     assert re.search(r"^ProtectKernelModules=yes$", unit, re.M)
+
+
+# -- review round 2 (Fable's delta on 5af1fea7) ----------------------------------
+@pytest.mark.parametrize("rc", [2, 3, 126])
+def test_a_ping_that_errors_is_unavailable_not_silent(wd, tmp_path, rc) -> None:
+    """Only exit 1 means no answer. 2 is ping's own error (a bind or
+    permission failure): nothing was asked, so nothing is confirmed."""
+    host, logs = FakeHost(tmp_path, ping_rc=rc), []
+    _watchdog(wd, host, logs).handle(JAM)
+    assert host.actions() == []
+    assert any("ping unavailable" in line for line in logs), logs
+
+
+def test_ping_is_ipv4_only_like_the_unit(wd, tmp_path) -> None:
+    host, logs = FakeHost(tmp_path), []
+    _watchdog(wd, host, logs).handle(JAM)
+    pings = [c for c in host.calls if c[0] == "ping"]
+    assert pings and all("-4" in c for c in pings)
+
+
+def test_a_repeated_refusal_is_logged_once_per_ten_minutes(wd, tmp_path) -> None:
+    host, logs = FakeHost(tmp_path, gateway_answers=True), []
+    now = [1000.0]
+    w = _watchdog(wd, host, logs, clock=lambda: now[0])
+    w.handle(JAM)
+    w.handle(JAM)
+    now[0] += 599
+    w.handle(JAM)
+    assert sum("not acting" in line for line in logs) == 1, logs
+    now[0] += 2
+    w.handle(JAM)
+    assert sum("not acting" in line for line in logs) == 2, logs
+
+
+def test_a_firing_is_never_throttled(wd, tmp_path) -> None:
+    host, logs = FakeHost(tmp_path), []
+    now = [1000.0]
+    w = _watchdog(wd, host, logs, clock=lambda: now[0])
+    w.handle(JAM)
+    w.rearm(DOCK)
+    w.handle(JAM)
+    assert sum("FIRED" in line for line in logs) == 2, logs
+
+
+def test_a_missing_tool_is_refused_at_startup(wd, tmp_path) -> None:
+    """Not "no gateway" forever: the service says what is missing and stops,
+    and the unit does not restart it in a loop."""
+    logs: list[str] = []
+    missing = wd.missing_tools(exists=lambda path: not path.endswith("/nmcli"))
+    assert missing == ["/usr/bin/nmcli"]
+    assert wd.missing_tools(exists=lambda path: True) == []
+    assert wd.EX_CONFIG == 78
+    assert re.search(r"^RestartPreventExitStatus=78$", UNIT.read_text(encoding="utf-8"), re.M)
+    del logs
