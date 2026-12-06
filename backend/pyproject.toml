@@ -40,9 +40,15 @@ dependencies = [
     # check (mykronos#322). Hand-rolling PEP 440 is how a comparison quietly
     # gets epochs, post-releases and local versions wrong.
     "packaging>=24.0",
-    # The platform-started independent reviewer (spec 34 §4.3). 1.x is the
-    # httpx2 line, which is what the rest of the backend already runs on.
-    "anthropic>=1.8.0",
+    # The platform-started independent reviewer (spec 34 §4.3) and its hourly
+    # key probe. 2.x, like 1.x, is on httpx2, which the rest of the backend
+    # already runs on. 2.0 is the first release that sends API version
+    # 2026-10-21 and sends the key as `Authorization: Bearer` rather than
+    # `x-api-key`; tests/test_anthropic_sdk_2.py pins both on the wire. Capped
+    # below 3 because a major is where the SDK moves the API version and the
+    # auth header, and that change should arrive as a reviewed pull request,
+    # not as a re-lock. Licensed Apache-2.0 from 2.0 (MIT before).
+    "anthropic>=2.6,<3",
 ]
 
 [project.optional-dependencies]
