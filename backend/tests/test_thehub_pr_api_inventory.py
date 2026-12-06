@@ -94,7 +94,9 @@ def test_the_task_that_runs_the_pull_requests_code_gets_no_credential() -> None:
     assert set(task["params"]) == {"API_INVENTORY_DISPOSABLE", "MEMORY_GUARD", "MEMORY_BUDGET_MB"}
     assert task["params"]["API_INVENTORY_DISPOSABLE"] == "1"
     assert task["params"]["MEMORY_BUDGET_MB"] == "1536"
-    assert "((" not in json.dumps(task), "no pipeline variable reaches it"
+    # A Concourse variable is ((name)) or ((source:name)); the memory guard's
+    # Python has a "((" of its own (a tuple of tuples), which is not one.
+    assert not re.findall(r"\(\([\w.:/-]+\)\)", json.dumps(task)), "no pipeline variable reaches it"
     assert task["config"]["inputs"] == [{"name": "pr"}]
     assert task["input_mapping"] == {"pr": "pr-tree"}
 
