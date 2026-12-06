@@ -12,7 +12,7 @@ from mykronos.schemas import ScanStatus, Severity
 NMAP = """<?xml version="1.0"?>
 <nmaprun scanner="nmap" version="7.94">
   <host>
-    <address addr="192.168.0.14" addrtype="ipv4"/>
+    <address addr="192.0.2.14" addrtype="ipv4"/>
     <hostnames><hostname name="lab-host" type="PTR"/></hostnames>
     <ports>
       <port protocol="tcp" portid="22">
@@ -57,7 +57,7 @@ class TestNmap:
         """Which is what gives it identity — it has no file (spec 14 §5)."""
         ssh = next(f for f in self._findings() if f.port == 22)
 
-        assert ssh.address == "192.168.0.14"
+        assert ssh.address == "192.0.2.14"
         assert ssh.file_path is None
 
     def test_a_management_port_outranks_an_ordinary_one(self) -> None:
@@ -135,9 +135,9 @@ class TestNuclei:
                 "severity": "high",
                 "description": "Server offers a deprecated algorithm.",
             },
-            "host": "192.168.0.14:22",
-            "ip": "192.168.0.14",
-            "matched-at": "192.168.0.14:22",
+            "host": "192.0.2.14:22",
+            "ip": "192.0.2.14",
+            "matched-at": "192.0.2.14:22",
         }
         base.update(overrides)
         return json.dumps(base)
@@ -150,13 +150,13 @@ class TestNuclei:
     def test_the_address_and_port_are_extracted(self) -> None:
         finding = normalize(self._record().encode(), context()).findings[0]
 
-        assert (finding.address, finding.port) == ("192.168.0.14", 22)
+        assert (finding.address, finding.port) == ("192.0.2.14", 22)
 
     def test_a_url_target_still_yields_an_address(self) -> None:
-        record = self._record(host="https://192.168.0.14:8443/admin", ip="")
+        record = self._record(host="https://192.0.2.14:8443/admin", ip="")
         finding = normalize(record.encode(), context()).findings[0]
 
-        assert (finding.address, finding.port) == ("192.168.0.14", 8443)
+        assert (finding.address, finding.port) == ("192.0.2.14", 8443)
 
     def test_a_finding_with_no_address_is_skipped_not_invented(self) -> None:
         """It would have no stable identity, and keying it on a URL would make

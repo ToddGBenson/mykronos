@@ -39,7 +39,7 @@ WIDE_RULE: dict[str, Any] = {
     "action": "Block",
     "protocol": "TCP",
     "local_ports": ["5000"],
-    "remote_addresses": ["192.168.0.0/255.255.255.0"],
+    "remote_addresses": ["192.0.2.0/255.255.255.0"],
     "profiles": ["Any"],
 }
 
@@ -51,20 +51,20 @@ NARROW_RULE: dict[str, Any] = {
     "action": "Block",
     "protocol": "TCP",
     "local_ports": ["5000"],
-    "remote_addresses": ["192.168.0.1-192.168.0.13", "192.168.0.15-192.168.0.254"],
+    "remote_addresses": ["192.0.2.1-192.0.2.13", "192.0.2.15-192.0.2.254"],
     "profiles": ["Any"],
 }
 
 LAN = [
     {
-        "prefix": "192.168.0.0/24",
-        "address": "192.168.0.14",
+        "prefix": "192.0.2.0/24",
+        "address": "192.0.2.14",
         "interface": "Ethernet 4",
         "profile": "Private",
     },
     {
-        "prefix": "192.168.0.0/24",
-        "address": "192.168.0.19",
+        "prefix": "192.0.2.0/24",
+        "address": "192.0.2.19",
         "interface": "Wi-Fi 2",
         "profile": "Public",
     },
@@ -75,13 +75,13 @@ def document(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "schema": "mykronos.host-controls/1",
         "collected_at": "2026-09-17T21:55:54Z",
-        "host": "TODDMUSIC",
+        "host": "LAB-HOST",
         "port": 5000,
         "lan_addresses": LAN,
         "firewall_rules": [NARROW_RULE, NARROW_RULE, WIDE_RULE],
         "published_ports": ["mykronos-registry 0.0.0.0:5000->5000/tcp"],
         "registry_auth": {"configured": False, "detail": "no auth: block"},
-        "local_probe": {"url": "http://192.168.0.14:5000/v2/_catalog", "status_code": 200},
+        "local_probe": {"url": "http://192.0.2.14:5000/v2/_catalog", "status_code": 200},
         "errors": {},
     }
     base.update(overrides)
@@ -100,7 +100,7 @@ class TestTheProbeIsNotEvidence:
     """The heart of #298: the easy check has three outcomes and looks like two."""
 
     def test_a_successful_local_probe_never_counts_as_a_pass(self) -> None:
-        """`curl http://192.168.0.14:5000/v2/_catalog` -> 200, from this host.
+        """`curl http://192.0.2.14:5000/v2/_catalog` -> 200, from this host.
 
         That is what an open registry looks like and what a closed one looks
         like. It must not be able to make anything green.
@@ -119,7 +119,7 @@ class TestTheProbeIsNotEvidence:
             parse_evidence(
                 {
                     "port": 5000,
-                    "local_probe": {"url": "http://192.168.0.14:5000/", "status_code": 200},
+                    "local_probe": {"url": "http://192.0.2.14:5000/", "status_code": 200},
                 }
             )
         )
@@ -199,7 +199,7 @@ class TestTheRuleIsRead:
 
         `Set-RegistryScope.ps1 -Remove` knows about one of the three rules. Run
         it and the operator gets a clean success with two enabled Block rules
-        still denying "the LAN" — a /24 with `192.168.0.14` carved out. Only
+        still denying "the LAN" — a /24 with `192.0.2.14` carved out. Only
         arithmetic on the ranges says the host's own address is now reachable
         from the LAN on port 5000.
         """
@@ -207,7 +207,7 @@ class TestTheRuleIsRead:
 
         assert state_of(report, "firewall.rule_present") == "pass"  # rules are still there
         assert state_of(report, "firewall.scope") == "fail"
-        assert "192.168.0.14" in detail_of(report, "firewall.scope")
+        assert "192.0.2.14" in detail_of(report, "firewall.scope")
 
     def test_the_gap_report_names_hosts_and_not_the_network_address(self) -> None:
         """`.1-.13, .15-.254` leaves `.0`, `.14` and `.255` outside the denied
@@ -216,12 +216,12 @@ class TestTheRuleIsRead:
         report = assess(parse_evidence(document(firewall_rules=[NARROW_RULE])))
         detail = detail_of(report, "firewall.scope")
 
-        assert "192.168.0.14 is not denied" in detail
-        assert "192.168.0.255" not in detail
+        assert "192.0.2.14 is not denied" in detail
+        assert "192.0.2.255" not in detail
 
     def test_a_rule_scoped_to_one_profile_misses_the_other_interface(self) -> None:
-        """This host holds 192.168.0.14 on a Private interface and
-        192.168.0.19 on a Public one — one prefix, two profiles. A rule that
+        """This host holds 192.0.2.14 on a Private interface and
+        192.0.2.19 on a Public one — one prefix, two profiles. A rule that
         only applies under Private covers the first and not the second, and any
         summary that collapsed them would read as covering "the LAN"."""
         private_only = dict(WIDE_RULE, profiles=["Private"])
@@ -229,7 +229,7 @@ class TestTheRuleIsRead:
 
         assert state_of(report, "firewall.scope") == "fail"
         assert "Public" in detail_of(report, "firewall.scope")
-        assert "192.168.0.19" in detail_of(report, "firewall.scope")
+        assert "192.0.2.19" in detail_of(report, "firewall.scope")
 
     def test_the_host_moving_to_a_subnet_the_rule_never_named_fails(self) -> None:
         """A rule denying a subnet this host has left protects nothing while
@@ -302,8 +302,8 @@ class TestUnreadIsNotAPass:
                 document(
                     lan_addresses=[
                         {
-                            "prefix": "192.168.0.0/24",
-                            "address": "192.168.0.14",
+                            "prefix": "192.0.2.0/24",
+                            "address": "192.0.2.14",
                             "interface": "Ethernet 4",
                             "profile": "",
                         }
@@ -416,13 +416,13 @@ class TestAddressParsing:
     parser that only understood CIDR would silently read as covering nothing."""
 
     def test_a_dotted_netmask_is_a_network(self) -> None:
-        spans, why = parse_remote("192.168.0.0/255.255.255.0")
+        spans, why = parse_remote("192.0.2.0/255.255.255.0")
 
         assert why is None
         assert spans == [(int.from_bytes(b"\xc0\xa8\x00\x00"), int.from_bytes(b"\xc0\xa8\x00\xff"))]
 
     def test_a_range_is_a_range(self) -> None:
-        spans, why = parse_remote("192.168.0.1-192.168.0.13")
+        spans, why = parse_remote("192.0.2.1-192.0.2.13")
 
         assert why is None
         assert spans == [(int.from_bytes(b"\xc0\xa8\x00\x01"), int.from_bytes(b"\xc0\xa8\x00\x0d"))]

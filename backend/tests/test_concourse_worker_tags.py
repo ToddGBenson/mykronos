@@ -171,7 +171,7 @@ TRIVY_IMAGE = re.compile(r"\btrivy\b(\s+-\S+)*\s+image\b")
 
 # Anything that names a service on this host. Garden task containers reach the
 # host only through Docker Desktop's gateway, by a pipeline var or a literal.
-# Any RFC 1918 address names the LAN, this host's 192.168.0.x included: a
+# Any RFC 1918 address names the LAN, this host's 192.0.2.x included: a
 # remote task has no business dialling it.
 HOST_ONLY = re.compile(
     r"192\.168\.65\.254|host\.docker\.internal|localhost|127\.0\.0\.1"
@@ -582,9 +582,9 @@ def test_the_compute_only_check_can_fail() -> None:
         # Review of #1177: a build-local var, and any LAN address.
         {**ok, "config": {"run": {"path": "sh", "args": ["-c", "echo ((.:sha))"]}}},
         {**ok, "params": {"EXPECTED_SHA": "((.:sha))"}},
-        {**ok, "config": {"run": {"path": "sh", "args": ["-c", "curl 192.168.0.14:5000/v2/"]}}},
+        {**ok, "config": {"run": {"path": "sh", "args": ["-c", "curl 192.0.2.14:5000/v2/"]}}},
         {**ok, "config": {"run": {"path": "sh", "args": ["-c", "curl http://10.0.0.5/"]}}},
-        {**ok, "config": {"run": {"path": "sh", "args": ["-c", "ping 172.20.1.1"]}}},
+        {**ok, "config": {"run": {"path": "sh", "args": ["-c", "ping 172.16.1.1"]}}},
         {**ok, "image": "thehub"},  # an artifact this host did not make
         # #1178's case, still refused: the remote registry is a var no remote
         # step may carry.

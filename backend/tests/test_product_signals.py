@@ -303,7 +303,7 @@ class TestPersonalSoc:
         with client.app.state.db.session() as session:
             session.add(NetassessRun(repo_full_name=PSOC, run_key="netassess-2026.9.1.zip",
                                      run_date=now - timedelta(days=20), believable=True))
-            for subject, days_ago in (("192.168.0.10:22", 30), ("192.168.0.77:80", 2)):
+            for subject, days_ago in (("192.0.2.10:22", 30), ("192.0.2.77:80", 2)):
                 session.add(ControlObservation(
                     repo_full_name=PSOC, subject=subject, assertion="port_published",
                     state="pass", vantage="lan", collected_at=now - timedelta(days=days_ago)))
@@ -319,7 +319,7 @@ class TestPersonalSoc:
         section = _signals(client, admin_auth, PSOC)
         signals = _by_key(section)
 
-        assert signals["new_lan_hosts"]["detail"]["new_7d"] == ["192.168.0.77"]
+        assert signals["new_lan_hosts"]["detail"]["new_7d"] == ["192.0.2.77"]
         assert signals["wan_ports"]["detail"]["not_on_allowlist"] == ["home.example:8443"]
         assert signals["scan_age"]["detail"]["age_days"] == 20
         assert signals["nas_posture"]["status"] == "not_measurable"

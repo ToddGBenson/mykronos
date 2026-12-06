@@ -113,7 +113,7 @@ def world(
     if promote_rerun:
         builds.append(build(50, "229", "promote", now - 60))
     the_block = verdict_block if verdict_block is not None else block()
-    pushed = "pushed 192.168.0.14:5000/mykronos-{} at {}\n"
+    pushed = "pushed 192.0.2.14:5000/mykronos-{} at {}\n"
     return {
         "down": down,
         "json": {

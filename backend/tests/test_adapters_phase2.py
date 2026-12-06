@@ -397,7 +397,7 @@ class TestZapSubAlerts:
 
     @staticmethod
     def _report(alerts: list[dict[str, Any]]) -> bytes:
-        site = {"@name": "http://192.168.0.14:8081", "alerts": alerts}
+        site = {"@name": "http://192.0.2.14:8081", "alerts": alerts}
         return json.dumps({"site": [site]}).encode()
 
     @classmethod
@@ -413,7 +413,7 @@ class TestZapSubAlerts:
                     "solution": "Tighten it.",
                     "cweid": "693",
                     "instances": [
-                        {"uri": "http://192.168.0.14:8081/robots.txt", "method": "GET"}
+                        {"uri": "http://192.0.2.14:8081/robots.txt", "method": "GET"}
                     ],
                 }
                 for pluginid, alert_ref, name in cls.CSP_ALERTS
@@ -475,7 +475,7 @@ class TestZapSubAlerts:
                     "alert": "Sub Resource Integrity Attribute Missing",
                     "riskcode": "2",
                     "cweid": "345",
-                    "instances": [{"uri": "http://192.168.0.14:8081/", "method": "GET"}],
+                    "instances": [{"uri": "http://192.0.2.14:8081/", "method": "GET"}],
                 }
             ]
         )
@@ -491,7 +491,7 @@ class TestZapSubAlerts:
                     "alert": "Content Security Policy Header Not Set",
                     "riskcode": "2",
                     "cweid": "693",
-                    "instances": [{"uri": "http://192.168.0.14:8081/", "method": "GET"}],
+                    "instances": [{"uri": "http://192.0.2.14:8081/", "method": "GET"}],
                 }
             ]
         )
@@ -504,7 +504,7 @@ class TestZapSubAlerts:
                 {
                     "alert": "Something",
                     "riskcode": "2",
-                    "instances": [{"uri": "http://192.168.0.14:8081/", "method": "GET"}],
+                    "instances": [{"uri": "http://192.0.2.14:8081/", "method": "GET"}],
                 }
             ]
         )
@@ -543,7 +543,7 @@ class TestZapScannerSelfReport:
         "instances": [
             {
                 "id": "17",
-                "uri": "http://192.168.0.14:8002/frontend/img/hub-icon.svg",
+                "uri": "http://192.0.2.14:8002/frontend/img/hub-icon.svg",
                 "method": "GET",
                 "param": "",
                 "otherinfo": "The latest version of ZAP is 2.17.0",
@@ -561,7 +561,7 @@ class TestZapScannerSelfReport:
                 "@programName": "ZAP",
                 "@version": version,
                 "site": [
-                    {"@name": "http://192.168.0.14:8002", "alerts": alerts},
+                    {"@name": "http://192.0.2.14:8002", "alerts": alerts},
                 ],
             }
         ).encode()
@@ -610,7 +610,7 @@ class TestZapScannerSelfReport:
         spread = {
             **self.SELF_REPORT,
             "instances": [
-                {"uri": f"http://192.168.0.14:8002/asset-{i}.svg", "method": "GET"}
+                {"uri": f"http://192.0.2.14:8002/asset-{i}.svg", "method": "GET"}
                 for i in range(6)
             ],
         }
@@ -630,7 +630,7 @@ class TestZapScannerSelfReport:
             "desc": "No CSP header.",
             "solution": "Set one.",
             "cweid": "693",
-            "instances": [{"uri": "http://192.168.0.14:8002/admin", "method": "GET"}],
+            "instances": [{"uri": "http://192.0.2.14:8002/admin", "method": "GET"}],
         }
         result = zap_normalize(self._report([self.SELF_REPORT, real]), context("dast"))
 
@@ -649,7 +649,7 @@ class TestZapScannerSelfReport:
             "desc": "A timestamp was disclosed.",
             "solution": "Confirm with ZAP that the timestamp is not sensitive.",
             "cweid": "200",
-            "instances": [{"uri": "http://192.168.0.14:8002/api/x", "method": "GET"}],
+            "instances": [{"uri": "http://192.0.2.14:8002/api/x", "method": "GET"}],
         }
         result = zap_normalize(self._report([mentions]), context("dast"))
 

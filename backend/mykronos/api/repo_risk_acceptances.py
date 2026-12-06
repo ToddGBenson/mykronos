@@ -153,7 +153,7 @@ class CoveredFindingOut(BaseModel):
     rule_id: str
     capability: str
     package_name: str
-    #: The host a network finding is about (`192.168.0.5:445`), else empty
+    #: The host a network finding is about (`192.0.2.5:445`), else empty
     #: (TheHub #60813). Accepting "SMBv1 on the NAS" has to say which NAS.
     asset: str = ""
     #: The scanner's word.

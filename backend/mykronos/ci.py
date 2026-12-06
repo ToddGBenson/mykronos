@@ -2314,7 +2314,7 @@ _UNMAPPED_DECLARATIONS: tuple[tuple[tuple[str, ...], str, str], ...] = (
         "pushes the frontend image to the registry, produces no findings",
     ),
     # [D-125] This is the CONCOURSE `promote` job in mykronos.yml, which retags
-    # on the LAN registry (192.168.0.14:5000) with crane. It is NOT the GitHub
+    # on the LAN registry (192.0.2.14:5000) with crane. It is NOT the GitHub
     # Actions `promote.yml` that D-125 retired -- that one moved `:latest` on
     # GHCR, which is what deploy.ps1 pulls. Two mechanisms, two registries; the
     # acknowledgement here was removed once in error while retiring the other.

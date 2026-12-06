@@ -624,7 +624,7 @@ class TestNetassess:
 
     INVENTORY = (
         "address,mac,label\n"
-        "192.168.0.1,AA:BB:CC:00:00:01,router\n"
+        "192.0.2.1,AA:BB:CC:00:00:01,router\n"
     )
 
     def _push(self, client: TestClient, token: str, **body: object):
@@ -682,12 +682,12 @@ class TestNetassess:
             client,
             token,
             run_key="netassess-2026.9.4.zip",
-            inventory_csv=self.INVENTORY + "192.168.0.99,AA:BB:CC:00:00:09,unknown\n",
+            inventory_csv=self.INVENTORY + "192.0.2.99,AA:BB:CC:00:00:09,unknown\n",
         )
 
         assert len(notified.sent) == 1
         assert notified.sent[0].level == "warning"
-        assert "192.168.0.99" in notified.sent[0].detail
+        assert "192.0.2.99" in notified.sent[0].detail
 
 
 class TestMultiLineMessages:

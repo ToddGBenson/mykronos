@@ -35,8 +35,8 @@ class TestTheBrowserUrl:
         assert browser_url(external, "http://concourse:8080") == ""
 
     def test_a_lan_or_public_external_url_is_used(self) -> None:
-        assert browser_url("http://192.168.0.14:8080/", "http://concourse:8080") == (
-            "http://192.168.0.14:8080"
+        assert browser_url("http://192.0.2.14:8080/", "http://concourse:8080") == (
+            "http://192.0.2.14:8080"
         )
         assert browser_url("https://ci.example.net", "") == "https://ci.example.net"
 
@@ -96,13 +96,13 @@ class TestTheClientPrintsNoLocalhost:
 
     def test_a_configured_lan_url_is_used(self, routes) -> None:
         client = ConcourseClient(
-            "http://concourse:8080", external_url="http://192.168.0.14:8080"
+            "http://concourse:8080", external_url="http://192.0.2.14:8080"
         )
 
         [(_pipeline, job)] = client.failing_jobs() or []
 
         assert job.build_url == (
-            "http://192.168.0.14:8080/teams/main/pipelines/mykronos/jobs/unit/builds/8"
+            "http://192.0.2.14:8080/teams/main/pipelines/mykronos/jobs/unit/builds/8"
         )
 
     def test_the_api_is_still_read_through_the_internal_url(self, routes) -> None:

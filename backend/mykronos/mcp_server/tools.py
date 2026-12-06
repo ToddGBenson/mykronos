@@ -245,7 +245,7 @@ class SurfaceSelectors(BaseModel):
         default_factory=list, description="Image repositories, e.g. acme/api."
     )
     addresses: list[str] = Field(
-        default_factory=list, description="host:port, e.g. 10.0.0.5:5433 or *:22."
+        default_factory=list, description="host:port, e.g. 192.0.2.5:5433 or *:22."
     )
     hostnames: list[str] = Field(
         default_factory=list, description="DNS names, e.g. app.example.net or *.example.net."

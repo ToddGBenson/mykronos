@@ -24,8 +24,8 @@ from tests.conftest import REPO, issue_token
 
 INVENTORY = (
     "address,mac,label\n"
-    "192.168.0.1,AA:BB:CC:00:00:01,router\n"
-    "192.168.0.14,AA:BB:CC:00:00:02,nas\n"
+    "192.0.2.1,AA:BB:CC:00:00:01,router\n"
+    "192.0.2.14,AA:BB:CC:00:00:02,nas\n"
 )
 CLEAN = "# Network status\n\nNFS: no exports\nSMB: SMBv2 only\n"
 
@@ -98,10 +98,10 @@ class TestJudgement:
             client,
             token,
             run_key="netassess-2026.9.4.zip",
-            inventory_csv=INVENTORY + "192.168.0.99,AA:BB:CC:00:00:03,laptop\n",
+            inventory_csv=INVENTORY + "192.0.2.99,AA:BB:CC:00:00:03,laptop\n",
         ).json()
 
-        assert body["hosts_appeared"] == ["192.168.0.99 laptop"]
+        assert body["hosts_appeared"] == ["192.0.2.99 laptop"]
         assert body["hosts_disappeared"] == []
 
     def test_a_first_run_has_nothing_to_diff(self, client: TestClient) -> None:

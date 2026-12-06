@@ -9084,7 +9084,7 @@ export interface components {
             port?: number | null;
             /**
              * Asset
-             * @description `address` and `port` as one string (`192.168.0.5:445`), the host a network finding is about. Network lanes file against the repository that scanned (TheHub #60813, option A), so this - not the repository - says which machine. Null for findings with a file or package.
+             * @description `address` and `port` as one string (`192.0.2.5:445`), the host a network finding is about. Network lanes file against the repository that scanned (TheHub #60813, option A), so this - not the repository - says which machine. Null for findings with a file or package.
              */
             asset?: string | null;
             /** Status */
@@ -13632,7 +13632,7 @@ export interface components {
             images?: string[];
             /**
              * Addresses
-             * @description `host:port` (`10.0.0.5:5433`, `*:22`), for network and DAST.
+             * @description `host:port` (`192.0.2.5:5433`, `*:22`), for network and DAST.
              */
             addresses?: string[];
             /**
@@ -14767,7 +14767,7 @@ export interface components {
             port?: number | null;
             /**
              * Asset
-             * @description `address` and `port` as one string (`192.168.0.5:445`), the host a network finding is about. Network lanes file against the repository that scanned (TheHub #60813, option A), so this - not the repository - says which machine. Null for findings with a file or package.
+             * @description `address` and `port` as one string (`192.0.2.5:445`), the host a network finding is about. Network lanes file against the repository that scanned (TheHub #60813, option A), so this - not the repository - says which machine. Null for findings with a file or package.
              */
             asset?: string | null;
             /**

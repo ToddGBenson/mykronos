@@ -145,7 +145,7 @@ param(
     # TheHub's .env, which holds OPS_DEPLOY_TOKEN - the shared secret its
     # scripts/deploy.sh already presents to the same endpoint. Read rather
     # than duplicated, so rotating it there rotates it here.
-    [string]$TheHubEnvPath = "C:\Users\tgb_\Documents\Projects\TheHub-main\.env",
+    [string]$TheHubEnvPath = "$env:USERPROFILE\Documents\Projects\TheHub-main\.env",
     # How long a deploy job waits for the host to report the SHA back. Long
     # enough for an image pull and a container restart on a busy host; short
     # enough that a poller which is not running is a failed build rather than

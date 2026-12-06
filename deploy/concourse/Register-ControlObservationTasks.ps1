@@ -47,7 +47,7 @@
 .EXAMPLE
     pwsh -File deploy/concourse/Register-ControlObservationTasks.ps1 -WhatIf
     pwsh -File deploy/concourse/Register-ControlObservationTasks.ps1
-    pwsh -File deploy/concourse/Register-ControlObservationTasks.ps1 -LanCidr 192.168.0.14/32,192.168.0.20/32 -LanAuthorizationReference "CHG-17: Todd authorised a daily scan of his own hosts, 2026-10-20"
+    pwsh -File deploy/concourse/Register-ControlObservationTasks.ps1 -LanCidr 192.0.2.14/32,192.0.2.20/32 -LanAuthorizationReference "CHG-17: Todd authorised a daily scan of his own hosts, 2026-10-20"
 
 .NOTES
     ASCII only -- see setup.ps1.

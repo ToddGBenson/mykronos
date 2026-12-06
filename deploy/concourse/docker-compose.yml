@@ -305,7 +305,7 @@ services:
       # loopback), and the host's own scripts on localhost:9000
       # (Invoke-RegistryPullDeploy, publish-netassess-run,
       # Install-PersonalSocSkills). Nothing on the LAN: the host firewall has
-      # denied 192.168.0.0/24 here since F-15. Credentials are generated,
+      # denied 192.0.2.0/24 here since F-15. Credentials are generated,
       # never defaulted. The console stays on loopback - it has no reason to
       # be reachable from anywhere but this machine.
       - "127.0.0.1:9000:9000"
