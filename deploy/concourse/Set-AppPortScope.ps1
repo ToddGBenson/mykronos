@@ -50,15 +50,15 @@
     set-pipeline.ps1:182, "`host.docker.internal` or `minio`. An IP needs no
     resolver." The pipeline vars say so directly:
 
-        minio-endpoint:    http://192.168.0.14:9000
-        mykronos-url:      http://192.168.0.14:8100
-        thehub-demo-url:   http://192.168.0.14:8002
-        ProdUrl:           http://192.168.0.14:8000
-        StagingUrl:        http://192.168.0.14:8081
+        minio-endpoint:    http://192.0.2.14:9000
+        mykronos-url:      http://192.0.2.14:8100
+        thehub-demo-url:   http://192.0.2.14:8002
+        ProdUrl:           http://192.0.2.14:8000
+        StagingUrl:        http://192.0.2.14:8081
 
     So the exposure is closed by scope, not by binding. Traffic from the
-    Concourse bridge gateway (172.19.0.1) and from loopback is untouched --
-    neither is in 192.168.0/24, and Windows does not filter loopback at all.
+    Concourse bridge gateway (a 172.16.0.0/12 address) and from loopback is untouched --
+    neither is in the LAN prefix, and Windows does not filter loopback at all.
 
     Per-service authentication is the defence-in-depth version and the right
     follow-up, particularly for MinIO. Scope is a property of where the machine
@@ -87,7 +87,7 @@
 
 .NOTES
     Verify BOTH halves afterwards, because either alone is a false pass:
-      1. From another host on the LAN: curl http://192.168.0.14:8000/
+      1. From another host on the LAN: curl http://192.0.2.14:8000/
          must fail or time out.
       2. Trigger a Concourse job that hits MinIO or a deploy smoke-check.
          It must still pass.
@@ -195,9 +195,17 @@ elseif ($PSCmdlet.ShouldProcess($RuleName, 'Create block rule')) {
     Write-Host "created: $RuleName"
 }
 
+# The hint names the real address when the operator's config has it
+# (deploy/OperatorEndpoint.ps1, TheHub #63037); this public script does not.
+. (Join-Path $PSScriptRoot '..\OperatorEndpoint.ps1')
+# Only a hint: the rule is already in place, so a bad config is a warning here.
+try { $hubLan = Get-OperatorEndpoint -Name HubLanAddress -Optional }
+catch { Write-Warning $_.Exception.Message; $hubLan = $null }
+if (-not $hubLan) { $hubLan = '<this host''s LAN address>' }
+
 Write-Host ''
 Write-Host 'Now verify both halves -- either one alone is a false pass:'
-Write-Host '  1. From another LAN host: curl http://192.168.0.14:8000/   (must fail)'
+Write-Host "  1. From another LAN host: curl http://${hubLan}:8000/   (must fail)"
 Write-Host '  2. Trigger a Concourse job that reaches MinIO or a deploy smoke-check'
 Write-Host '                                                             (must still pass)'
 Write-Host ''

@@ -49,12 +49,22 @@ param(
     [ValidateSet("demo", "prod")]
     [string[]]$Environments = @("demo", "prod"),
 
-    [string]$DeployHost = "192.168.0.14",
+    # Defaults to HubLanAddress from the operator's private config
+    # (deploy/OperatorEndpoint.ps1, TheHub #63037): this repository is public,
+    # so the address is not written here.
+    [string]$DeployHost = "",
     [string]$KeyDirectory = (Join-Path $PSScriptRoot "..\concourse\keys"),
     [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
+
+# First, before any key is written: a host key pinned for the wrong host is
+# worse than none, so with no configured host this stops here.
+if (-not $DeployHost) {
+    . (Join-Path $PSScriptRoot "..\OperatorEndpoint.ps1")
+    $DeployHost = Get-OperatorEndpoint -Name HubLanAddress
+}
 
 $keyDir = (New-Item -ItemType Directory -Force -Path $KeyDirectory).FullName
 $scriptPath = (Join-Path $PSScriptRoot "Invoke-TheHubDeploy.ps1")
