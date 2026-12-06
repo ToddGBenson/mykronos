@@ -78,10 +78,23 @@ merge base with it, the request becomes `superseded` (a `base_moved` event with
 `carried: false` and the reason, then `superseded`) and a new request for the
 same head opens at once, its tier computed from the new diff, so the check goes
 back to in progress. For a draft, or if no request can be opened, the check is
-failed with the reason instead. A base that only moves forward, which is what
-every merge to `main` does to the others, leaves the merge base and the diff as
-they were: the request keeps its state and gets a `base_moved` event with
-`carried: true`. If GitHub doesn't answer, nothing is voided, and the job asks
+failed with the reason instead. If GitHub doesn't accept that failure, the job
+posts it again on each pass until it does, so the check never stays at the old
+success (TheHub #62713). A head left with no request this way is asked about on
+the next pass, without the ten-minute wait described below. A base that only
+moves forward, which is what every merge to `main` does to the others, leaves
+the merge base and the diff as they were: the request keeps its state and gets
+a `base_moved` event with `carried: true`.
+
+When GitHub's comparison names no merge base (`merge_base_unknown`), the
+request is voided too, but nothing is opened in its place: a request opened
+then would name no merge base either and be voided on the next pass. The check
+fails once with "Merge base unknown", and the job asks about the head again an
+hour later, so a head gets at most one request an hour while GitHub can't say.
+
+A retarget is read from the pull request as listed, so it voids without asking
+GitHub anything more. The other checks need GitHub, for the base's tip and the
+comparison: if GitHub doesn't answer those, nothing is voided, and the job asks
 again on the next pass.
 
 A retarget doesn't wait for the pass (TheHub #62710). When GitHub's signed
