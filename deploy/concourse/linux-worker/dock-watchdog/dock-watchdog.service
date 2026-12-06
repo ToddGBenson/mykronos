@@ -7,13 +7,13 @@ Wants=NetworkManager.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -I /usr/local/lib/cc-dock-watchdog/cc_dock_watchdog.py
+ExecStart=/usr/bin/python3 -I /usr/local/lib/dock-watchdog/dock_watchdog.py
 Restart=always
 RestartSec=5
-SyslogIdentifier=cc-dock-watchdog
+SyslogIdentifier=dock-watchdog
 # The once-only state. Kept when the service restarts, so a restart does not
 # re-arm it; /run is emptied at boot, so a reboot does.
-RuntimeDirectory=cc-dock-watchdog
+RuntimeDirectory=dock-watchdog
 RuntimeDirectoryPreserve=yes
 # It reads the kernel log and asks NetworkManager over D-Bus; nothing else.
 NoNewPrivileges=yes

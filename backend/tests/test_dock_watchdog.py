@@ -31,8 +31,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 DIR = ROOT / "deploy" / "concourse" / "linux-worker" / "dock-watchdog"
-SCRIPT = DIR / "cc_dock_watchdog.py"
-UNIT = DIR / "cc-dock-watchdog.service"
+SCRIPT = DIR / "dock_watchdog.py"
+UNIT = DIR / "dock-watchdog.service"
 README = ROOT / "deploy" / "concourse" / "linux-worker" / "README.md"
 
 DOCK = "enxdeadbeef0001"
@@ -48,10 +48,10 @@ JAM_OLD_FORMAT = f"NETDEV WATCHDOG: {DOCK} (cdc_ncm): transmit queue 0 timed out
 
 def _load() -> Any:
     assert SCRIPT.is_file(), f"{SCRIPT.relative_to(ROOT)} is missing"
-    spec = importlib.util.spec_from_file_location("cc_dock_watchdog", SCRIPT)
+    spec = importlib.util.spec_from_file_location("dock_watchdog", SCRIPT)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["cc_dock_watchdog"] = mod
+    sys.modules["dock_watchdog"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -253,8 +253,8 @@ def test_the_script_touches_no_container_volume_or_wifi() -> None:
 
 def test_the_unit_logs_under_a_fixed_identifier_and_keeps_state_in_run() -> None:
     unit = UNIT.read_text(encoding="utf-8")
-    assert "SyslogIdentifier=cc-dock-watchdog" in unit
-    assert "RuntimeDirectory=cc-dock-watchdog" in unit
+    assert "SyslogIdentifier=dock-watchdog" in unit
+    assert "RuntimeDirectory=dock-watchdog" in unit
     assert "RuntimeDirectoryPreserve=yes" in unit, "a service restart must not re-arm it"
     assert re.search(r"^Restart=always$", unit, re.M)
     assert "python3 -I" in unit

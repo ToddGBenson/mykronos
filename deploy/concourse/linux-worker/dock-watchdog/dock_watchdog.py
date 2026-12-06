@@ -20,13 +20,13 @@ stall until a human disconnects the adapter. This does that, safely:
   in /run, so a service restart does not re-arm it and a reboot does.
 
 Every decision is logged to stdout, which the systemd unit sends to journald
-under the identifier cc-dock-watchdog. It touches no container, volume or
+under the identifier dock-watchdog. It touches no container, volume or
 wireless interface. Standard library only; run with `python3 -I`.
 
 Usage:
-  cc_dock_watchdog.py                 follow the kernel log (the service)
-  cc_dock_watchdog.py dry-fire <if>   act now, skipping only the gateway check
-  cc_dock_watchdog.py rearm <if>      clear the once-only state and reconnect
+  dock_watchdog.py                 follow the kernel log (the service)
+  dock_watchdog.py dry-fire <if>   act now, skipping only the gateway check
+  dock_watchdog.py rearm <if>      clear the once-only state and reconnect
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 DRIVER = "cdc_ncm"
-STATE_DIR = Path("/run/cc-dock-watchdog")
+STATE_DIR = Path("/run/dock-watchdog")
 PINGS = 3
 
 # "<driver> <bus> <if>: NETDEV WATCHDOG: ... transmit queue N timed out ..."
@@ -139,7 +139,7 @@ class Watchdog:
 
     def rearm(self, ifname: str) -> None:
         self._marker(ifname).unlink(missing_ok=True)
-        self.log(f"cc-dock-watchdog: re-armed for {ifname}")
+        self.log(f"dock-watchdog: re-armed for {ifname}")
 
     # -- the decision ------------------------------------------------------------
     def handle(self, line: str) -> None:
@@ -154,45 +154,45 @@ class Watchdog:
 
     def _act(self, ifname: str, *, check_gateway: bool, why: str) -> None:
         if not _IFNAME.match(ifname):
-            self.log(f"cc-dock-watchdog: not acting: {ifname!r} is not an interface name")
+            self.log(f"dock-watchdog: not acting: {ifname!r} is not an interface name")
             return
         driver = self.driver_of(ifname)
         if driver != DRIVER:
-            self.log(f"cc-dock-watchdog: not acting on {ifname}: its driver is "
+            self.log(f"dock-watchdog: not acting on {ifname}: its driver is "
                      f"{driver or 'unknown'}, not {DRIVER}")
             return
         if self.is_wireless(ifname):
-            self.log(f"cc-dock-watchdog: not acting on {ifname}: it is wireless")
+            self.log(f"dock-watchdog: not acting on {ifname}: it is wireless")
             return
         if self.fired(ifname):
-            self.log(f"cc-dock-watchdog: not acting on {ifname}: already fired; "
+            self.log(f"dock-watchdog: not acting on {ifname}: already fired; "
                      "re-arm to act again")
             return
         if check_gateway:
             answers = self.gateway_answers(ifname)
             if answers:
-                self.log(f"cc-dock-watchdog: not acting on {ifname}: its gateway still "
+                self.log(f"dock-watchdog: not acting on {ifname}: its gateway still "
                          "answers through it")
                 return
         wifi = self.wifi_fallback()
         if wifi is None:
-            self.log(f"cc-dock-watchdog: not acting on {ifname}: no Wi-Fi fallback (no "
+            self.log(f"dock-watchdog: not acting on {ifname}: no Wi-Fi fallback (no "
                      "wireless interface with an address and a LAN route); disconnecting "
                      "would leave the host offline")
             return
         rc, out = self.run(["nmcli", "device", "disconnect", ifname])
         if rc != 0:
-            self.log(f"cc-dock-watchdog: FAILED to disconnect {ifname} (nmcli exit {rc}): "
+            self.log(f"dock-watchdog: FAILED to disconnect {ifname} (nmcli exit {rc}): "
                      f"{out.strip()[:200]}")
             return
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._marker(ifname).write_text(why + "\n", encoding="utf-8")
-        self.log(f"cc-dock-watchdog: FIRED: disconnected {ifname} ({DRIVER}) after {why}; "
-                 f"the LAN now falls back to {wifi}. Re-arm: cc_dock_watchdog.py rearm {ifname}")
+        self.log(f"dock-watchdog: FIRED: disconnected {ifname} ({DRIVER}) after {why}; "
+                 f"the LAN now falls back to {wifi}. Re-arm: dock_watchdog.py rearm {ifname}")
 
     # -- the service -------------------------------------------------------------
     def follow(self) -> int:
-        self.log(f"cc-dock-watchdog: watching the kernel log for {DRIVER} transmit timeouts")
+        self.log(f"dock-watchdog: watching the kernel log for {DRIVER} transmit timeouts")
         proc = subprocess.Popen(["journalctl", "-k", "-f", "-n", "0", "-o", "cat"],
                                 stdout=subprocess.PIPE, text=True)
         assert proc.stdout is not None
