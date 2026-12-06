@@ -488,6 +488,9 @@ def test_the_pull_request_runs_no_integration_tier() -> None:
     assert "container-tiers.sh" not in script
     assert "CONTAINER_TIERS_DISPOSABLE" not in script
     assert "coverage-gate" not in script
+    # The whole job's text, as before the exception: thehub-image appears only
+    # where test_thehub_pr_api_inventory.py pins it (Fable on #1285).
+    assert script.count("thehub-image") == 7
 
 
 def test_the_integration_tier_still_runs_on_every_develop_build() -> None:

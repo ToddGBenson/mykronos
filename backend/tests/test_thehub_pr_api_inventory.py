@@ -21,10 +21,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import time
 import textwrap
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 import yaml
@@ -55,14 +57,50 @@ def _task() -> dict[str, Any]:
     return find(_job()["plan"], TASK)
 
 
+HOOKS = ("on_success", "on_failure", "on_error", "on_abort", "ensure")
+
+
+def _walk(node: Any) -> Iterator[dict[str, Any]]:
+    """Every step in a plan, hooks included (flat() does not walk hooks): a
+    hook's task could run the develop image as well as a plan step's."""
+    if isinstance(node, list):
+        for item in node:
+            yield from _walk(item)
+    elif isinstance(node, dict):
+        if "task" in node or "get" in node or "put" in node or "load_var" in node:
+            yield node
+        for key in ("do", "in_parallel", "aggregate", "try", "steps", *HOOKS):
+            if key in node:
+                yield from _walk(node[key])
+
+
+def _all_steps() -> list[dict[str, Any]]:
+    job = _job()
+    return list(_walk(job["plan"])) + list(_walk([job.get(h) for h in HOOKS if job.get(h)]))
+
+
 # -- the exception is ONE task ----------------------------------------------
 def test_exactly_one_step_runs_a_develop_image_and_it_is_the_api_inventory_task() -> None:
     """The operator's exception, and nothing wider: one task runs in the
-    develop image, it is api-inventory, and it runs on a linux worker."""
-    steps = flat(_job()["plan"])
-    in_image = [s.get("task") for s in steps if s.get("image") == "thehub-image"]
+    develop image, it is api-inventory, and it runs on a linux worker. Hooks
+    are walked too (Fable on #1285: an `ensure:` task in thehub-image passed)."""
+    in_image = [s.get("task") for s in _all_steps() if s.get("image") == "thehub-image"]
     assert in_image == [TASK]
     assert _task()["tags"] == ["linux"]
+
+
+def test_the_serialized_job_names_the_develop_image_exactly_where_pinned() -> None:
+    """Pinned on the whole job's text, so no shape escapes the walk: a task
+    whose image_resource names ((registry))/thehub at ((.:built_sha)) adds a
+    second of each (Fable on #1285). thehub-image's 7 are fetch-image's output
+    and the anchor's own mentions plus api-inventory's `image:`."""
+    text = json.dumps(_job())
+    assert text.count("((.:built_sha))") == 1
+    assert text.count("((registry))/thehub") == 1
+    assert text.count("thehub-image") == 7
+    fetchers = [s.get("task") or s.get("get") for s in _all_steps()
+                if s.get("image") == "image-fetcher" or s.get("get") == "image-fetcher"]
+    assert sorted(fetchers) == ["fetch-image", "image-fetcher"]
 
 
 def test_exactly_one_develop_image_is_named_and_fetched() -> None:
@@ -209,7 +247,10 @@ def test_pick_merges_the_head_with_develops_tip(tmp_path, repo) -> None:
     assert (tree / "scripts" / "ci" / "api-inventory-ephemeral.sh").is_file()
 
 
-def test_a_dependency_change_is_no_verdict_with_the_reason(tmp_path, repo) -> None:
+def test_a_dependency_change_is_not_judged_here(tmp_path, repo) -> None:
+    """Not NO VERDICT: "Concourse / thehub" is required on develop (63016), and a
+    cancelled check on every dependency PR would make them unmergeable. The
+    post-merge api-inventory job judges them in their own image."""
     src, g, write = repo
     base = g("rev-parse", "HEAD")
     g("checkout", "-q", "-b", "feat/deps")
@@ -220,12 +261,14 @@ def test_a_dependency_change_is_no_verdict_with_the_reason(tmp_path, repo) -> No
     r = _run_block(tmp_path, src, g, head, base)
     assert r.returncode == 0, r.stdout + r.stderr
     inv = tmp_path / "work" / "pr" / ".git" / "inventory"
-    reason = (inv / "no-verdict").read_text()
-    assert reason.startswith("NO VERDICT") and "backend/requirements.txt" in reason
+    note = (inv / "not-judged").read_text()
+    assert "not judged" in note and "backend/requirements.txt" in note
+    assert "post-merge api-inventory job judges" in note
+    assert not (inv / "no-verdict").exists()
     assert not (inv / "tree").exists()
 
 
-def test_a_dockerfile_change_is_no_verdict(tmp_path, repo) -> None:
+def test_a_dockerfile_change_is_not_judged_here(tmp_path, repo) -> None:
     src, g, write = repo
     base = g("rev-parse", "HEAD")
     g("checkout", "-q", "-b", "feat/docker")
@@ -236,8 +279,9 @@ def test_a_dockerfile_change_is_no_verdict(tmp_path, repo) -> None:
 
     r = _run_block(tmp_path, src, g, head, base)
     assert r.returncode == 0, r.stdout + r.stderr
-    reason = (tmp_path / "work" / "pr" / ".git" / "inventory" / "no-verdict").read_text()
-    assert "backend/Dockerfile" in reason
+    inv = tmp_path / "work" / "pr" / ".git" / "inventory"
+    assert "backend/Dockerfile" in (inv / "not-judged").read_text()
+    assert not (inv / "no-verdict").exists()
 
 
 def test_a_merge_conflict_is_no_verdict(tmp_path, repo) -> None:
@@ -259,13 +303,32 @@ def test_a_merge_conflict_is_no_verdict(tmp_path, repo) -> None:
     assert not (inv / "tree").exists()
 
 
+def test_the_prs_own_export_ignore_cannot_hide_a_file_from_the_check(tmp_path, repo) -> None:
+    """Fable on #1285: `git archive` honours the tree's .gitattributes, so a
+    PR marking its new route file export-ignore hid it from the check."""
+    src, g, write = repo
+    base = g("rev-parse", "HEAD")
+    g("checkout", "-q", "-b", "feat/hide")
+    write(".gitattributes", "backend/hidden_route.py export-ignore\n")
+    write("backend/hidden_route.py", "routes = ['hidden']\n")
+    g("add", "-A")
+    g("commit", "-q", "-m", "a route the archive would drop")
+    head = g("rev-parse", "HEAD")
+
+    r = _run_block(tmp_path, src, g, head, base)
+    assert r.returncode == 0, r.stdout + r.stderr
+    tree = tmp_path / "work" / "pr" / ".git" / "inventory" / "tree"
+    assert (tree / "backend" / "hidden_route.py").read_text() == "routes = ['hidden']\n"
+
+
 # -- the task (executed, with a stub check) -----------------------------------
 PASS_THROUGH_GUARD = "import os, sys\nos.execvp(sys.argv[1], sys.argv[1:])\n"
 HEAD = "e" * 40
 
 
-def _run_task(tmp_path: Path, *, head: bool = True, tree_rc: int | None = 0,
-              no_verdict: str | None = None) -> tuple[int, Path]:
+def _setup_task(tmp_path: Path, *, head: bool = True, tree_rc: int | None = 0,
+                no_verdict: str | None = None, not_judged: str | None = None,
+                stub: str | None = None) -> tuple[list[str], dict[str, str], Path]:
     bash, python = shutil.which("bash"), shutil.which("python") or shutil.which("python3")
     if not (bash and python):
         pytest.skip("bash and python are required")
@@ -279,10 +342,12 @@ def _run_task(tmp_path: Path, *, head: bool = True, tree_rc: int | None = 0,
     inv.mkdir()
     if no_verdict:
         (inv / "no-verdict").write_text(no_verdict + "\n", encoding="utf-8")
+    if not_judged:
+        (inv / "not-judged").write_text(not_judged + "\n", encoding="utf-8")
     if tree_rc is not None:
         script = inv / "tree" / "scripts" / "ci" / "api-inventory-ephemeral.sh"
         script.parent.mkdir(parents=True)
-        script.write_text(f'echo "checked $1"\nexit {tree_rc}\n', encoding="utf-8")
+        script.write_text(stub or f'echo "checked $1"\nexit {tree_rc}\n', encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     if not (bin_dir / "python").exists():
@@ -290,8 +355,13 @@ def _run_task(tmp_path: Path, *, head: bool = True, tree_rc: int | None = 0,
     env = {**os.environ, **{k: str(v) for k, v in _task()["params"].items() if k != "MEMORY_GUARD"},
            "MEMORY_GUARD": PASS_THROUGH_GUARD, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
     script = _task()["config"]["run"]["args"][-1]
-    r = subprocess.run([bash, "-c", script], env=env, cwd=work, capture_output=True, text=True,
-                       timeout=60)
+    return [bash, "-c", script], env, work
+
+
+def _run_task(tmp_path: Path, **kw: Any) -> tuple[int, Path]:
+    cmd, env, work = _setup_task(tmp_path, **kw)
+    r = subprocess.run(cmd, env=env, cwd=work, capture_output=True, text=True, timeout=60)
+    (work / "stdout.txt").write_text(r.stdout + r.stderr, encoding="utf-8")
     return r.returncode, work
 
 
@@ -316,7 +386,7 @@ def test_a_drifted_api_fails_as_a_verdict_not_an_outage(tmp_path) -> None:
     assert not (work / "memory-infra" / "reason").exists(), "a drift is a red verdict"
 
 
-@pytest.mark.parametrize("tree_rc", [2, 75, 137])
+@pytest.mark.parametrize("tree_rc", [2, 137])
 def test_a_check_that_could_not_judge_is_no_verdict(tmp_path, tree_rc) -> None:
     rc, work = _run_task(tmp_path, tree_rc=tree_rc)
     assert rc == tree_rc
@@ -340,3 +410,47 @@ def test_a_tick_that_judged_nothing_passes_with_nothing_to_check(tmp_path) -> No
     rc, work = _run_task(tmp_path, head=False, tree_rc=None)
     assert rc == 0
     assert (work / "ran" / "commit").read_text() == ""
+
+
+NOT_JUDGED = "api-inventory not judged"
+
+
+def test_a_not_judged_head_leaves_the_gates_verdict_alone(tmp_path) -> None:
+    """The step records why, and exits 0: no reason, so nothing reads as
+    cancelled, and the job's verdict is the gates'. Not a pass of the
+    inventory: the log says it was not judged."""
+    note = ("api-inventory not judged: #7 changes backend/requirements.txt; "
+            "the post-merge api-inventory job judges this")
+    rc, work = _run_task(tmp_path, tree_rc=None, not_judged=note)
+    assert rc == 0
+    assert (work / "ran" / "rc").read_text().strip() == "0"
+    assert not (work / "memory-infra" / "reason").exists()
+    assert note in (work / "stdout.txt").read_text()
+
+
+def test_a_backend_that_cannot_start_in_develops_image_is_not_judged(tmp_path) -> None:
+    """75: the backend could not be brought up, as when develop's dependencies
+    are newer than its newest built image. Not judged, as a dependency change."""
+    rc, work = _run_task(tmp_path, tree_rc=75)
+    assert rc == 0
+    assert not (work / "memory-infra" / "reason").exists()
+    assert NOT_JUDGED in (work / "stdout.txt").read_text()
+
+
+def test_a_timeout_is_not_a_verdict(tmp_path) -> None:
+    """Fable on #1285: the 25m wrapper SIGTERMs the task; with only the EXIT
+    trap, ran/rc said 0 and the check read FAILURE. A signal is not an exit, as
+    in the gates task: no ran/rc, so linux_absent reads it as an outage."""
+    started = tmp_path / "started"
+    stub = f'touch "{started}"\nsleep 30\nexit 0\n'
+    cmd, env, work = _setup_task(tmp_path, tree_rc=0, stub=stub)
+    proc = subprocess.Popen(cmd, env=env, cwd=work, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 20
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert started.exists(), "the stub check never started"
+    os.killpg(proc.pid, signal.SIGTERM)
+    rc = proc.wait(timeout=20)
+    assert rc == 143
+    assert not (work / "ran" / "rc").exists(), "a timeout must leave no exit code behind"
