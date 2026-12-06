@@ -125,21 +125,43 @@ function Invoke-RestMethod {{
 }}
 $global:Stamps = @('{stamp_list}' | ConvertFrom-Json)
 $global:StampAt = 0
+$global:LastStamp = ''
 function docker {{
   $global:LASTEXITCODE = 0
   $joined = $args -join ' '
   if ($joined -like '*Health.Status*') {{ return 'healthy' }}
   if ($joined -like '*State.Status*') {{ return 'running' }}
+  # TheHub #62920: a running backend answers the downgrade check's printenv
+  # with the stamp docker inspect last reported (it reads inspect first).
+  if ($joined -eq 'exec mykronos-backend printenv MYKRONOS_BUILD_SHA') {{
+    if (-not $global:LastStamp) {{ $global:LASTEXITCODE = 1; return }}
+    return $global:LastStamp
+  }}
   if ($args -contains 'inspect') {{
     if ($global:Stamps.Count -gt 0) {{
       $s = $global:Stamps[[Math]::Min($global:StampAt, $global:Stamps.Count - 1)]
       $global:StampAt++
+      $global:LastStamp = "$s" -replace '^MYKRONOS_BUILD_SHA=', ''
       return $s
     }}
+    $global:LastStamp = '{running or ''}'
     '{stamp}'
   }}
 }}
-function git {{ $global:LASTEXITCODE = 1 }}
+# TheHub #62920: the downgrade check's two git questions, answered as a
+# forward deploy (each sha is a commit; only the -Tag has the other as an
+# ancestor). Every other git call fails, as before.
+function git {{
+  $joined = $args -join ' '
+  if ($joined -match 'rev-parse --verify --quiet ([0-9a-f]+)\\^\\{{commit\\}}') {{
+    $global:LASTEXITCODE = 0; return $Matches[1].PadRight(40, '0')
+  }}
+  if ($joined -match 'merge-base --is-ancestor (\\S+) (\\S+)') {{
+    $isTag = ($Matches[2] -eq '{tag}'.PadRight(40, '0'))
+    $global:LASTEXITCODE = $(if ($isTag) {{ 0 }} else {{ 1 }}); return
+  }}
+  $global:LASTEXITCODE = 1
+}}
 function Start-Sleep {{ }}
 try {{
   & '{tree / "deploy" / "mykronos" / "deploy.ps1"}' -Tag {tag} {no_start} `

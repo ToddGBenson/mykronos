@@ -169,13 +169,19 @@
     deploy, -Restore ships the sha that deploy replaced and is not asked
     this; any other rollback is `-Tag <older sha> -AllowDowngrade`, which
     still goes through the ratchet (-Force is separate). The running sha is
-    read with `docker exec mykronos-backend printenv MYKRONOS_BUILD_SHA` and
-    placed with git in this checkout (one `git fetch origin` when either sha
-    is missing). If the -Tag cannot be placed it refuses as
-    `downgrade_unverified`, which -AllowDowngrade also passes. With no
-    running backend to read there is nothing to downgrade from, and the
-    check is skipped with a line that says so. Recorded in the ledger
-    either way.
+    read with `docker exec mykronos-backend printenv MYKRONOS_BUILD_SHA`, or,
+    when that fails (a stopped backend), from the container's config with
+    `docker inspect` (TheHub #62920), and placed with git in this checkout
+    (one `git fetch origin` when either sha is missing). If the -Tag cannot
+    be placed it refuses as `downgrade_unverified`, which -AllowDowngrade
+    also passes. With no backend container to read there is nothing to
+    downgrade from, and the check is skipped with a line that says so.
+    The check runs twice (TheHub #62920): before the risk gate, and again
+    once the deploy lock is held, so a deploy that shipped during the gate
+    wait cannot turn this one into a silent downgrade, -Force or not. A
+    refusal, and every -AllowDowngrade, is recorded in the ledger with
+    `when` (before_gate or after_lock); an -AllowDowngrade that cannot be
+    recorded refuses (`downgrade_unrecorded`).
 
 .PARAMETER Fast
     Deploy the digests promote's stored verdict names, without waiting for
@@ -332,6 +338,25 @@ function Read-RunningShaForDowngrade {
         return $null
     }
     return $null
+}
+
+function Get-RunningShaForDowngrade {
+    # [TheHub #62920] The running commit for the downgrade check, and where it
+    # was read: `docker exec` first; when that fails (a stopped backend),
+    # $Inspected, the MYKRONOS_BUILD_SHA `docker inspect` read from the
+    # container's config, which a stopped container still has. A stopped
+    # backend still names what production deployed, so an older -Tag is still
+    # a downgrade. -Fresh reads docker inspect now instead of taking
+    # $Inspected (the check under the lock: the earlier read may be stale).
+    # Sha $null only when neither read a sha.
+    param([string]$Inspected, [switch]$Fresh)
+    $exec = Read-RunningShaForDowngrade
+    if ($exec) { return @{ Sha = $exec; Source = "docker exec" } }
+    if ($Fresh) { $Inspected = Get-RunningBuildSha -Quiet }
+    if ($Inspected -match '^[0-9a-fA-F]{7,40}$') {
+        return @{ Sha = $Inspected.ToLowerInvariant(); Source = "docker inspect (docker exec could not read it: is mykronos-backend stopped?)" }
+    }
+    return @{ Sha = $null; Source = $null }
 }
 
 function Resolve-CheckoutCommit {
@@ -869,10 +894,41 @@ if ($previousSha -notmatch '^[0-9a-f]{7,40}$') { $previousSha = $null }
 # unless -AllowDowngrade. -Restore is not asked: it is the ledger-bound
 # rollback, a downgrade by design, and ships only the sha the most recent
 # deploy replaced.
-if (-not $Restore) {
-    $downgrade = Get-DowngradeCheck -Tag $Tag -Running (Read-RunningShaForDowngrade) -RepoPath (Join-Path $here "..\..")
+#
+# [TheHub #62920] Run TWICE: here, before the risk gate, and again once the
+# deploy lock is held (below). The gate can wait 45 minutes, and a deploy
+# that ships in that wait (Auto Deploy) can make a forward -Tag a downgrade;
+# -Force overrides the ratchet's baseline_disagrees, so only the second check
+# stops it. Every ledger line it writes says which check (`when`).
+function Invoke-DowngradeGuard {
+    <#
+        [TheHub #62904, #62920] Places -Tag against the running commit and
+        acts on it: refuses (Stop-BeforeMove) a downgrade or an unplaceable
+        -Tag unless -AllowDowngrade, and refuses an -AllowDowngrade that
+        cannot be recorded. Returns the Get-DowngradeCheck result.
+          RunningRead  Get-RunningShaForDowngrade's @{ Sha; Source }
+          When         before_gate | after_lock
+          First        the before_gate result, for the after_lock check: when
+                       production still runs the same commit and the answer
+                       is the same, it says so in one line and does nothing
+                       again (git's answer for two fixed commits is fixed).
+    #>
+    param([hashtable]$RunningRead, [string]$When, [hashtable]$First)
+    $downgrade = Get-DowngradeCheck -Tag $Tag -Running $RunningRead.Sha -RepoPath (Join-Path $here "..\..")
     $tagShort = Format-Short $Tag
     $runShort = Format-Short $downgrade.Running
+    if ($When -eq "after_lock" -and $First -and "$($First.Running)" -eq "$($downgrade.Running)" -and $First.State -eq $downgrade.State) {
+        Write-Host "Downgrade check repeated under the deploy lock: production still runs $runShort ($($downgrade.State)), as before the risk gate." -ForegroundColor DarkGray
+        return $downgrade
+    }
+    $moved = @()
+    if ($When -eq "after_lock" -and $First -and "$($First.Running)" -ne "$($downgrade.Running)") {
+        $moved = @("Production moved while this run waited: it ran $(Format-Short $First.Running) at the first check, before the risk gate, and runs $runShort now, under the deploy lock.")
+        Write-Host $moved[0] -ForegroundColor Yellow
+    }
+    if ($RunningRead.Sha -and $RunningRead.Source -ne "docker exec") {
+        Write-Host "The running commit $runShort was read with $($RunningRead.Source)." -ForegroundColor Yellow
+    }
     switch ($downgrade.State) {
         "no_running" {
             Write-Host ("No running mykronos-backend to read MYKRONOS_BUILD_SHA from, so the downgrade check skipped: " +
@@ -891,13 +947,20 @@ if (-not $Restore) {
                         "DOWNGRADE NOT RULED OUT, ALLOWED (-AllowDowngrade): $($downgrade.Reason). The ratchet still judges it."
                     })
                 Write-Host $allowed -ForegroundColor Yellow
-                Write-RiskLedger @{ event = "downgrade_allowed"; tag = $Tag; state = $downgrade.State;
-                    deployed = $downgrade.Running; behind = $downgrade.Behind; reason = $downgrade.Reason } | Out-Null
+                # [TheHub #62920] Checked, like an override: an allowed
+                # downgrade nobody can find afterwards is an unrecorded one.
+                $recorded = Write-RiskLedger @{ event = "downgrade_allowed"; tag = $Tag; state = $downgrade.State; when = $When;
+                    source = $RunningRead.Source; deployed = $downgrade.Running; behind = $downgrade.Behind; reason = $downgrade.Reason }
+                if (-not $recorded) {
+                    Stop-BeforeMove -Kind "downgrade_unrecorded" -Message ("The -AllowDowngrade could not be recorded, so it does not happen. " +
+                        "Nothing has been pulled. Fix $riskLedger and re-run.")
+                }
             } elseif ($isDowngrade) {
-                Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "downgrade"; kind = "downgrade_refused";
-                    deployed = $downgrade.Running; behind = $downgrade.Behind } | Out-Null
+                Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "downgrade"; kind = "downgrade_refused"; when = $When;
+                    source = $RunningRead.Source; deployed = $downgrade.Running; behind = $downgrade.Behind } | Out-Null
                 Stop-BeforeMove -Kind "downgrade_refused" -Message ((@(
-                            "DOWNGRADE REFUSED - production already contains ${tagShort}: it is an ancestor of $runShort, the commit mykronos-backend runs, $($downgrade.Behind) commit(s) behind it.",
+                            "DOWNGRADE REFUSED - production already contains ${tagShort}: it is an ancestor of $runShort, the commit mykronos-backend runs, $($downgrade.Behind) commit(s) behind it."
+                        ) + $moved + @(
                             "Deploying it would take those commits out of production. The usual cause is a stale offer: main was read, then a newer main shipped.",
                             "Nothing has been pulled.",
                             "",
@@ -906,10 +969,11 @@ if (-not $Restore) {
                             "After a failed deploy, -Restore ships the sha that deploy replaced without asking the ratchet."
                         )) -join [Environment]::NewLine)
             } else {
-                Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "downgrade"; kind = "downgrade_unverified";
-                    deployed = $downgrade.Running; reason = $downgrade.Reason } | Out-Null
+                Write-RiskLedger @{ event = "refused"; tag = $Tag; state = $downgrade.State; kind = "downgrade_unverified"; when = $When;
+                    source = $RunningRead.Source; deployed = $downgrade.Running; reason = $downgrade.Reason } | Out-Null
                 Stop-BeforeMove -Kind "downgrade_unverified" -Message ((@(
-                            "DOWNGRADE NOT RULED OUT - could not tell whether production ($runShort) already contains ${tagShort}: $($downgrade.Reason).",
+                            "DOWNGRADE NOT RULED OUT - could not tell whether production ($runShort) already contains ${tagShort}: $($downgrade.Reason)."
+                        ) + $moved + @(
                             "Nothing has been pulled.",
                             "",
                             "Fix the checkout (git fetch origin) and re-run, or, if $tagShort is meant to ship whatever runs:",
@@ -923,6 +987,13 @@ if (-not $Restore) {
             }
         }
     }
+    return $downgrade
+}
+$downgradeFirst = $null
+if (-not $Restore) {
+    # [TheHub #62920] F3: a stopped backend falls back to the docker inspect
+    # read above ($previousSha), so it is still checked.
+    $downgradeFirst = Invoke-DowngradeGuard -RunningRead (Get-RunningShaForDowngrade -Inspected $previousSha) -When "before_gate"
 }
 
 # Repeated as the very last line of the run. The banner below scrolls away
@@ -1189,6 +1260,14 @@ if (-not $deployLock.Acquired) {
 # The rest of the script runs inside this try, unindented to keep the diff
 # readable; the matching finally is the last line of the file.
 try {
+
+# [TheHub #62920] F2: THE DOWNGRADE CHECK AGAIN, under the lock and before
+# anything moves. No deploy can ship between here and this run's pull, so
+# what it reads now is what this run replaces. A refusal here leaves through
+# the finally, which releases the lock.
+if (-not $Restore) {
+    $null = Invoke-DowngradeGuard -RunningRead (Get-RunningShaForDowngrade -Fresh) -When "after_lock" -First $downgradeFirst
+}
 
 # What this deploy replaces, recorded BEFORE the pull and signed, so a
 # rollback can restore exactly that sha without asking the ratchet (D-183,
