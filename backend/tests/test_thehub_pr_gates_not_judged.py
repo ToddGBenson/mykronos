@@ -172,10 +172,12 @@ def mykronos():
 # -- one pr-gates build, its steps run here as Concourse runs them ------------
 
 # git: ls-remote answers from REFS, `init` makes the directory, anything else
-# (a fetch) fails, and every call is logged. curl forwards its POST to the
-# MyKronos stub, so the anchors' reports land in the same model.
-STUBS = r"""
-git() {
+# (a fetch) fails, and every call is logged. The same body is a shell function
+# (git called directly) and an executable first on PATH (git called through
+# `timeout env`, as the head-times fetch is), so no call escapes the log.
+# curl forwards its POST to the MyKronos stub, so the anchors' reports land in
+# the same model.
+GIT_BODY = r"""
   printf 'git %s\n' "$*" >> "$GIT_LOG"
   if [ "$1" = -C ]; then shift 2; fi
   case "$1" in
@@ -183,7 +185,8 @@ git() {
     init) for last; do :; done; mkdir -p "$last" ;;
     *) return 1 ;;
   esac
-}
+"""
+STUBS = "git() {" + GIT_BODY + "}\n" + r"""
 curl() {
   printf 'curl %s\n' "$*" >> "$GIT_LOG"
   python3 -c 'import sys, urllib.error, urllib.request
@@ -222,6 +225,11 @@ class Build:
         self.transcript: list[str] = []
         self.git_log = root / "git.log"
         self.git_log.touch()
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        (self.bin / "git").write_text(
+            "#!/bin/sh\nmain() {" + GIT_BODY + "}\nmain \"$@\"\n", encoding="utf-8")
+        (self.bin / "git").chmod(0o755)
         (root / "refs").write_text(refs, encoding="utf-8")
         tick = root / "artifacts" / "ten-minutes"
         tick.mkdir(parents=True)
@@ -273,7 +281,8 @@ class Build:
             (work / c["path"]).symlink_to(cache)
         params = {**(config.get("params") or {}), **(step.get("params") or {})}
         values = {**VALUES, "((mykronos-url))": self.url}
-        env = {**os.environ, "GIT_LOG": str(self.git_log), "FAKE_REFS": str(self.root / "refs")}
+        env = {**os.environ, "GIT_LOG": str(self.git_log), "FAKE_REFS": str(self.root / "refs"),
+               "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"}
         for key, value in params.items():
             text = str(value)
             env[key] = values.get(text, text)
@@ -336,7 +345,7 @@ def test_with_no_linux_worker_the_head_it_would_have_judged_gets_a_not_judged_fa
     _needs_shells()
     url, server = mykronos
     # The head a run with a worker would judge: the plan's own pick, on the
-    # same refs (the hook's fetch of commit times fails here, so by number).
+    # same refs and, like the hook, no commit times (so by number).
     would_judge = _plan_pick(tmp_path / "probe" / "pick" / "memo", url).split()[1]
     server.state.clear()
     server.posted.clear()
@@ -355,6 +364,9 @@ def test_with_no_linux_worker_the_head_it_would_have_judged_gets_a_not_judged_fa
     assert NOT_JUDGED in first["detail"]
     # It names the build: the job and the tick that triggered it.
     assert "pr-gates" in first["detail"] and TICK in first["detail"]
+    # And what clears it: the next judged run once a worker is back, or a push.
+    assert "linux worker is back" in first["detail"] and "a push" in first["detail"]
+    assert "Nothing needs pushing" not in first["detail"]
     # What GitHub shows once every hook has run: FAILURE, not neutral or
     # cancelled, on every open same-repository head that had no result.
     for sha in (OLDER_HEAD, OPEN_HEAD):
@@ -377,6 +389,53 @@ def test_the_not_judged_path_fetches_no_pull_request_content(tmp_path: Path, myk
     fetches = [c for c in calls if c.startswith("git ") and " fetch " in f" {c} "]
     assert not any(sha in c for c in fetches for sha in (OPEN_HEAD, OLDER_HEAD)), fetches
     assert "pr" not in build.artifacts and "pr-tree" not in build.artifacts
+
+
+def test_the_not_judged_path_fetches_no_commit_of_any_head(tmp_path: Path, mykronos: Any) -> None:
+    """Not even the head-times block's commit objects (depth 1, no trees): in
+    the not-judged mode git only lists refs. The control: the same block, run
+    as the plan runs it, does fetch refs/pull/*, so the log would show it."""
+    _needs_shells()
+    url, server = mykronos
+    build = Build(tmp_path / "build", tmp_path / "caches", url)
+    build.run_hook(_probe_wrapper()["on_error"])
+
+    assert [p for p in server.posted if p["phase"] == "end"], build.log()
+    calls = [c for c in build.git_log.read_text(encoding="utf-8").splitlines()
+             if c.startswith("git ")]
+    assert calls and all(" ls-remote " in f" {c} " for c in calls), calls
+    assert not [c for c in calls if "refs/pull/" in c and " ls-remote " not in f" {c} "], calls
+
+    plan = Build(tmp_path / "plan", tmp_path / "plan-caches", url)
+    step = next(s for s in flat(_job()["plan"]) if s.get("task") == "pick")
+    plan.run(step)
+    fetched = [c for c in plan.git_log.read_text(encoding="utf-8").splitlines()
+               if " fetch " in f" {c} " and "refs/pull/" in c]
+    assert fetched, "the control: the plan's pick fetches the heads' commits\n" + plan.log()
+
+
+def test_a_head_whose_run_died_in_progress_is_judged_after_a_not_judged_report(
+    tmp_path: Path, mykronos: Any
+) -> None:
+    """The plan's pick handed #10 to the gates (memo/picked) and the run died
+    with its check in progress (an aborted build posts no end). The next tick
+    finds no linux worker: the not-judged report lands on #10 and drops it from
+    memo/picked, so the tick after, with a worker, judges #10 again instead of
+    remembering that failure as its own."""
+    _needs_shells()
+    url, server = mykronos
+    caches = tmp_path / "caches"
+    assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
+    assert OLDER_HEAD in (caches / "pick" / "memo" / "picked").read_text(encoding="utf-8")
+    assert server.state[OLDER_HEAD]["status"] == "in_progress"
+
+    build = Build(tmp_path / "outage", caches, url)
+    build.run_hook(_probe_wrapper()["on_error"])
+    assert server.state[OLDER_HEAD]["conclusion"] == "failure", build.log()
+    assert NOT_JUDGED in server.state[OLDER_HEAD]["detail"]
+    assert OLDER_HEAD not in (caches / "pick" / "memo" / "picked").read_text(encoding="utf-8")
+
+    assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
 
 
 def test_a_head_that_already_shows_a_result_is_left_as_it_is(tmp_path: Path, mykronos: Any) -> None:

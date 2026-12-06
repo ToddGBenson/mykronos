@@ -1463,10 +1463,11 @@ anchors:
   #   pr-gates' plan, after the linux-worker probe: it picks the head, posts
   #       its `start`, and hands the head to the gates (see `pr-gates`).
   #   the probe's on_failure and on_error, with NOT_JUDGED set: no linux
-  #       worker took the build, so it lists the same heads in the same order
-  #       and posts a `failure` saying "not judged: no Linux worker" on each
+  #       worker took the build, so it lists the same open heads (by pull
+  #       request number: no commit times are fetched) and posts a `failure` saying "not judged: no Linux worker" on each
   #       one that shows no result yet, the head a run with a worker would
-  #       judge first. It fetches no head and hands nothing on.
+  #       judge among them. It fetches no head (nor, skipping the head-times
+  #       block, any commit object) and hands nothing on.
   #
   # Both are named `pick`. Concourse keys a task cache by job, step name,
   # worker and path, so the two read and write one memo. `memo/picked`
@@ -1529,7 +1530,10 @@ anchors:
                  $2 ~ /^refs\/pull\/[0-9]+\/merge$/ { merge[$2] = 1 }
                  END { for (r in head) { m = r; sub(/head$/, "merge", m)
                        if ((m in merge) && (head[r] in tip)) print r, head[r] } }' /tmp/refs > /tmp/open-heads
-            if [ -s /tmp/open-heads ]; then
+            # [TheHub #63033] Not in the not-judged mode: it fetches no head,
+            # not even a commit object, and reports every head with no result
+            # whatever the order (by pull request number, oldest first).
+            if [ -z "${NOT_JUDGED:-}" ] && [ -s /tmp/open-heads ]; then
               rm -rf /tmp/dates
               git init -q --bare /tmp/dates
               if timeout 120 env GIT_SSH_COMMAND="$ssh_cmd" git -C /tmp/dates fetch -q --no-tags \
@@ -1646,7 +1650,7 @@ anchors:
             # hooks. No linux worker took this build, so nothing will judge a head
             # on it. Each open head that shows no result (no check yet, or one left
             # in progress by a run that died) gets a FAILURE that says so, the head
-            # a run with a worker would judge first: a required check nobody posts
+            # a run with a worker would judge among them: a required check nobody posts
             # sits pending with no explanation. A head with a result keeps it: a
             # verdict stands, and a cancelled already says nothing was judged. Each
             # is ASKED with a start first, as below, because an end would replace a
@@ -1667,8 +1671,9 @@ anchors:
                     f"triggered at {tick} (pipeline thehub, job pr-gates), so nothing on this "
                     "head was judged and none of its code ran. This is not a verdict on the "
                     "pull request.\n"
-                    "The next pr-gates run that finds a linux worker judges this head, and "
-                    "its result replaces this one. Nothing needs pushing.\n"
+                    "This clears when a linux worker is back and the next pr-gates run "
+                    "judges this head (its result replaces this one), or when a push to "
+                    "the branch gives the pull request a new head.\n"
                 )
                 reported = 0
                 for n, sha, br in heads:
@@ -3663,12 +3668,13 @@ jobs:
       # on_failure) found no checkout and posted nothing: every open head sat
       # on a required check that never came. Now each hook runs pick in its
       # not-judged mode after `linux_absent`: the open heads are listed as the
-      # plan's pick lists them, and each that shows no result gets FAILURE,
-      # "not judged: no Linux worker", naming this build by the `ten-minutes`
-      # tick that triggered it (Concourse gives a task no build number).
-      # FAILURE, not neutral or skipped: GitHub counts those as passing a
-      # required check. It selects and reports only: no head is fetched, and
-      # it has no output a later step could read. The hooks do not change how
+      # plan's pick lists them (by number: no commit times are fetched), and
+      # each that shows no result gets FAILURE, "not judged: no Linux
+      # worker", naming this build by the `ten-minutes` tick that triggered
+      # it (Concourse gives a task no build number). FAILURE, not neutral or
+      # skipped: GitHub counts those as passing a required check. It selects
+      # and reports only: no head or commit object is fetched, and it has no
+      # output a later step could read. The hooks do not change how
       # the build ends: ERRORED when the probe found no worker, FAILED when
       # its wrapper timed out (Concourse's own outcome, not a verdict).
       - do:
