@@ -82,6 +82,11 @@ OOM_TASKS = {
     # TheHub #61321: the deploy's tiers in the commit's image. It installs no
     # uploader, and writes memory-infra only when a tier was killed for memory.
     ("thehub.yml", "container-tiers", "tiers"),
+    # TheHub #62988: the API inventory check on a pull request, after the
+    # gates' verdict. It installs nothing, and writes memory-infra/reason only
+    # when nothing was judged (a memory kill, 75, a refusal, or pick's NO
+    # VERDICT: a dependency change, a merge conflict, no merged tree).
+    ("thehub.yml", "pr-gates", "api-inventory"),
 }
 
 #: TheHub #61760. The hook that runs when a remote `linux` step's wrapper fails
@@ -104,6 +109,8 @@ HOST_CHECK_TASKS = {
     ("thehub.yml", "container-tiers", "fetch-image"),
     # TheHub #62487: api-inventory checks the commit in its own image.
     ("thehub.yml", "api-inventory", "fetch-image"),
+    # TheHub #62988: pr-gates fetches develop's image for its api-inventory step.
+    ("thehub.yml", "pr-gates", "fetch-image"),
     # TheHub #62487 (Fable on #803): starts the backend and checks it. It
     # installs nothing, and writes infra/reason only when nothing was judged
     # (75, 2, 137); a verdict goes on in `checked/` to report-inventory,

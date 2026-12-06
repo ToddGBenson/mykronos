@@ -471,19 +471,23 @@ def test_a_head_cancelled_twice_is_not_asked_again(tmp_path, mykronos) -> None:
 
 
 def test_the_pull_request_runs_no_integration_tier() -> None:
+    """Dev process v2 step 4 (#62416): integration, coverage and container
+    tiers run after the merge only.
+
+    [TheHub #62988] One narrow exception, approved by the operator on
+    2026-12-06 (~14:15Z): ONE develop image, for the api-inventory task only,
+    on a linux worker. test_thehub_pr_api_inventory.py pins that it is that
+    single task; everything else here stands."""
     plan = _job()["plan"]
     tasks = {s.get("task") for s in flat(plan)}
     assert "integration" not in tasks
-    assert "fetch-image" not in tasks, "no develop image is pulled for a pull request"
-    assert not any(s.get("load_var") for s in flat(plan))
-    assert not any(s.get("get") == "built" for s in plan), "no develop image to name"
-    assert not any(s.get("get") == "image-fetcher" for s in plan), "and none to fetch with"
     pick = _step("pick")
     assert not pick["config"].get("inputs")
     assert pick["config"]["outputs"] == [{"name": "pr"}]
     script = json.dumps(_job())
     assert "container-tiers.sh" not in script
-    assert "thehub-image" not in script
+    assert "CONTAINER_TIERS_DISPOSABLE" not in script
+    assert "coverage-gate" not in script
 
 
 def test_the_integration_tier_still_runs_on_every_develop_build() -> None:
@@ -499,8 +503,13 @@ def test_the_integration_tier_still_runs_on_every_develop_build() -> None:
 
 
 def test_after_the_gates_only_their_verdict_and_the_check_remain() -> None:
-    """The verdict on a judged head is the gates' alone: nothing runs between
-    their linux-verdict and the success check."""
+    """The verdict on a judged head is the gates' and, since TheHub #62988, the
+    API inventory check's: after the gates' linux-verdict come only the
+    develop image's fetch, the check on a linux worker, its own
+    linux-verdict, and the success check."""
     plan = _job()["plan"]
     gates = holder(plan, "gates")
-    assert [s.get("task") for s in plan[gates + 1:]] == ["linux-verdict", "report-check-run"]
+    after = [s.get("task") or s.get("load_var") or (s.get("do") and s["do"][0].get("task"))
+             for s in plan[gates + 1:]]
+    assert after == ["linux-verdict", "built_sha", "fetch-image", "api-inventory",
+                     "linux-verdict", "report-check-run"]

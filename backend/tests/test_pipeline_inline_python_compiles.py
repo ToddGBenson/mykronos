@@ -100,7 +100,8 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # `pr_gates_task` anchor, in gate-smoke.
 # personal-soc 6 -> 9 (TheHub #62389): the gitleaks download (secrets) and
 # the bundle's zip writer and lister (package) replaced curl, zip and unzip.
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 69, "personal-soc": 9}
+# thehub 70: TheHub #62988 adds pr-gates' api-inventory memory guard.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 70, "personal-soc": 9}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
