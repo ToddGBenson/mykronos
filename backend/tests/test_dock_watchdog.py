@@ -93,24 +93,37 @@ class FakeHost:
     """sysfs as a directory tree, and every command the watchdog runs."""
 
     def __init__(self, tmp: Path, *, gateway_answers: bool = False, wifi_addr: bool = True,
-                 wifi_lan_route: bool = True) -> None:
+                 wifi_lan_route: bool = True, dock_gateway: bool = True,
+                 ping_missing: bool = False, answers_on_ping: int = 0,
+                 nmcli_rc: int = 0, wifi_driver: str = "iwlwifi",
+                 wifi_marker: str = "wireless", wifi_dst: str = "10.9.9.0/24") -> None:
         self.sys = tmp / "sys"
         self.state = tmp / "run"
         self.calls: list[list[str]] = []
         self.gateway_answers = gateway_answers
         self.wifi_addr = wifi_addr
         self.wifi_lan_route = wifi_lan_route
-        for name, driver, wireless in ((DOCK, "cdc_ncm", False), (WIFI, "iwlwifi", True),
+        self.dock_gateway = dock_gateway
+        self.ping_missing = ping_missing
+        self.answers_on_ping = answers_on_ping  # 0: never; n: the n-th ping answers
+        self.pings = 0
+        self.nmcli_rc = nmcli_rc
+        self.wifi_dst = wifi_dst
+        for name, driver, wireless in ((DOCK, "cdc_ncm", False), (WIFI, wifi_driver, True),
                                        (OTHER, "r8169", False)):
             dev = self.sys / "class" / "net" / name / "device"
             drv = self.sys / "bus" / "drivers" / driver
             drv.mkdir(parents=True, exist_ok=True)
             dev.mkdir(parents=True)
             (dev / "driver").symlink_to(drv)
-            if wireless:
+            if wireless and wifi_marker == "wireless":
                 (self.sys / "class" / "net" / name / "wireless").mkdir()
+            if wireless and wifi_marker == "phy80211":
+                (self.sys / "class" / "net" / name / "phy80211").mkdir()
 
-    def run(self, argv: list[str]) -> tuple[int, str]:
+    def command(self, argv: list[str]) -> tuple[int, str]:
+        assert argv[0].startswith("/"), f"a command by absolute path, not {argv[0]!r}"
+        argv = [Path(argv[0]).name, *argv[1:]]
         self.calls.append(list(argv))
         if argv[:3] == ["ip", "-j", "addr"]:
             addrs = [{"ifname": DOCK, "addr_info": [{"family": "inet", "local": "10.9.9.4"}]},
@@ -119,14 +132,24 @@ class FakeHost:
             return 0, json.dumps(addrs)
         if argv[:3] == ["ip", "-j", "route"]:
             routes = [{"dst": "default", "gateway": "10.9.9.1", "dev": WIFI, "metric": 600},
-                      {"dst": "default", "gateway": "10.9.9.1", "dev": DOCK, "metric": 20100},
                       {"dst": "10.9.9.0/24", "dev": DOCK, "scope": "link", "metric": 100}]
+            if self.dock_gateway:
+                routes.append({"dst": "default", "gateway": "10.9.9.1", "dev": DOCK,
+                               "metric": 20100})
             if self.wifi_lan_route:
-                routes.append({"dst": "10.9.9.0/24", "dev": WIFI, "scope": "link", "metric": 600})
+                routes.append({"dst": self.wifi_dst, "dev": WIFI, "scope": "link",
+                               "metric": 600})
             return 0, json.dumps(routes)
         if argv[0] == "ping":
-            return (0 if self.gateway_answers else 1), ""
+            if self.ping_missing:
+                return 127, "No such file or directory"
+            self.pings += 1
+            if self.gateway_answers or self.pings == self.answers_on_ping:
+                return 0, ""
+            return 1, ""
         if argv[0] == "nmcli":
+            if self.nmcli_rc:
+                return self.nmcli_rc, "Error: Device not found."
             return 0, f"Device '{argv[-1]}' successfully disconnected."
         raise AssertionError(f"the watchdog ran something unexpected: {argv}")
 
@@ -135,7 +158,7 @@ class FakeHost:
 
 
 def _watchdog(wd, host: FakeHost, logs: list[str], **kw: Any) -> Any:
-    return wd.Watchdog(run=host.run, sysfs=host.sys, state_dir=host.state, log=logs.append, **kw)
+    return wd.Watchdog(run=host.command, sysfs=host.sys, state_dir=host.state, log=logs.append, **kw)
 
 
 # -- AC1: the action --------------------------------------------------------------
@@ -267,3 +290,99 @@ def test_nothing_of_the_host_is_in_the_files() -> None:
         assert not re.search(r"\b192\.168\.\d+\.\d+\b", text), path
         assert not re.search(r"\benx[0-9a-f]{12}\b", text.replace(DOCK, "")), path
         assert "/" + "home/" not in text, path
+
+
+# -- review round 1 (Fable on #1288) ---------------------------------------------
+def test_no_gateway_on_the_dock_is_not_acting(wd, tmp_path) -> None:
+    """The confirmation must not fail open: with no default route on the dock
+    there is nothing to ping, so nothing is proven."""
+    host, logs = FakeHost(tmp_path, dock_gateway=False), []
+    _watchdog(wd, host, logs).handle(JAM)
+    assert host.actions() == []
+    assert any("no gateway" in line for line in logs), logs
+
+
+def test_ping_unavailable_is_not_acting(wd, tmp_path) -> None:
+    """A missing ping (127) is not three failed pings."""
+    host, logs = FakeHost(tmp_path, ping_missing=True), []
+    _watchdog(wd, host, logs).handle(JAM)
+    assert host.actions() == []
+    assert any("ping unavailable" in line for line in logs), logs
+
+
+def test_any_one_of_the_three_pings_answering_is_enough_to_leave_it(wd, tmp_path) -> None:
+    """Kills PINGS=1: only the third ping answers."""
+    host, logs = FakeHost(tmp_path, answers_on_ping=3), []
+    _watchdog(wd, host, logs).handle(JAM)
+    assert host.actions() == []
+    assert host.pings == 3
+
+
+def test_once_only_is_global_not_per_interface(wd, tmp_path) -> None:
+    """Two cdc_ncm adapters: after one firing the other is left alone."""
+    host, logs = FakeHost(tmp_path), []
+    second = "usb-dock1"
+    dev = host.sys / "class" / "net" / second / "device"
+    dev.mkdir(parents=True)
+    (dev / "driver").symlink_to(host.sys / "bus" / "drivers" / "cdc_ncm")
+    w = _watchdog(wd, host, logs)
+    w.handle(JAM)
+    w.handle(JAM.replace(DOCK, second))
+    assert host.actions() == [["nmcli", "device", "disconnect", DOCK]]
+
+
+def test_a_failed_disconnect_leaves_no_marker(wd, tmp_path) -> None:
+    host, logs = FakeHost(tmp_path, nmcli_rc=10), []
+    w = _watchdog(wd, host, logs)
+    w.handle(JAM)
+    assert not (host.state / "fired").exists()
+    assert any("FAILED" in line for line in logs), logs
+    host.nmcli_rc = 0
+    w.handle(JAM)
+    assert len(host.actions()) == 2, "it may try again after a failed disconnect"
+
+
+def test_the_wireless_guard_holds_even_for_a_cdc_ncm_driver(wd, tmp_path) -> None:
+    """Kills deleting the wireless guard: the fake Wi-Fi claims cdc_ncm, so
+    only `is_wireless` stands between it and a disconnect."""
+    host, logs = FakeHost(tmp_path, wifi_driver="cdc_ncm"), []
+    _watchdog(wd, host, logs).handle(
+        f"cdc_ncm 9-9.9:1.5 {WIFI}: NETDEV WATCHDOG: transmit queue 0 timed out")
+    assert host.actions() == []
+    assert any("wireless" in line for line in logs), logs
+
+
+def test_phy80211_marks_an_interface_wireless_too(wd, tmp_path) -> None:
+    host, logs = FakeHost(tmp_path, wifi_driver="cdc_ncm", wifi_marker="phy80211"), []
+    _watchdog(wd, host, logs).handle(
+        f"cdc_ncm 9-9.9:1.5 {WIFI}: NETDEV WATCHDOG: transmit queue 0 timed out")
+    assert host.actions() == []
+
+
+def test_the_wifi_route_must_cover_the_docks_subnet(wd, tmp_path) -> None:
+    """A Wi-Fi route to some other network is no fallback for the dock's LAN."""
+    host, logs = FakeHost(tmp_path, wifi_dst="10.8.0.0/24"), []
+    _watchdog(wd, host, logs).handle(JAM)
+    assert host.actions() == []
+    assert any("no Wi-Fi fallback" in line for line in logs), logs
+    host2, logs2 = FakeHost(tmp_path / "b", wifi_dst="10.9.0.0/16"), []
+    _watchdog(wd, host2, logs2).handle(JAM)
+    assert host2.actions() == [["nmcli", "device", "disconnect", DOCK]], "a wider route covers it"
+
+
+@pytest.mark.parametrize("name", ["", "-x", ".x", "a" * 16, "eth0\n", "eth0 ", "../x"])
+def test_an_interface_name_outside_the_kernels_rules_is_refused(wd, name) -> None:
+    assert not wd.valid_ifname(name)
+
+
+@pytest.mark.parametrize("name", ["eth0", DOCK, "wlan-test0", "a" * 15])
+def test_a_kernel_interface_name_is_accepted(wd, name) -> None:
+    assert wd.valid_ifname(name)
+
+
+def test_the_unit_is_hardened() -> None:
+    unit = UNIT.read_text(encoding="utf-8")
+    assert re.search(r"^CapabilityBoundingSet=CAP_NET_RAW$", unit, re.M)
+    assert re.search(r"^RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET$", unit, re.M)
+    assert re.search(r"^ProtectKernelTunables=yes$", unit, re.M)
+    assert re.search(r"^ProtectKernelModules=yes$", unit, re.M)
