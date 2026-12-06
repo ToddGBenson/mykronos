@@ -89,7 +89,7 @@ from mykronos.db import Database
 from mykronos.db.models import JobRun
 from mykronos.deployments import probe_tokens_from, run_probe_sweep
 from mykronos.digest import send_all as send_digests
-from mykronos.gate import PerimeterGate, presents_token
+from mykronos.gate import PerimeterGate, VerifierScope, presents_token
 from mykronos.github.auth import AppCredentials
 from mykronos.github.factory import (
     FakeGitHubClientFactory,
@@ -1283,6 +1283,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     refusals.install(app)
     # A body with NaN in a constrained float is a 422, not a 500.
     validation_errors.install(app)
+
+    # [TheHub #62766] A verifier credential makes the agent reads and nothing
+    # else. Added before the gate, so it sits behind it (`add_middleware`
+    # inserts at the front): the gate refuses first what it refuses, and this
+    # holds a verifier to its reads wherever the gate let it through, and on a
+    # deployment with no gate at all. Before routing, like the gate.
+    app.add_middleware(VerifierScope)
 
     # Runs before routing: a request that cannot present the perimeter token
     # should not reach a handler at all, and should not be able to learn which

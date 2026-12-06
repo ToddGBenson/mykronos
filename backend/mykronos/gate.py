@@ -46,6 +46,18 @@ log under the credential's actor and purpose, and the handler serves the
 request as a viewer (`adminauth.READ_ONLY_AGENT`), so raw output stays
 withheld and no write check can pass. A request that came through a proxy is
 not offered this at all: there the token is still wanted.
+
+**Those purposes are read-only at this gate, and nowhere else.** Beside the
+perimeter token, on a path `EXEMPT` lets through, or on a deployment with no
+gate configured, the same credential is a full agent, and an agent may write.
+
+**A verifier is read-only everywhere (TheHub #62766).** A credential of the
+`verifier` purpose passes for `AGENT_READ`, alone, like the two above, and
+`VerifierScope` refuses it everything else with a 403 whatever else the
+request carries: installed whether or not this gate is, behind it, before
+routing. That is deny-by-default: a route added later is refused to a
+verifier without being listed anywhere, and widening what it may read is an
+edit to `AGENT_READ`.
 """
 
 from __future__ import annotations
@@ -55,12 +67,20 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 
+from fastapi.security.utils import get_authorization_scheme_param
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
+from starlette.requests import HTTPConnection, Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.websockets import WebSocketClose
 
 from mykronos.adminauth import READ_ONLY_AGENT, Principal, current_principal
-from mykronos.agents import TOKEN_PREFIX, resolve_agent_credential
+from mykronos.agents import (
+    TOKEN_PREFIX,
+    VERIFIER_PURPOSE,
+    is_verifier,
+    resolve_agent_credential,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +121,7 @@ EXEMPT = re.compile(
       | /api/repo-read/posture-summary
                                       # per-repo read token (api/repo_read.py)
       | /webhooks/github              # HMAC over the body
-    )$""",
+    )\Z""",
     re.VERBOSE,
 )
 
@@ -110,7 +130,9 @@ EXEMPT = re.compile(
 #: reviewed change. The purpose counts only on a credential a person minted
 #: (no lineage, not platform-started): an agent may mint a child with any
 #: purpose it likes, and the approvals engine trusts one on the same terms.
-AGENT_READ_PURPOSES = frozenset({"security-champion", "delivery"})
+#: [TheHub #62766] `verifier` reads on the same terms, and `VerifierScope`
+#: holds it to those reads wherever else it goes.
+AGENT_READ_PURPOSES = frozenset({"security-champion", "delivery", VERIFIER_PURPOSE})
 
 #: [TheHub #61954] The GETs such a credential may make without the token.
 #: Reads of approvals, risk acceptances, findings, lane health and the
@@ -131,7 +153,7 @@ AGENT_READ = re.compile(
       | /api/dashboard/findings/[^/]+
       | /api/dashboard/repos/[^/]+/(findings|open-findings|scan-health)
       | /api/dashboard/repos/[^/]+/risk-acceptances(/[^/]+)?
-    )$""",
+    )\Z""",
     re.VERBOSE,
 )
 
@@ -176,7 +198,7 @@ def is_exempt(path: str) -> bool:
     """
     if ".." in path:
         return False
-    return EXEMPT.match(path) is not None
+    return EXEMPT.fullmatch(path) is not None
 
 
 def is_agent_readable(method: str, path: str) -> bool:
@@ -184,7 +206,18 @@ def is_agent_readable(method: str, path: str) -> bool:
     GET only (not HEAD), and never a path containing `..`, as for `is_exempt`."""
     if ".." in path:
         return False
-    return method == "GET" and AGENT_READ.match(path) is not None
+    return method == "GET" and AGENT_READ.fullmatch(path) is not None
+
+
+def route_path(connection: HTTPConnection) -> str:
+    """The path the router matches, which is the one to judge (TheHub #62766).
+
+    `scope["path"]`, percent-decoded and not cleaned up. Not `request.url.path`:
+    building the URL drops a tab, CR or LF (urllib), so `/api/approvals%0a`
+    read as `/api/approvals` here while the router, whose `$` also matches
+    before a trailing newline, served it. Both patterns above end in `\\Z`
+    and are matched whole, so such a path is neither a read nor exempt."""
+    return str(connection.scope["path"])
 
 
 def scoped_agent(request: Request) -> Principal | None:
@@ -210,6 +243,33 @@ def scoped_agent(request: Request) -> Principal | None:
         or provenance.get("lineage")
         or provenance.get("platform_started")
     ):
+        return None
+    return principal
+
+
+#: [TheHub #62766] The verifier's refusal. Written before routing, so no
+#: handler ever says it.
+VERIFIER_REFUSAL = (
+    f"This credential's purpose is {VERIFIER_PURPOSE!r}: it may make only the GETs in "
+    "mykronos.gate.AGENT_READ, whatever else the request carries."
+)
+
+
+def verifier_credential(connection: HTTPConnection) -> Principal | None:
+    """The live `verifier` credential this request carries, or `None`.
+
+    Any verifier, wherever it came from and whoever minted it: the read
+    bypass above is trusted only on a credential a person minted, but a
+    restriction is safe to apply to all of them. The bearer is parsed as
+    FastAPI's `HTTPBearer` parses it for `adminauth.require_principal`, so the
+    two cannot disagree about which credential a request carries.
+    """
+    scheme, credential = get_authorization_scheme_param(connection.headers.get("Authorization"))
+    if scheme.lower() != "bearer" or not credential.startswith(TOKEN_PREFIX):
+        return None
+    db = getattr(connection.app.state, "db", None)
+    principal = resolve_agent_credential(db, credential) if db is not None else None
+    if principal is None or not is_verifier(principal.provenance):
         return None
     return principal
 
@@ -258,7 +318,7 @@ class PerimeterGate(BaseHTTPMiddleware):
         if not self.token:
             return await call_next(request)
 
-        path = request.url.path
+        path = route_path(request)
         if is_exempt(path) or request.method == "OPTIONS":
             return await call_next(request)
 
@@ -333,3 +393,44 @@ class PerimeterGate(BaseHTTPMiddleware):
             return response
 
         return await call_next(request)
+
+
+class VerifierScope:
+    """[TheHub #62766] A `verifier` credential makes the agent reads and nothing else.
+
+    Installed whether or not the perimeter gate is, and behind it: a request
+    the gate refuses is still the gate's to refuse, and this answers whatever
+    the gate let through - a request beside the perimeter token, one on an
+    exempt path, every request on a deployment with no gate. Pure ASGI, like
+    `adminauth.PrincipalContextReset`, and before routing, so a refused request
+    reaches no handler and no body validation, and a route added later is
+    refused without being listed anywhere.
+
+    A websocket is closed on a verifier (1008, policy): it is not a read in
+    `AGENT_READ`, and none is served today.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            if verifier_credential(HTTPConnection(scope)) is not None:
+                await WebSocketClose(code=1008)(scope, receive, send)
+                return
+        elif scope["type"] == "http":
+            request = Request(scope)
+            verifier = verifier_credential(request)
+            path = route_path(request)
+            if verifier is not None and not is_agent_readable(request.method, path):
+                _audit_agent(request, verifier, "verifier.refused")
+                logger.warning(
+                    "Refused %s %s to %s: a verifier only reads",
+                    request.method,
+                    path,
+                    verifier.actor,
+                )
+                refused = JSONResponse({"detail": VERIFIER_REFUSAL}, status_code=403)
+                await refused(scope, receive, send)
+                return
+        await self.app(scope, receive, send)

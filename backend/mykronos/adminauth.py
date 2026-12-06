@@ -157,15 +157,23 @@ class PrincipalContextReset:
 
 
 def _agent_principal(request: Request, presented: str) -> Principal | None:
-    """Resolve an agent credential, or `None` if the token is not one."""
+    """Resolve an agent credential, or `None` if the token is not one.
+
+    [TheHub #62766] A `verifier` credential is served as a viewer, whatever
+    else the request carries: `gate.VerifierScope` already refused it anything
+    but the agent reads, and this is the depth behind that, so no `may_write`
+    check in any handler can pass for it and raw output stays withheld."""
     # Imported here: adminauth is imported by the db layer's callers, and the
     # model import would otherwise run at module import time.
-    from mykronos.agents import resolve_agent_credential
+    from mykronos.agents import is_verifier, resolve_agent_credential
 
     db = getattr(request.app.state, "db", None)
     if db is None:
         return None
-    return resolve_agent_credential(db, presented)
+    principal = resolve_agent_credential(db, presented)
+    if principal is not None and is_verifier(principal.provenance):
+        return replace(principal, role=Role.VIEWER)
+    return principal
 
 
 _bearer = HTTPBearer(auto_error=False, description="Admin API token (Phase 1 stub).")
