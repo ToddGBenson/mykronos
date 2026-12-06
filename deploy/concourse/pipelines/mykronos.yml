@@ -3727,7 +3727,13 @@ jobs:
                 # container cannot read the tag it was started from, which is
                 # why eight days of undeployed commits looked identical to a
                 # current deployment from inside the platform.
-                /kaniko/executor                   --context source                   --dockerfile source/backend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-backend:${SHA}"                   --digest-file meta/digest                   --insecure --skip-tls-verify                   --single-snapshot
+                # [TheHub #62897] --compressed-caching=false, as publish-frontend
+                # has had since TheHub #61246: kaniko otherwise holds each layer
+                # compressed in memory while it snapshots, and thehub/build #299
+                # and image-refresh #45 were SIGKILLed (137) doing that on the
+                # same 3 GiB no-swap workers (TheHub #62896). It costs build
+                # time, not correctness.
+                /kaniko/executor                   --context source                   --dockerfile source/backend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-backend:${SHA}"                   --digest-file meta/digest                   --insecure --skip-tls-verify                   --single-snapshot                   --compressed-caching=false
                 # [TheHub #62424] The digest this build pushed, printed as the one
                 # line deploy.ps1 -Fast reads from this step (DeployVerdict.ps1):
                 # `pushed <registry>/mykronos-backend:<sha> at sha256:<64 hex>`.
@@ -4064,12 +4070,18 @@ jobs:
                 while read -r name context dockerfile; do
                   [ -n "${name}" ] || continue
                   echo "Building ${name} from ${dockerfile}"
+                  # [TheHub #62897] --compressed-caching=false, as in
+                  # publish-frontend (TheHub #61246): kaniko otherwise holds
+                  # each layer compressed in memory while it snapshots, and
+                  # this runs on the 3 GiB no-swap workers where thehub/build
+                  # and image-refresh were SIGKILLed (137) doing that (#62896).
                   /kaniko/executor \
                     --context "source/${context}" \
                     --dockerfile "source/${dockerfile}" \
                     --destination "${REGISTRY}/${name}:${SHA}" \
                     --insecure --skip-tls-verify \
-                    --single-snapshot --cleanup
+                    --single-snapshot --cleanup \
+                    --compressed-caching=false
                   echo "${REGISTRY}/${name}:${SHA}" >> built/images.txt
                 done < estate/builds.txt
                 echo "Built $(wc -l < built/images.txt) image(s) compose builds."
