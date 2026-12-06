@@ -30,6 +30,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from starlette.routing import compile_path
+from starlette.websockets import WebSocketDisconnect
 
 from mykronos.adminauth import ActorKind, Principal, Role
 from mykronos.agents import AgentCredentialError, mint_agent_credential
@@ -278,6 +279,21 @@ class TestEveryOtherReadIsRefused:
         response = client.request(method, "/api/approvals", headers=headers)
 
         assert response.status_code == 403, _say(response)
+
+    @pytest.mark.parametrize("carrier", CARRIERS)
+    def test_a_websocket_is_closed_on_it(self, apps: dict[str, Any], carrier: str) -> None:
+        """No websocket is served today, and the perimeter gate (an HTTP
+        middleware) passes websockets straight through. One added later is
+        closed on a verifier with 1008, policy, rather than the router's 1000."""
+        client, headers = _caller(apps, carrier)
+
+        with (
+            pytest.raises(WebSocketDisconnect) as closed,
+            client.websocket_connect("/api/approvals", headers=headers),
+        ):
+            pass
+
+        assert closed.value.code == 1008
 
     def test_a_refusal_is_audited_with_the_purpose(self, apps: dict[str, Any]) -> None:
         client, headers = _caller(apps, "beside-the-perimeter-token")
