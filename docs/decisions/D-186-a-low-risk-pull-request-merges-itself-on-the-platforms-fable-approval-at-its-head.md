@@ -147,7 +147,8 @@ merge call, and any read it cannot make is a refusal.
    is never the link: any writer, or a fork, can copy one. A claim that names
    only a branch does not count until the PR number is recorded on it. That
    story is at `ready` or later. Dependabot pull requests have no story and
-   take the patch-train rule instead (§Q1). See the open question at the end.
+   take the patch-train rule instead (§Q1). The `ready` gate is a scope filter,
+   not proof of authorisation; see the operator's decision at the end.
 
    This is a runtime read from MyKronos into the Hub, so it touches the
    product boundary (operator decision 2026-11-13: MyKronos holds DevSecOps
@@ -493,8 +494,11 @@ This is TheHub #62842's switch.
   - **the merge App key isolation is verified (62664).** The key's custody is
     what makes (A) better than (B), and the switch is armed with a credential
     the threat model names;
-  - the Dependabot autopilot's merge has moved into the lane, and
-    `dependabot_autopilot_mode` is not `live` until it has (§Q1).
+  - the Dependabot autopilot's merge identity is separated from the review
+    App: its merge has moved into the lane, the platform App has no merge
+    code, and `dependabot_autopilot_mode` is not `live` until then (§Q1);
+  - the delegation's sampling for the lane is at 100%, and stays there until
+    20 sampled lane merges have been reviewed (§Q2, item 4).
 - **Epic 34872 owns the merge path.** This entry is that epic's policy for
   TheHub and mykronos:
   - the merge App is 34872's story 62841;
@@ -532,13 +536,26 @@ This is TheHub #62842's switch.
 - **A standing rule with no reviewer (#62346 style).** Nothing would then
   judge the diff.
 
-### Open for the operator
+### Decided: what proves the operator authorised a lane merge
 
-What proves the operator authorised a lane-merged change? The `ready` gate
-does not. It is a **workflow scope filter that fails closed**: it keeps work
-that is not ready, or not linked to a claimed story, out of the lane, but any
-Hub token holder could set it, so it is not proof of authorisation. The real
-authorisation is three things the operator does: the standing decision of
-2026-12-06, the delegation the operator grants the Fable reviewer, and arming
-the switch. The recommendation is to keep the `ready` filter (rule 7) as it
-is, and to move to 34872's passkey-signed epic approval once it ships.
+**Option 1 (lane 1), DECIDED 2026-12-06 by the operator.** A change the lane
+merges by itself is authorised by three things the operator does:
+
+- the operator's standing decision of 2026-12-06 (quoted at the top);
+- the delegation the operator grants the Fable reviewer;
+- the operator's act of arming the kill switch.
+
+The story's `ready` gate (rule 7) stays, labelled for what it is: a
+**workflow scope filter that fails closed**. It keeps work that is not ready,
+or not linked to a claimed story, out of the lane. It proves nothing about
+authorisation, because any agent holding a Hub token can set it.
+
+The arming preconditions in §Q7 are unchanged by this decision.
+
+**Option 2, the next step.** The lane moves to the signed epic approval
+(34872's passkey-signed epic approval) when that work ships.
+
+Not chosen:
+
+- **The `ready` gate as proof.** Any Hub token holder can set it.
+- **Option 2 now.** The signed epic approval is not built yet.
