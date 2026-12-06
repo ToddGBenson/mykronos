@@ -202,7 +202,7 @@ def _from_nuclei(text: str, result: AdapterResult) -> None:
 
 
 def _host_of(target: str) -> str:
-    """`https://10.0.0.5:8443/x` -> `10.0.0.5`."""
+    """`https://192.0.2.5:8443/x` -> `192.0.2.5`."""
     without_scheme = target.split("://", 1)[-1]
     hostport = without_scheme.split("/", 1)[0]
     if hostport.startswith("["):  # IPv6 literal

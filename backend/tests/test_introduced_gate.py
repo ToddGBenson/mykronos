@@ -443,7 +443,7 @@ class TestNewlyDisclosedIsNotIntroduced:
 # -- Rebuilt images: corroborated disclosure ---------------------------------
 
 PG = "postgres:15"
-APP = "192.168.0.14:5000/mykronos-frontend:abc"
+APP = "192.0.2.14:5000/mykronos-frontend:abc"
 U2 = "3.5.7-1~deb13u2"
 
 
@@ -542,7 +542,7 @@ class TestRebuiltImagesAreCorroborated:
 # -- Tool images: the role as the previous scan recorded it (#858) -----------
 
 UPSTREAM_ZAP = "ghcr.io/zaproxy/zaproxy:weekly"
-OWN_ZAP = "192.168.0.14:5000/mykronos-zap:" + NEW
+OWN_ZAP = "192.0.2.14:5000/mykronos-zap:" + NEW
 
 
 def _role_scan(client, run_compaction, scan_run_id, commit, started_at, images):
@@ -646,7 +646,7 @@ class TestToolImagesAreJudgedByTheirEarlierRole:
             UPSTREAM_ZAP: ("sha256:zap1", "tool", [
                 ("CVE-A", "libxml2", "2.9.14"), ("CVE-B", "libtiff6", "4.5.0"),
             ]),
-            "192.168.0.14:5000/backdoor:" + NEW: ("sha256:bd", "tool", [
+            "192.0.2.14:5000/backdoor:" + NEW: ("sha256:bd", "tool", [
                 ("CVE-A", "libxml2", "2.9.14"),
             ]),
         })

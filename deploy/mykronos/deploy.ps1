@@ -100,7 +100,7 @@
 
     SCOPE. D-125 retired the GHCR `:latest`, which is what this script pulls by
     default. A SECOND promote exists in the Concourse `mykronos.yml` pipeline
-    and still retags `:latest` on the LAN registry (192.168.0.14:5000). If you
+    and still retags `:latest` on the LAN registry (the hub host, port 5000). If you
     pass `-Registry localhost:5000` you are on that path, and a `:latest` may
     still exist there. `-Tag` is mandatory either way.
 

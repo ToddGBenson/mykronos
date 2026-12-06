@@ -190,13 +190,13 @@ try {
         # the public servers set in compose and have never heard of
         # `host.docker.internal` or `minio`. An IP needs no resolver.
         #
-        # 192.168.65.254, not the LAN address 192.168.0.14 (TheHub #60841):
+        # 192.168.65.254, not the host's LAN address (TheHub #60841):
         # it is the address Docker Desktop answers `host.docker.internal`
         # with, and it lands on this machine's loopback. That is what lets
         # 8100, 9000, 5000 and the TheHub ports publish on 127.0.0.1 and
         # leave the LAN entirely. Measured 2026-10-18 from the worker's own
         # network namespace: a service published on 127.0.0.1 answers on
-        # 192.168.65.254 and refuses on 192.168.0.14.
+        # 192.168.65.254 and refuses on the LAN address.
         "mykronos-url: http://192.168.65.254:8100",
         # v4, cut for the pipeline standard (D-078), and the first bump made
         # *before* anything broke: pin-check named `mykronos.junit_stage` as

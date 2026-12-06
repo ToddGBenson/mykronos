@@ -143,7 +143,7 @@ class TestTheCollector:
     @pytest.mark.parametrize(
         "lan_args, reason",
         [
-            ("-Cidr 192.168.0.14/32", "no -AuthorizationReference"),
+            ("-Cidr 192.0.2.14/32", "no -AuthorizationReference"),
             ("-AuthorizationReference 'CHG-1: test'", "no -Cidr"),
         ],
     )
@@ -168,9 +168,9 @@ class TestTheCollector:
             env_file,
             "-Collector lan -Repo ToddGBenson/mykronos",
             "-TokenKey MYKRONOS_CONCOURSE_TOKEN -AuthorizationReference 'CHG-1: test'",
-            "-Cidr '192.168.0.14/32,192.168.0.20/32' -DryRun",
+            "-Cidr '192.0.2.14/32,192.0.2.20/32' -DryRun",
         )
-        assert "would scan: 192.168.0.14/32, 192.168.0.20/32" in output, output
+        assert "would scan: 192.0.2.14/32, 192.0.2.20/32" in output, output
 
     def test_the_host_run_sends_the_tokens_as_headers_and_logs_neither(
         self, tmp_path: Path, env_file: Path, stub: dict[str, Any]
@@ -248,7 +248,7 @@ class TestTheRegistration:
         code, output = self.register(
             tmp_path,
             env_file,
-            "-LanCidr 192.168.0.14/32 -LanAuthorizationReference 'CHG-1: test'",
+            "-LanCidr 192.0.2.14/32 -LanAuthorizationReference 'CHG-1: test'",
         )
         assert code == 0, output
         assert "What if" in output
@@ -267,7 +267,7 @@ class TestTheRegistration:
             tmp_path,
             env_file,
             "-HostRepo ToddGBenson/mykronos,ToddGBenson/TheHub "
-            "-LanCidr 192.168.0.14/32 -LanAuthorizationReference 'CHG-1: test'",
+            "-LanCidr 192.0.2.14/32 -LanAuthorizationReference 'CHG-1: test'",
         )
         assert code == 0, output
         names = re.findall(r'on target "([^"]+)"', output)
@@ -284,7 +284,7 @@ class TestTheRegistration:
     def test_a_range_without_an_authorization_is_refused(
         self, tmp_path: Path, env_file: Path
     ) -> None:
-        code, output = self.register(tmp_path, env_file, "-LanCidr 192.168.0.14/32")
+        code, output = self.register(tmp_path, env_file, "-LanCidr 192.0.2.14/32")
         assert code != 0
         assert "spec 14 section 3" in output
 
@@ -295,7 +295,7 @@ class TestTheRegistration:
             tmp_path,
             env_file,
             "-TaskPrefix 'Test Prefix' "
-            "-LanCidr 192.168.0.14/32 -LanAuthorizationReference 'CHG-1: test'",
+            "-LanCidr 192.0.2.14/32 -LanAuthorizationReference 'CHG-1: test'",
         )
         assert code == 0, output
         names = re.findall(r'on target "([^"]+)"', output)

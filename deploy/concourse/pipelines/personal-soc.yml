@@ -2976,7 +2976,7 @@ jobs:
   # the result in MinIO. This job is the half Concourse is good at: deciding
   # whether the run that arrived is worth believing, and saying what changed.
   #
-  # Why the split, in one measurement: an nmap sweep of 192.168.0.0/24 from a
+  # Why the split, in one measurement: an nmap sweep of 192.0.2.0/24 from a
   # task on this worker reports all 256 addresses up, including .0 and .255,
   # because Docker Desktop's NAT answers every probe. The host's ARP table
   # has 38 entries. TCP does discriminate - the router and the NAS answer on

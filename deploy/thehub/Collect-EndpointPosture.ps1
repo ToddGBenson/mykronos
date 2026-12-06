@@ -41,7 +41,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$DataDir = "C:\Users\tgb_\Documents\Projects\TheHub-main\data",
+    [string]$DataDir = "$env:USERPROFILE\Documents\Projects\TheHub-main\data",
     [switch]$Once,
     [int]$IntervalSeconds = 900
 )

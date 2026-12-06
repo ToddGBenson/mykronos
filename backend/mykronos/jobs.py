@@ -1209,7 +1209,7 @@ def reachability_alert(detail: str, hours_since_actions_upload: float | None) ->
     `mykronos.toddbenson.net/healthz` was unreachable from the backend container
     AND from the host, while GitHub Actions runs 34683969779 and 34683887120 had
     uploaded at 08:43 and 08:41 the same morning. Both carry a workflow run id,
-    so both came from a GitHub-hosted runner, which cannot reach 192.168.0.14 --
+    so both came from a GitHub-hosted runner, which cannot reach 192.0.2.14 --
     they went through the public URL.
 
     A `critical` alert that is wrong is how a real outage stops being believed,

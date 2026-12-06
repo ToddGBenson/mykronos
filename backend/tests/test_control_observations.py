@@ -66,9 +66,9 @@ class TestSubjects:
         [
             ("demo.example.net", "demo.example.net", None),
             ("Demo.Example.NET:443", "demo.example.net", 443),
-            ("192.168.0.14:8002", "192.168.0.14", 8002),
+            ("192.0.2.14:8002", "192.0.2.14", 8002),
             ("[::1]:5432", "::1", 5432),
-            ("192.168.0.0/24", "192.168.0.0/24", None),
+            ("192.0.2.0/24", "192.0.2.0/24", None),
         ],
     )
     def test_host_forms(self, subject: str, host: str, port: int | None) -> None:
@@ -370,7 +370,7 @@ class TestContradiction:
     def test_a_lan_port_contradicts_local_but_not_internal(self) -> None:
         """`internal` means reachable on the LAN: a LAN scan finding the port
         open is the claim holding, not failing."""
-        row = _row(assertion="port_published", vantage="lan", subject="192.168.0.14:8002")
+        row = _row(assertion="port_published", vantage="lan", subject="192.0.2.14:8002")
         local = _surface("local", "Admin (tcp/8002)", sid="local")
         internal = _surface("internal", "Admin (tcp/8002)", sid="internal")
 

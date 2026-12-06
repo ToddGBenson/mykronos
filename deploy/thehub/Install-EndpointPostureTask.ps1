@@ -39,7 +39,7 @@ param(
     # run actually produced something. Passed through to the collector rather
     # than left to its own default, so the two cannot disagree about the path
     # and report a working collection as a silent one.
-    [string]$DataDir = "C:\Users\tgb_\Documents\Projects\TheHub-main\data"
+    [string]$DataDir = "$env:USERPROFILE\Documents\Projects\TheHub-main\data"
 )
 
 $ErrorActionPreference = "Stop"

@@ -10,7 +10,7 @@ D-109) and nothing has re-read it since.
 **The obvious way to re-read it always passes, which is why this module exists.**
 The check an operator reaches for is a request to the port:
 
-    $ curl -s http://192.168.0.14:5000/v2/_catalog
+    $ curl -s http://192.0.2.14:5000/v2/_catalog
     {"repositories":["mykronos-backend","mykronos-frontend","thehub"]}
 
 That reads exactly like an open registry and means nothing at all. Windows
@@ -235,11 +235,11 @@ def _to_int(address: str) -> int | None:
 def parse_remote(spec: str) -> tuple[list[tuple[int, int]], str | None]:
     """One `RemoteAddress` entry as IPv4 spans, or the reason it is not knowable.
 
-    Windows writes this field in at least five shapes and the estate's three
-    rules on TCP/5000 already use three of them: `Any`, a dotted-netmask CIDR
-    (`192.168.0.0/255.255.255.0`) and a pair of ranges
-    (`192.168.0.1-192.168.0.13`, `192.168.0.15-192.168.0.254` — the /24 with
-    this host's own `.14` punched out). Parsing only the prefix form would read
+    Windows writes this field in at least five shapes, and one host's rules on
+    a single port can use three of them: `Any`, a dotted-netmask CIDR
+    (`192.0.2.0/255.255.255.0`) and a pair of ranges
+    (`192.0.2.1-192.0.2.13`, `192.0.2.15-192.0.2.254` — the /24 with
+    the host's own `.14` punched out). Parsing only the prefix form would read
     the narrowest of the three as covering nothing and report an exposure that
     is not there.
 
@@ -329,7 +329,7 @@ def usable_span(network: ipaddress.IPv4Network) -> tuple[int, int]:
     because no host holds them and no TCP connection arrives from one. It
     matters for the signal rather than for correctness: this estate's older
     `(B-054)` rules deny `.1-.13` and `.15-.254`, and a gap report that listed
-    `192.168.0.0`, `192.168.0.14` and `192.168.0.255` buries the one address
+    `192.0.2.0`, `192.0.2.14` and `192.0.2.255` buries the one address
     that is a machine somebody could be sitting at among two that are not.
     """
     first, last = int(network.network_address), int(network.broadcast_address)
@@ -382,8 +382,8 @@ class Rule:
 class LanAddress:
     """One address this host holds on a real network, and where it sits.
 
-    The profile matters and is easy to lose. This host has `192.168.0.14` on a
-    wired interface Windows categorises Private and `192.168.0.19` on wireless
+    The profile matters and is easy to lose. A host can hold `192.0.2.14` on a
+    wired interface Windows categorises Private and `192.0.2.19` on wireless
     it categorises Public — one prefix, two profiles. A rule scoped to Private
     alone would cover the first and not the second while reading, in any
     summary that collapsed them, as covering "the LAN".

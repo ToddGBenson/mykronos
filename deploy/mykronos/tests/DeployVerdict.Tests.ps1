@@ -80,8 +80,8 @@ BeforeAll {
                 30 = (Get-FakePlan @('resolve-sha', 'promote-tags', 'deploy-verdict') 'pr')
             }
             Events = @{
-                10 = (Get-FakeEventStream @(, @('pb-kaniko', "INFO building`npushed 192.168.0.14:5000/mykronos-backend:$($script:Sha) at $($script:Back)`n")))
-                11 = (Get-FakeEventStream @(, @('pf-kaniko', "pushed 192.168.0.14:5000/mykronos-frontend:$($script:Sha) at $($script:Front)`n")))
+                10 = (Get-FakeEventStream @(, @('pb-kaniko', "INFO building`npushed 192.0.2.14:5000/mykronos-backend:$($script:Sha) at $($script:Back)`n")))
+                11 = (Get-FakeEventStream @(, @('pf-kaniko', "pushed 192.0.2.14:5000/mykronos-frontend:$($script:Sha) at $($script:Front)`n")))
                 30 = (Get-FakeEventStream @(@('pr-promote-tags', "Promoting`n"), @('pr-deploy-verdict', (Get-FakeBlock))))
             }
         }

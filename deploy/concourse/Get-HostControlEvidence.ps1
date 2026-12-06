@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     `Set-RegistryScope.ps1` applies the control. Nothing re-reads it, and the
-    verification its own notes give -- `curl http://192.168.0.14:5000/v2/_catalog`
+    verification its own notes give -- `curl http://192.0.2.14:5000/v2/_catalog`
     -- is the one an operator can actually run only from the wrong machine. Run
     from this host it returns the catalog whether the rule is in force, narrowed,
     disabled or deleted, because Windows Defender Firewall does not filter
@@ -26,7 +26,7 @@
 
     The output is a JSON document. `mykronos host-controls <file>` judges it --
     the arithmetic on the address ranges is there, in Python, under test,
-    because "192.168.0.1-192.168.0.13, 192.168.0.15-192.168.0.254" reads as
+    because "192.0.2.1-192.0.2.13, 192.0.2.15-192.0.2.254" reads as
     covering the LAN in any listing and leaves this host's own .14 uncovered.
 
     -IncludeLocalProbe runs the naive check as well. It is collected so the

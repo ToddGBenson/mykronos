@@ -590,7 +590,7 @@ def ingestion_verdict(hours_since_actions_upload: float | None) -> list[str]:
     Measured 2026-09-12: `self-check` said findings were being lost while
     Actions runs 34683969779 and 34683887120 had landed at 08:43 and 08:41
     that morning. Both carry a workflow run id, so both came from a
-    GitHub-hosted runner, which cannot reach 192.168.0.14 — they went through
+    GitHub-hosted runner, which cannot reach 192.0.2.14 — they went through
     the public URL.
 
     `None` means the lake could not be read, or has never seen an Actions
@@ -1887,7 +1887,7 @@ def main(argv: list[str] | None = None) -> int:
             #
             # This reads the rule. It deliberately does not probe the port:
             # Windows does not filter host-to-self traffic, so
-            # `curl http://192.168.0.14:5000/v2/_catalog` from here returns
+            # `curl http://192.0.2.14:5000/v2/_catalog` from here returns
             # the catalog whether the rule is in force, narrowed, disabled or
             # deleted — a check that cannot fail, which is the whole of #298.
             document = json.loads(Path(args.evidence).read_text(encoding="utf-8"))

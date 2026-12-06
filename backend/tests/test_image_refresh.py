@@ -53,10 +53,10 @@ def _trivy(*pairs: tuple[str, str, str]) -> dict[str, Any]:
 
 
 def test_plan_dedupes_recipes_and_rebases_the_date(tmp_path: Path) -> None:
-    recipes = ir.plan(_write(tmp_path), "20261014", "192.168.0.14:5000")
+    recipes = ir.plan(_write(tmp_path), "20261014", "192.0.2.14:5000")
     assert [r.current for r in recipes] == [
-        "192.168.0.14:5000/thehub-postgres:0.8.7-pg16-trixie-p20261011",
-        "192.168.0.14:5000/thehub-redis:7.4.11-alpine-p20261011",
+        "192.0.2.14:5000/thehub-postgres:0.8.7-pg16-trixie-p20261011",
+        "192.0.2.14:5000/thehub-redis:7.4.11-alpine-p20261011",
     ]
     postgres, redis = recipes
     assert postgres.candidate.endswith("-p20261014")

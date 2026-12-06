@@ -1,7 +1,7 @@
 """Scan the operator's own hosts from the LAN, inside spec 14 §3 (TheHub #60826).
 
     python -m mykronos.lan_scan \\
-        --cidr 192.168.0.14/32 --cidr 192.168.0.20/32 \\
+        --cidr 192.0.2.14/32 --cidr 192.0.2.20/32 \\
         --authorization-reference "CHG-17: Todd authorised a scan of his own hosts, 2026-10-17" \\
         --ingestion-url http://localhost:8180 --repo ToddGBenson/thehub
 
