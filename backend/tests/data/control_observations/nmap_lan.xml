@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<nmaprun scanner="nmap" args="nmap -sV --top-ports 1000 -oX - 192.0.2.14/32 192.0.2.20/32" start="1792141200" version="7.95" xmloutputversion="1.05">
+<nmaprun scanner="nmap" args="nmap -sV --top-ports 1000 -oX - 10.0.2.14/32 10.0.2.20/32" start="1792141200" version="7.95" xmloutputversion="1.05">
   <host>
     <status state="up" reason="arp-response"/>
-    <address addr="192.0.2.14" addrtype="ipv4"/>
+    <address addr="10.0.2.14" addrtype="ipv4"/>
     <hostnames><hostname name="lab-host" type="PTR"/></hostnames>
     <ports>
       <port protocol="tcp" portid="8002">
@@ -21,7 +21,7 @@
   </host>
   <host>
     <status state="up" reason="arp-response"/>
-    <address addr="192.0.2.20" addrtype="ipv4"/>
+    <address addr="10.0.2.20" addrtype="ipv4"/>
     <ports>
       <port protocol="tcp" portid="80">
         <state state="closed" reason="reset"/>

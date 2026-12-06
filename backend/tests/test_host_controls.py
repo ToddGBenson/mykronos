@@ -419,13 +419,13 @@ class TestAddressParsing:
         spans, why = parse_remote("192.0.2.0/255.255.255.0")
 
         assert why is None
-        assert spans == [(int.from_bytes(b"\xc0\xa8\x00\x00"), int.from_bytes(b"\xc0\xa8\x00\xff"))]
+        assert spans == [(int.from_bytes(b"\xc0\x00\x02\x00"), int.from_bytes(b"\xc0\x00\x02\xff"))]
 
     def test_a_range_is_a_range(self) -> None:
         spans, why = parse_remote("192.0.2.1-192.0.2.13")
 
         assert why is None
-        assert spans == [(int.from_bytes(b"\xc0\xa8\x00\x01"), int.from_bytes(b"\xc0\xa8\x00\x0d"))]
+        assert spans == [(int.from_bytes(b"\xc0\x00\x02\x01"), int.from_bytes(b"\xc0\x00\x02\x0d"))]
 
     def test_any_is_everything(self) -> None:
         assert parse_remote("Any") == ([(0, 2**32 - 1)], None)
