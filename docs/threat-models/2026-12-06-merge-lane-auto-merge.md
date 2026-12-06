@@ -9,9 +9,13 @@
     #62842), and the per-repository `.sdlc/sensitive-paths.yaml` they all read.
 - **New trust boundary:** a GitHub merge into a default branch, made by
   something other than a person.
-  - Today every merge is the operator pressing `y` in the merge script.
+  - Today every merge a person makes is the operator pressing `y` in the
+    merge script. The Dependabot autopilot (`dependabot_merge.py`, TheHub
+    #61615) can also merge, with the platform App, but it is `dry-run` on the
+    running backend (2026-12-06) and merges nothing.
   - After this change, MyKronos decides alone for low-risk pull requests, and
-    the merge App acts on that decision.
+    the merge App acts on that decision. The autopilot's merge moves into the
+    lane, so the lane is the platform's only merge path (D-186 §Q1).
 - **Written:** 2026-12-06, design only. Nothing here is built. The rows
   below are what the build must make true. They are added to
   `.sdlc/threat-model.yaml` (a trust boundary and its controls) **in the build
@@ -79,10 +83,21 @@
     62662), not to this lane.
 - **A forged Dependabot pull request.**
   - **Threat.** An agent opens a "bump" pull request under a Dependabot-like
-    branch name or title.
-  - **Control.** The patch-train rule checks that the author is the
-    Dependabot bot account by user type and numeric id. MyKronos computes the
-    bump size from the manifest diff, never from the title or labels.
+    branch name or title. Or it pushes its own commit onto a real Dependabot
+    branch, which leaves the bot as the PR's opener.
+  - **Controls.**
+    - The author is **not** a control, as `dependabot_merge.py` already
+      records: it says who opened the PR, not who wrote the head. It only
+      selects the PR.
+    - Every changed file must lie inside one autopilot group's manifests and
+      lockfiles (`AutopilotGroup.owns`). A pushed change to any other file
+      takes the PR out of the Dependabot rule.
+    - MyKronos computes the bump size from the manifest diff, never from the
+      title or labels. `library-allowlist` and `risk-decision` must be
+      `SUCCESS`, and the head needs a platform Fable approval like any lane
+      merge.
+  - **Test.** A Dependabot-opened PR whose head also changes a file outside
+    the group is not merged under the Dependabot rule.
 
 ### T: Tampering (the head move, and the diff)
 
@@ -280,14 +295,33 @@
   - **Control.** The lane lives under `backend/mykronos/approvals/`, which is
     already `governance`. The policy files and `sensitive-paths.yaml` are
     governance or sensitive. None of them can ever be lane-merged.
+- **The platform App merging.**
+  - **Threat.** The platform App writes the anchor (`independent-review`) and
+    holds `contents: write` (D-008). Today it also has a merge path, the
+    Dependabot autopilot. One identity that both approves and merges defeats
+    the separation the lane relies on.
+  - **Controls.**
+    - The build deletes `dependabot_merge.AppSquashMerger`. The autopilot keeps
+      only its request, and the lane merges its PRs with the merge App.
+    - `test_no_other_module_sends_a_merge` names the lane's merge App client as
+      the only sender, and fails if that client uses the platform App's
+      credentials.
+    - Until the build lands, the autopilot stays `dry-run`, and the lane is
+      not armed while it is `live`.
+    - The digest lists every merge by **any** App, so a platform App merge
+      shows up as unattributed.
+  - **Residual.** The platform App keeps `contents: write` for the Workflow
+    Installer, so its key could merge if it leaked. Removing that permission
+    is a change to D-008, outside this design.
 - **The merge App used outside the lane.**
   - **Threat.** Whoever holds the key can merge anything.
   - **Controls.**
     - The key is isolated (62664).
     - The App's permissions exclude administration and workflows.
-    - The digest lists every merge the App made, and the digest is built from
-      GitHub's own list of merges by that App, not only from the lane's audit
-      rows. A merge with no audit row shows up as **unattributed**.
+    - The digest lists every merge an App made into the default branch, and
+      it is built from GitHub's own list of merges by the merge App and the
+      platform App, not only from the lane's audit rows. A merge with no audit
+      row shows up as **unattributed**.
 - **Bypass by an admin identity.**
   - **Threat.** Any identity with repository admin rights can merge around
     every gate.

@@ -20,11 +20,25 @@ already settled, so there is still only one approval path.
 
 ### What is true today (measured 2026-12-06)
 
-- **Every merge goes through the operator's merge script.** The script finds
-  the MyKronos approval for `repo#pr@head`. If the approval is pending, the
-  operator approves it with the admin credential. The script then waits for
-  `independent-review`, checks that the head has not moved, and merges with
-  the operator's own `gh` login and `--match-head-commit`.
+- **Every merge a person makes goes through the operator's merge script.**
+  The script finds the MyKronos approval for `repo#pr@head`. If the approval
+  is pending, the operator approves it with the admin credential. The script
+  then waits for `independent-review`, checks that the head has not moved, and
+  merges with the operator's own `gh` login and `--match-head-commit`.
+- **One other merge path is already on `main`: the Dependabot autopilot**
+  (`backend/mykronos/dependabot_merge.py` and its job in `jobs.py`, TheHub
+  #61615, operator decision 2026-11-13). In `live` mode it requests a
+  `pull_request_merge` approval for an open minor or patch Dependabot group
+  and, once that is approved, has the **platform App** squash-merge at the
+  approved head. Its mode defaults to `dry-run` (`config.py`,
+  `dependabot_autopilot_mode`), and the running backend reads `dry-run`
+  (2026-12-06). So today it lists what it would do and merges nothing. The
+  module itself records that its author check is **not** a control: a push to
+  a `dependabot/*` branch leaves the bot as the opener, whoever wrote the
+  head. Its controls are that every changed file lies inside the group's
+  manifests and lockfiles (`AutopilotGroup.owns`), that the required checks
+  and `library-allowlist` are green on the head, and an approval of that
+  head's real diff.
 - **The script keeps its own copy of TheHub's DEV-B list.** That copy has
   already drifted from TheHub's `scripts/lib/devb_gate.py` in two places:
   `backend/models/.+` against `backend/models/.+\.py`, and
@@ -68,8 +82,10 @@ already settled, so there is still only one approval path.
 
 **Recommendation: (A).** Of the three, it is the only one that keeps the
 decision, the head pin, the kill switch and the audit row in one process,
-against one record. It also keeps the identity that presses merge separate
-from the identity that writes the anchor.
+against one record. It also separates the identity that presses merge (the
+merge App) from the identity that writes the anchor (the platform App), **once
+the autopilot's merge moves to the lane** (§Q1, Dependabot). Until then the
+separation is not true: `dependabot_merge.py` merges with the platform App.
 
 - **(B) is rejected.** Its credential would sit where every agent session can
   read it, which is the open problem #62418 already named (its Q1). And the
@@ -224,18 +240,49 @@ estate registry under that tag. The `pin` class is lane-eligible even under
   because of the restarts and the Vault unseal.
 - A version change of any kind is not `pin`.
 
-**Dependabot.** A Dependabot pull request is lane-eligible when all of these
-hold:
+**Dependabot: the lane absorbs the autopilot's merge.** The two do not
+coexist as two merge paths. The build moves the autopilot's merge into the
+lane:
 
-- its author is verified as the Dependabot bot account (user type and id, not
-  the login text);
+- The autopilot job keeps its selector and its approval request, and stops
+  merging. A Dependabot PR it requested for is merged by the lane, under every
+  rule above, by the merge App.
+- `dependabot_merge.AppSquashMerger`, the platform App's merge, is deleted in
+  the same build PR. After that the platform App, which posts
+  `independent-review`, has no merge code, and the merge App, which writes no
+  anchor, is the only identity the platform merges with.
+- The platform App keeps `contents: write`, which the Workflow Installer needs
+  (D-008). That permission could still merge if the platform App's key
+  leaked. So the separation is in the code and in the custody of the two
+  keys, not in GitHub's permissions. Taking the permission away is a change to
+  D-008 and is out of scope here.
+- `tests/test_dependabot_autopilot.py::test_no_other_module_sends_a_merge`
+  stays. Its one allowed sender changes from `dependabot_merge.py` to the
+  lane's merge App client, so it still fails if any other backend module sends
+  a merge. A second assertion fails if that client authenticates with the
+  platform App's credentials.
+- Until that build lands, `dependabot_autopilot_mode` stays `dry-run`. The
+  lane is not armed while it is `live` (§Q7).
+
+A Dependabot pull request is lane-eligible when all of these hold:
+
+- **every changed file lies inside one autopilot group's manifests and
+  lockfiles** (`AutopilotGroup.owns`: `pyproject.toml`, `requirements*.txt`
+  and `uv.lock` in `backend`; `package.json` and `package-lock.json` in
+  `frontend`). This is the control. The author being the Dependabot account
+  only selects the PR; it is not relied on, because anyone who can push to a
+  `dependabot/*` branch leaves the bot as the opener;
 - MyKronos computes the bump from the manifest and lockfile diff as patch or
   minor, never from the title or labels;
 - `library-allowlist` and `risk-decision` are `SUCCESS`. `risk-decision`
-  needs TheHub #62981 first.
+  needs TheHub #62981 first;
+- the head has a platform Fable approval, like every lane merge (rule 3).
 
-The cooldowns (3, 14 and 30 days) stay in `dependabot.yml`, which is
-`governance`. Majors stay with the operator.
+GitHub Actions bumps stay out, as the autopilot already keeps them out: their
+files are workflows, which are `governance`. The cooldowns (3, 14 and 30 days)
+stay in `dependabot.yml`, which is `governance`. Majors stay with the
+operator. The autopilot's batch limit (five merges per run) becomes one more
+input to the lane's per-hour cap.
 
 **The test (AC2).** A fixture lists at least one real path for each of these
 categories: DEV-B, pipeline, deploy, auth, secrets, migration, the CI harness
@@ -411,7 +458,8 @@ This is TheHub #62842's switch.
 
   There is **one approval path**: the MyKronos request at `repo#pr@head`. The
   lane and the operator's merge script both consume it, and neither keeps its
-  own.
+  own. There is also **one platform merge path**: the lane. The Dependabot
+  autopilot becomes a requester only (§Q1).
 - **The routine-tier standing rule is not reused.** #62346 approves routine
   requests by a standing rule that names no reviewer. The lane does not adopt
   that. A lane merge always has a reviewer's decision.
@@ -423,8 +471,9 @@ This is TheHub #62842's switch.
 - No branch protection is loosened.
 - No tier becomes agent-approvable that is not agent-approvable today.
 - Merges stay separate from deploys.
-- Until the lane is built, armed and seen working, every merge runs through
-  the operator's script as it does now.
+- Until the lane is built, armed and seen working, every person-made merge
+  runs through the operator's script as it does now, and the Dependabot
+  autopilot stays in `dry-run`.
 
 ### Rejected
 
