@@ -114,7 +114,9 @@ def test_exactly_one_develop_image_is_named_and_fetched() -> None:
     assert built["resource"] == "source"
     assert built["passed"] == ["build"], "develop's newest BUILT commit, so its image exists"
     assert not built.get("trigger"), "a develop build never triggers a pull request check"
-    assert [s["load_var"] for s in steps if s.get("load_var")] == ["built_sha"]
+    # Hooks included (Fable's delta on #1285: a load_var in a hook was caught
+    # only by the registry count).
+    assert [s["load_var"] for s in _all_steps() if s.get("load_var")] == ["built_sha"]
     assert sum(1 for s in plan if s.get("get") == "image-fetcher") == 1
 
 
@@ -329,7 +331,8 @@ HEAD = "e" * 40
 
 def _setup_task(tmp_path: Path, *, head: bool = True, tree_rc: int | None = 0,
                 no_verdict: str | None = None, not_judged: str | None = None,
-                stub: str | None = None) -> tuple[list[str], dict[str, str], Path]:
+                stub: str | None = None,
+                judge_rc: int | None = None) -> tuple[list[str], dict[str, str], Path]:
     bash, python = shutil.which("bash"), shutil.which("python") or shutil.which("python3")
     if not (bash and python):
         pytest.skip("bash and python are required")
@@ -349,6 +352,10 @@ def _setup_task(tmp_path: Path, *, head: bool = True, tree_rc: int | None = 0,
         script = inv / "tree" / "scripts" / "ci" / "api-inventory-ephemeral.sh"
         script.parent.mkdir(parents=True)
         script.write_text(stub or f'echo "checked $1"\nexit {tree_rc}\n', encoding="utf-8")
+    if judge_rc is not None:
+        judge = work / "pr" / ".git" / "judge" / "scripts" / "ci" / "api-inventory-ephemeral.sh"
+        judge.parent.mkdir(parents=True)
+        judge.write_text(f'echo "judge booted $1"\nexit {judge_rc}\n', encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     if not (bin_dir / "python").exists():
@@ -429,13 +436,36 @@ def test_a_not_judged_head_leaves_the_gates_verdict_alone(tmp_path) -> None:
     assert note in (work / "stdout.txt").read_text()
 
 
-def test_a_backend_that_cannot_start_in_develops_image_is_not_judged(tmp_path) -> None:
-    """75: the backend could not be brought up, as when develop's dependencies
-    are newer than its newest built image. Not judged, as a dependency change."""
-    rc, work = _run_task(tmp_path, tree_rc=75)
+# 75: the ephemeral backend died before /health or took over 180 s. Fable's
+# delta on #1285: as "not judged" a PR with an import error in main.py got a
+# GREEN check (pr-gates runs no app tests). So develop's own tree (the gates'
+# judge) is booted in the same image to tell the two causes apart.
+@pytest.mark.parametrize("judge_rc", [0, 1])
+def test_a_pr_backend_that_does_not_start_where_develops_does_fails(tmp_path, judge_rc) -> None:
+    """Develop's tree boots (its check's own 0 or 1 does not matter): the
+    pull request broke its backend. A red verdict, not an outage."""
+    rc, work = _run_task(tmp_path, tree_rc=75, judge_rc=judge_rc)
+    assert rc == 1
+    assert (work / "ran" / "rc").read_text().strip() == "1"
+    assert not (work / "memory-infra" / "reason").exists()
+    assert "does not start" in (work / "stdout.txt").read_text()
+
+
+def test_when_develops_tree_does_not_start_either_it_is_build_lag_not_judged(tmp_path) -> None:
+    """Both fail to boot: develop's dependencies are newer than its newest
+    built image. Not the PR's fault; the gates' verdict stands."""
+    rc, work = _run_task(tmp_path, tree_rc=75, judge_rc=75)
     assert rc == 0
     assert not (work / "memory-infra" / "reason").exists()
     assert NOT_JUDGED in (work / "stdout.txt").read_text()
+
+
+@pytest.mark.parametrize("judge_rc", [None, 2, 137])
+def test_a_75_that_cannot_be_told_apart_is_cancelled(tmp_path, judge_rc) -> None:
+    """No judge tree, or its boot could not answer: NO VERDICT, retryable."""
+    rc, work = _run_task(tmp_path, tree_rc=75, judge_rc=judge_rc)
+    assert rc != 0
+    assert (work / "memory-infra" / "reason").read_text().strip()
 
 
 def test_a_timeout_is_not_a_verdict(tmp_path) -> None:
