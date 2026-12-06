@@ -30,6 +30,7 @@
 #
 # checkov:skip=CKV_DOCKER_2: No HEALTHCHECK: a task image, never a service.
 # checkov:skip=CKV_DOCKER_3: Concourse tasks run as root in their container; the run drops to uid 65534 for the tests (62722) and to postgres for the database.
+# checkov:skip=CKV_DOCKER_7: The base is the ARG BASE_IMAGE default above, pinned by sha256 digest; checkov cannot resolve an ARG. build.sh refuses a default that is not digest-pinned and passes it as BASE_IMAGE, and test_thehub_ci_image.py asserts the pinned default.
 ARG BASE_IMAGE=python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
 FROM ${BASE_IMAGE}
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
