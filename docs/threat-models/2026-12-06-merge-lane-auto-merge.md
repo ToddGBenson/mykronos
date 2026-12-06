@@ -76,9 +76,13 @@
 - **A forged approval through the person path.**
   - **Threat.** Anyone holding the MyKronos admin credential can approve as
     the operator.
-  - **Assessment.** This is not new: the same credential approves anything
-    today. The lane does not widen it. The digest shows every merge made on
-    such an approval, because each one names its approver.
+  - **Assessment.** An approval made with that credential never makes the
+    lane merge: rule 3 accepts only the platform reviewer's decision, so a
+    person-approved PR goes to the operator's merge script, as today. The
+    credential's reach into the lane is elsewhere: it can arm the kill switch
+    and grant or extend the Fable delegation. The digest lists every change
+    to the switch and to the Fable delegation (D-186 §Q4). This is not new;
+    the same credential approves anything today.
   - **Residual.** It belongs to the credential-isolation stories (62664 and
     62662), not to this lane.
 - **A fork pull request.**
@@ -259,6 +263,8 @@
   - **No armed state.** Option (A) holds no GitHub auto-merge, so nothing
     stays armed when the switch is off. (Option (C)'s failure mode,
     #62418's review B8.)
+  - **In flight.** A merge call already sent to GitHub completes; the switch
+    stops the next one. The stop for the one in flight is the revert.
   - **It also turns off by itself** on any of these:
     - a revert of a lane merge;
     - a merge with an unexpected parent;
@@ -342,7 +348,8 @@
   - **Residual.** A genuinely new sensitive module in an unlisted directory
     is `production`, which is lane-eligible. The reviewer's instruction to
     reject "anything that widens an agent's own authority" covers it, along
-    with the operator's 20% sampling. The list grows by a person-approved
+    with the operator's sampling (every one of the first 20 lane merges, then
+    20%). The list grows by a person-approved
     edit, as DEV-B's has.
 - **The lane widening itself.**
   - **Threat.** A low-risk PR changes the lane's code, the policy, the switch
@@ -396,8 +403,8 @@
   - the low-risk scope (nothing sensitive enters);
   - the daily digest;
   - one-command revert;
-  - the operator's 20% sampling, with automatic suspension below 90%
-    agreement;
+  - the operator's sampling: every one of the lane's first 20 merges, then
+    20%, with automatic suspension below 90% agreement;
   - merging does not deploy.
 
 ## Rollback

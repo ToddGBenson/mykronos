@@ -1,6 +1,6 @@
 ## D-186 — A low-risk pull request merges itself on the platform's Fable approval at its head; a sensitive one stays with a person
 
-**2026-12-06.** **Status:** Proposed (design only). Nothing is built until a Fable design review gives this and its threat model a SHIP.
+**2026-12-06.** **Status:** Proposed (design only). Nothing is built until a Fable design review gives this and its threat model a SHIP. **Amends D-184 (pending in #1246)**: the reviewer order for `pull_request_merge` (§Q2). The lane cannot be armed before D-184 merges.
 **Story:** TheHub #62972 (epic 34875, child a) · operator decision 2026-12-06: two merge lanes and a daily digest · Refs D-149, D-158, D-164, D-167, D-184 (open in #1246), [spec 34](../../specs/34-duties-delegation-and-independent-approval.md), [`../approvals.md`](../approvals.md) · Threat model: [`../threat-models/2026-12-06-merge-lane-auto-merge.md`](../threat-models/2026-12-06-merge-lane-auto-merge.md)
 
 **The decision, as given (operator, 2026-12-06).**
@@ -343,7 +343,8 @@ review, which the lane does not accept. So for `pull_request_merge` the order
 is swapped to Fable first. Fable then reviews every build that does not name
 Fable. A Fable build is reviewed by Opus and is not lane-eligible, so it goes
 to the operator. This follows the operator's "Fable SHIP" literally. It costs
-more per review than Opus.
+more per review than Opus. The swap amends D-184, which is still open in
+#1246, so the lane cannot be armed until D-184 merges with this order (§Q7).
 
 **The independence this lane claims, plainly.**
 - **It does not claim approver independence.** MyKronos maps every `claude-*`
@@ -363,9 +364,11 @@ more per review than Opus.
 2. **The daily digest.** The operator sees every merge within a day.
 3. **The revert.** One command per merge.
 4. **The delegation's sampling.** The operator already reviews 20% of
-   delegated decisions afterwards. Agreement below 90%, or samples left
-   unreviewed for 14 days, suspends the delegation, and that stops the lane
-   with no other action.
+   delegated decisions afterwards. For the lane, **every one of its first 20
+   merges is sampled**, and the rate drops to 20% only after that, so the 90%
+   rule has reviewed samples to act on from the start. Agreement below 90%,
+   or samples left unreviewed for 14 days, suspends the delegation, and that
+   stops the lane with no other action.
 5. **Merging does not deploy.** Every deploy keeps its own risk gate.
 
 ### Q3. A head move after the approval
@@ -419,6 +422,7 @@ rather than adding a second digest.
 - **Then:**
   - sensitive PRs waiting for the operator;
   - the kill switch's state, and every change to it;
+  - every grant, extension or suspension of the Fable reviewer's delegation;
   - delegation samples waiting for review;
   - the chain head hash at the time of the digest.
 - **Where:** the channel #62842 settles (34872's Q2). Until then, it goes to
@@ -461,6 +465,9 @@ This is TheHub #62842's switch.
 - **When it is read.** The lane reads it immediately before each merge call.
   If it is unreadable, the lane does not merge. A change takes effect within
   one pass, which is at most 60 seconds.
+- **A merge call already sent completes.** The switch stops the next call,
+  not one in flight: once `PUT …/merge` has gone to GitHub, turning the switch
+  off does not undo it. The stop for that merge is the revert (§Q5).
 - **No merge stays armed.** Option (A) holds no GitHub auto-merge, so nothing
   stays armed once the switch is off.
 - **Five things turn it off:**
@@ -478,6 +485,16 @@ This is TheHub #62842's switch.
   - the per-PR Fable reviewer (D-184, plus the Fable delegation).
 
   The lane depends on both. It does not merge anything until both are live.
+- **Arming preconditions.** The operator arms the switch only when all of
+  these hold, and the arming command checks each one it can read:
+  - #62418's two items are live (above);
+  - D-184 has merged, with the Fable-first order for `pull_request_merge`
+    (§Q2);
+  - **the merge App key isolation is verified (62664).** The key's custody is
+    what makes (A) better than (B), and the switch is armed with a credential
+    the threat model names;
+  - the Dependabot autopilot's merge has moved into the lane, and
+    `dependabot_autopilot_mode` is not `live` until it has (§Q1).
 - **Epic 34872 owns the merge path.** This entry is that epic's policy for
   TheHub and mykronos:
   - the merge App is 34872's story 62841;
@@ -517,7 +534,11 @@ This is TheHub #62842's switch.
 
 ### Open for the operator
 
-What proves the operator authorised a lane-merged change? The recommendation
-is the story's `ready` gate, read from the Hub claim (rule 7). A Hub token
-holder could set that gate, so the upgrade is 34872's passkey-signed epic
-approval, once it ships.
+What proves the operator authorised a lane-merged change? The `ready` gate
+does not. It is a **workflow scope filter that fails closed**: it keeps work
+that is not ready, or not linked to a claimed story, out of the lane, but any
+Hub token holder could set it, so it is not proof of authorisation. The real
+authorisation is three things the operator does: the standing decision of
+2026-12-06, the delegation the operator grants the Fable reviewer, and arming
+the switch. The recommendation is to keep the `ready` filter (rule 7) as it
+is, and to move to 34872's passkey-signed epic approval once it ships.
