@@ -22,7 +22,7 @@ AUTHORISED = "CHG-1042: home lab, authorised by the owner 2026-08-13"
 def asset(**overrides) -> NetworkAsset:
     base = {
         "asset_id": "home-lab",
-        "cidr_ranges": ("192.0.2.0/24",),
+        "cidr_ranges": ("10.0.2.0/24",),
         "authorization_reference": AUTHORISED,
     }
     base.update(overrides)
@@ -33,7 +33,7 @@ class TestExplicitRangesOnly:
     def test_a_declared_private_range_resolves(self) -> None:
         target = resolve(asset())
 
-        assert [str(n) for n in target.networks] == ["192.0.2.0/24"]
+        assert [str(n) for n in target.networks] == ["10.0.2.0/24"]
         assert target.external == []
 
     def test_no_ranges_scans_nothing_and_is_not_an_error(self) -> None:
@@ -125,7 +125,7 @@ class TestAudit:
 
         assert record["actor"] == "admin"
         assert record["asset_id"] == "home-lab"
-        assert record["cidr_ranges"] == ["192.0.2.0/24"]
+        assert record["cidr_ranges"] == ["10.0.2.0/24"]
         assert record["authorization_reference"] == AUTHORISED
         assert record["host_count"] == 256
 
