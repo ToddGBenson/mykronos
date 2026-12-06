@@ -103,7 +103,11 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # the bundle's zip writer and lister (package) replaced curl, zip and unzip.
 # thehub 70 -> 72: TheHub #62988 adds pr-gates' api-inventory memory guard,
 # and its second run, booting develop's tree when the PR's gives 75.
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 72, "personal-soc": 9}
+# thehub 72 -> 78 (TheHub #63033): pr-gates' pick (its PICK and NAMES
+# heredocs) is an anchor now, run in the plan and, not-judged, in the
+# linux-worker probe's on_failure and on_error: the walker reaches its two
+# programs in the anchor and at those three sites, four times where it was once.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 78, "personal-soc": 9}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
