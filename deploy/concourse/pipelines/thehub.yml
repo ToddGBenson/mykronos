@@ -866,10 +866,10 @@ anchors:
     image: image-fetcher
     config:
       platform: linux
-      # `when` and `fallback` were pr-gates' until TheHub #62416: with
-      # ONLY_IF set and missing from `when` there is nothing to judge, so
-      # the small `fallback` image is handed over instead of TheHub's. No
-      # call site sets ONLY_IF now, so that branch never runs.
+      # `when` and `fallback`: with ONLY_IF set and missing from `when` there
+      # is nothing to judge, so the small `fallback` image is handed over
+      # instead of TheHub's. pr-gates sets it (TheHub #62988): the image is
+      # fetched only when pick made a merged tree for api-inventory.
       inputs:
         - { name: when, optional: true }
         - { name: fallback, optional: true }
@@ -3523,13 +3523,16 @@ jobs:
                   # holds no credential. Only the trees of the two tips and their
                   # merge base are needed, each fetched at depth 1. A change to
                   # the dependencies or the Dockerfile cannot be judged in
-                  # develop's image: NO VERDICT with the reason, never a pass.
+                  # develop's image: NOT JUDGED here, said so, and judged by the
+                  # post-merge api-inventory job in the commit's own image. Not
+                  # "cancelled": the check is required on develop (63016), and a
+                  # cancelled check would leave a dependency PR unmergeable.
                   inv=pr/.git/inventory
                   mkdir -p "$inv"
                   printf '%s %s\n' "$BASE_SHA" "$MERGE_BASE" > "$inv/range"
                   deps=$(grep -E '^backend/(requirements[^/]*\.txt|Dockerfile)$' "$pg/changed" | paste -sd ' ' -) || deps=""
                   if [ -n "$deps" ]; then
-                    echo "NO VERDICT: #$NUM changes $deps, so develop's built image does not hold what it would run with, and its API inventory was not checked here. The post-merge api-inventory job checks it in the commit's own image." > "$inv/no-verdict"
+                    echo "api-inventory not judged: #$NUM changes $deps, so develop's built image does not hold what it would run with; the post-merge api-inventory job judges this in the commit's own image." > "$inv/not-judged"
                   elif ! GIT_SSH_COMMAND="$ssh_cmd" git -C pr fetch -q --depth 1 "$REPO_URI" "$MERGE_BASE"; then
                     echo "NO VERDICT: #$NUM's merge base $MERGE_BASE could not be fetched, so no merged tree was made and its API inventory was not checked." > "$inv/no-verdict"
                   else
@@ -3539,8 +3542,15 @@ jobs:
                     merged=$(git -C pr merge-tree --write-tree --merge-base="$MERGE_BASE" "$BASE_SHA" "$SHA") || mrc=$?
                     TREE=${merged%%$'\n'*}
                     if [ "$mrc" -eq 0 ] && [ -n "$TREE" ]; then
+                      # Not `git archive`: it honours the tree's own .gitattributes,
+                      # so a PR could mark a route file export-ignore and hide it
+                      # from the check. A private index and checkout-index write
+                      # every file of the tree.
                       mkdir -p "$inv/tree"
-                      git -C pr archive "$TREE" | tar -x -C "$inv/tree"
+                      idx="$(mktemp -d)/index"
+                      GIT_INDEX_FILE="$idx" git -C pr read-tree "$TREE"
+                      GIT_INDEX_FILE="$idx" git -C pr checkout-index -a -f --prefix="$(cd "$inv/tree" && pwd)/"
+                      rm -rf "$(dirname "$idx")"
                       echo "#$NUM merged with $THEHUB_BRANCH at ${BASE_SHA:0:12}: tree ${TREE:0:12} for the API inventory check"
                     elif [ "$mrc" -eq 1 ]; then
                       echo "NO VERDICT: #$NUM does not merge cleanly with $THEHUB_BRANCH at $BASE_SHA, so there is no merged tree whose API could be checked. Update the branch." > "$inv/no-verdict"
@@ -4094,6 +4104,10 @@ jobs:
                   - -c
                   - |
                     set -uo pipefail
+                    # A signal is not an exit, as in the gates task (#62588,
+                    # #62719): the 25m wrapper's SIGTERM leaves no ran/rc, so
+                    # linux_absent reads the timeout as an outage, not a verdict.
+                    trap 'trap - EXIT; exit 143' TERM INT HUP PIPE
                     trap 'printf "%s\n" "$?" > ran/rc' EXIT
                     : > ran/commit
                     if [ -f pr/.git/HEAD ]; then head -c 64 pr/.git/HEAD > ran/commit; fi
@@ -4102,6 +4116,14 @@ jobs:
                       exit 0
                     fi
                     inv=pr/.git/inventory
+
+                    # NOT JUDGED: said, and the gates' verdict stands (exit 0, no
+                    # reason). Never a pass of the inventory: the post-merge
+                    # api-inventory job judges it in the commit's own image.
+                    if [ -s "$inv/not-judged" ]; then
+                      echo "$(head -c 1000 "$inv/not-judged")"
+                      exit 0
+                    fi
 
                     no_verdict() {
                       printf '%s\n' "$2" > memory-infra/reason
@@ -4138,7 +4160,10 @@ jobs:
                         reason="$(head -c 1000 "$MEMGUARD/reason" 2>/dev/null || true)"
                         no_verdict 137 "${reason:-INFRASTRUCTURE, NOT A VERDICT: killed: out of memory - the api-inventory backend and check exited 137, so the API was not checked.}" ;;
                       75)
-                        no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the api-inventory backend could not be brought up in this task, so the API was not checked. The task's output has the reason." ;;
+                        # The backend could not start in develop's newest built
+                        # image: develop's dependencies may be newer than it. Not
+                        # judged, as a dependency change; the output has why.
+                        echo "api-inventory not judged: the backend could not be brought up in develop's built image (exit 75; its dependencies may be newer than that image). The post-merge api-inventory job judges this." ;;
                       *)
                         no_verdict "$rc" "NO VERDICT: api-inventory-ephemeral.sh exited ${rc} without checking the API (2 is a refusal: see the task's output)." ;;
                     esac
