@@ -313,8 +313,8 @@
       gives the reviewer the diff and the computed bump, and marks any
       upstream release notes in the evidence as upstream text.
     - Detection: the digest shows each merge with the reviewer's rationale,
-      and the operator samples every one of the lane's first 20 merges, then
-      20%. Agreement below 90% suspends the delegation and stops the lane.
+      and the operator samples every lane merge until 20 sampled merges have
+      been reviewed, then 20%. Agreement below 90% suspends the delegation and stops the lane.
   - **Residual.** A builder that writes persuasive text can get an approval
     for a change that is wrong but low-risk, and it merges. No control here
     makes the model immune to that. The scope (nothing sensitive), merging
@@ -348,8 +348,8 @@
   - **Residual.** A genuinely new sensitive module in an unlisted directory
     is `production`, which is lane-eligible. The reviewer's instruction to
     reject "anything that widens an agent's own authority" covers it, along
-    with the operator's sampling (every one of the first 20 lane merges, then
-    20%). The list grows by a person-approved
+    with the operator's sampling (every lane merge until 20 sampled merges
+    have been reviewed, then 20%). The list grows by a person-approved
     edit, as DEV-B's has.
 - **The lane widening itself.**
   - **Threat.** A low-risk PR changes the lane's code, the policy, the switch
@@ -403,8 +403,8 @@
   - the low-risk scope (nothing sensitive enters);
   - the daily digest;
   - one-command revert;
-  - the operator's sampling: every one of the lane's first 20 merges, then
-    20%, with automatic suspension below 90% agreement;
+  - the operator's sampling: every lane merge until 20 sampled merges have
+    been reviewed, then 20%, with automatic suspension below 90% agreement;
   - merging does not deploy.
 
 ## Rollback

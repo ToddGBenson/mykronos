@@ -365,9 +365,10 @@ more per review than Opus. The swap amends D-184, which is still open in
 2. **The daily digest.** The operator sees every merge within a day.
 3. **The revert.** One command per merge.
 4. **The delegation's sampling.** The operator already reviews 20% of
-   delegated decisions afterwards. For the lane, **every one of its first 20
-   merges is sampled**, and the rate drops to 20% only after that, so the 90%
-   rule has reviewed samples to act on from the start. Agreement below 90%,
+   delegated decisions afterwards. For the lane, **every merge is sampled
+   until 20 sampled lane merges have been reviewed**, not merely sampled, and
+   only then does the rate drop to 20%, so the 90% rule has reviewed samples
+   to act on from the start. Agreement below 90%,
    or samples left unreviewed for 14 days, suspends the delegation, and that
    stops the lane with no other action.
 5. **Merging does not deploy.** Every deploy keeps its own risk gate.
@@ -559,3 +560,4 @@ Not chosen:
 
 - **The `ready` gate as proof.** Any Hub token holder can set it.
 - **Option 2 now.** The signed epic approval is not built yet.
+- **Low-risk classification alone, with no `ready` check:** fastest, but drops a free, fail-closed scope filter.
