@@ -107,7 +107,10 @@ merge call, and any read it cannot make is a refusal.
    or unreadable, nothing merges (§Q6).
 2. **The pull request is eligible.** It is open, not a draft, targets the
    repository's default branch, and the repository is on the lane's list
-   (TheHub, mykronos).
+   (TheHub, mykronos). **Its head is in the base repository:** the head
+   repository's numeric id equals the base repository's id. A pull request
+   from a fork is never lane-eligible, whoever opened it and whatever its
+   branch is called. mykronos is public, so anyone can open one.
 3. **It has an approval at this exact head.** The MyKronos request for
    `repo#pr@head` is `approved`, and all of these are true:
    - the deciding principal is the platform-started reviewer, under an active
@@ -122,7 +125,9 @@ merge call, and any read it cannot make is a refusal.
    forged one costs a delay and nothing else. A force-push does not erase a
    veto (#62418's review, T3).
 5. **Its change class is lane-eligible:** `routine`, `production` or `pin`
-   (§Q1). It is never `governance` or `sensitive`. The classes are computed
+   (§Q1). It is never `governance` or `sensitive`. **The `pin` class never
+   outranks `governance`:** a pin under `deploy/concourse/**`, or under any
+   other governance-tier path, stays with a person. The classes are computed
    against `.sdlc/sensitive-paths.yaml` as it stands at the base branch's tip,
    re-read for this check, not against the copy the request was classed with.
 6. **Every check on the lane's list is `SUCCESS` at this head.** Neutral,
@@ -136,10 +141,20 @@ merge call, and any read it cannot make is a refusal.
    This raises the bar on both repositories and lowers nothing: the lane
    requires the library allowlist and the risk gate, and the merge script
    does not.
-7. **The operator authorised the work.** The PR's story comes from the Hub
-   claim (`claim_ref` or branch), never from the PR title, and that story is
-   at `ready` or later. Dependabot pull requests have no story and take the
-   patch-train rule instead (§Q1). See the open question at the end.
+7. **The work is in scope.** The PR's story comes from a Hub claim that
+   names **this PR's number**, recorded on the claim by the claiming agent's
+   Hub credential. A branch name, a PR title or a PR body that names a story
+   is never the link: any writer, or a fork, can copy one. A claim that names
+   only a branch does not count until the PR number is recorded on it. That
+   story is at `ready` or later. Dependabot pull requests have no story and
+   take the patch-train rule instead (§Q1). See the open question at the end.
+
+   This is a runtime read from MyKronos into the Hub, so it touches the
+   product boundary (operator decision 2026-11-13: MyKronos holds DevSecOps
+   facts, and the Hub holds the work). The lane reads the story's gate as an
+   input and records only the story number and the gate it saw in its audit
+   row. It keeps no copy of the backlog, and its only write to the Hub is the
+   `tested` move below. If the Hub cannot be read, the rule refuses.
 8. **The operating window is clear.** For TheHub, the lane is outside the
    backup window, no TheHub deploy is running, and the spacing since the
    previous merge has passed. If any of these is unknown, the lane skips the
@@ -233,8 +248,21 @@ repository's list is read from.
 changed line swaps one image reference for another of the **same** image and
 the **same** upstream version, and differs only in the `-pYYYYMMDD` suffix or
 the `@sha256:` digest, is classed `pin`. The new digest must exist in the
-estate registry under that tag. The `pin` class is lane-eligible even under
-`deploy/**`.
+estate registry under that tag.
+
+**`pin` never outranks `governance`.** A file is classed by the most
+restrictive class any rule gives it, in this order: `governance`, then
+`sensitive`, then `pin`, `production` and `routine`. So a pin under
+`deploy/concourse/**` (the pipelines, `governance` today) or under any other
+governance-tier path stays person-only, and so does a pin in any file on the
+sensitive list. There is one narrow exception, and it is declared, not
+inferred: an entry in `.sdlc/sensitive-paths.yaml` may carry `pins: true`
+(the compose files that hold image references are the expected ones). A file
+under such an entry is classed `pin` when its every changed line is a pin,
+and `sensitive` otherwise. The classifier refuses a list that puts
+`pins: true` on a path the policy classes `governance`, or on a `devb: true`
+entry, and a refused list makes the whole PR `sensitive`. A path matched by
+TheHub's live DEV-B regex is never lowered to `pin`.
 
 - Postgres and Vault images are never `pin`. They stay with the operator,
   because of the restarts and the Vault unseal.
