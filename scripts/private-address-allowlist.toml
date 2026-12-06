@@ -1,0 +1,63 @@
+# What scripts/check_private_addresses.py lets through (TheHub #63037).
+#
+# This repository is public. A private address in it is either a fact about
+# a product every install shares, a synthetic value a test needs because the
+# code under test must see a private address, or a leak of a real network.
+# Only the first two belong here, each with its reason. Everything else uses
+# a documentation range (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24),
+# which needs no entry, or reads the real value from the operator's config
+# (deploy/OperatorEndpoint.ps1, MYKRONOS_HUB_LAN_ADDRESS).
+#
+# An entry that matches nothing fails the check: remove it with the last use.
+#
+# `paths` are fnmatch patterns on repository-relative paths, `*` crossing
+# directories. Only entries with paths = ["*"] apply to --stdin text (commit
+# messages, pull request text).
+
+# Top-level keys come before the [[allow]] tables (TOML puts any key after
+# a table header inside that table).
+
+# --- Windows profile names --------------------------------------------------
+
+# A name after C:\Users\ (or /c/Users/) that is not a person's account.
+profile_names = ["Public", "Default", "Default User", "All Users", "example"]
+
+# Files the check does not read. Keep this list short.
+skip_paths = [
+  # This file names the ranges it allows.
+  "scripts/private-address-allowlist.toml",
+]
+
+# --- Every path -------------------------------------------------------------
+
+[[allow]]
+exact = "10.0.0.0/8"
+paths = ["*"]
+reason = "The RFC 1918 block itself, as written by code that classifies private addresses (network.py) and by docs that name the block."
+
+[[allow]]
+exact = "172.16.0.0/12"
+paths = ["*"]
+reason = "The RFC 1918 block itself; also Docker's default bridge pool, which the firewall scripts leave open on purpose."
+
+[[allow]]
+exact = "192.168.0.0/16"
+paths = ["*"]
+reason = "The RFC 1918 block itself. Exact text only: an address or a narrower prefix inside it is still checked."
+
+[[allow]]
+network = "192.168.65.0/24"
+paths = ["*"]
+reason = "Docker Desktop's internal network: 192.168.65.254 is the address it answers host.docker.internal with, on every install. A product constant, not anybody's LAN; pipeline vars use it to reach loopback-bound services."
+
+# --- Tests only -------------------------------------------------------------
+
+[[allow]]
+network = "10.0.0.0/16"
+paths = ["backend/tests/*", "frontend/__tests__/*", "deploy/*/tests/*"]
+reason = "Synthetic private addresses for tests whose code under test must see an RFC 1918 value: scan authorization, exposure, redaction, LAN reachability. Not a real network."
+
+[[allow]]
+network = "172.16.0.0/16"
+paths = ["backend/tests/*", "frontend/__tests__/*", "deploy/*/tests/*"]
+reason = "The same, for the 172.16.0.0/12 block (container log lines, redaction of a private address in that block)."
