@@ -223,7 +223,13 @@ class Release:
 
     @property
     def rollback(self) -> str:
-        return f".\\deploy.ps1 -Tag {self.previous_sha}"
+        """The ledger-bound rollback, right after this deploy (deploy.ps1 -Restore)."""
+        return f".\\deploy.ps1 -Restore -Tag {self.previous_sha}"
+
+    @property
+    def rollback_older(self) -> str:
+        """Any older sha: a bare -Tag refuses as a downgrade since #1273."""
+        return f".\\deploy.ps1 -Tag {self.previous_sha} -AllowDowngrade"
 
     def meta(self) -> dict[str, Any]:
         return {
@@ -291,8 +297,14 @@ def render(release: Release) -> str:
         f"<li>Open before: {e(_count(sec.open_before))}; open after: "
         f"{e(_count(sec.open_after))} (each commit's own decision)</li></ul>"
         "<h2>What shipped</h2><ol>" + "".join(rows) + "</ol>"
-        f"<h2>Rollback</h2><p><code>{e(release.rollback)}</code> "
-        "(add <code>-Restore</code> if the backend is down).</p></body></html>"
+        "<h2>Rollback</h2>"
+        f"<p>Right after this deploy: <code>{e(release.rollback)}</code>. It ships the sha "
+        "this deploy replaced, as the deploy ledger recorded it, does not ask the risk gate, "
+        "and works when the backend is down. It refuses once another deploy has run.</p>"
+        f"<p>Any older sha: <code>{e(release.rollback_older)}</code>. A plain "
+        "<code>-Tag</code> of a sha production already contains refuses as a downgrade; "
+        "<code>-AllowDowngrade</code> permits it and the risk gate still judges it.</p>"
+        "</body></html>"
     )
 
 
