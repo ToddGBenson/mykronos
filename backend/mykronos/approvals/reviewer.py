@@ -219,9 +219,14 @@ def _record_refusal(db: Any, status: int, model: str) -> None:
 
 
 def api_key(settings: Any) -> str | None:
-    """The reviewer's key: its own setting first, then the SDK's variable."""
+    """The reviewer's key: its own setting first, then the SDK's variable.
+
+    A blank value, from either source, is no key (TheHub #62779). The SDK
+    does not refuse one: 2.x sends `Authorization: Bearer ` as it is, and the
+    401 that comes back would be recorded as a refused key, not a missing one.
+    """
     configured = str(getattr(settings, "reviewer_api_key", "") or "").strip()
-    return configured or os.environ.get("ANTHROPIC_API_KEY") or None
+    return configured or os.environ.get("ANTHROPIC_API_KEY", "").strip() or None
 
 
 def _load(db: Any, request_id: str) -> dict[str, Any]:
