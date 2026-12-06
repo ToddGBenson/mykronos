@@ -11,25 +11,30 @@ stall until a human disconnects the adapter. This does that, safely:
   timeout of an interface whose driver, read from sysfs, is cdc_ncm and which
   is not wireless;
 - it first pings the interface's own gateway (read from the routes at run
-  time) through it, three times, and leaves an adapter that still answers;
-- it acts only when the Wi-Fi has an address and a LAN route of its own to
-  fall back to;
+  time) through it, up to three times, and leaves an adapter that answers
+  any of them. No gateway to ask, or no ping to ask with, proves nothing, so
+  it does not act (it fails closed);
+- it acts only when a Wi-Fi interface has an address and a route that covers
+  the dock's own LAN subnet, so the LAN really has somewhere to go;
 - its one action is `nmcli device disconnect <if>`, which also stops
   NetworkManager from re-activating the device until a human reconnects it;
-- it acts once per interface until re-armed (`rearm <if>`), with the state
-  in /run, so a service restart does not re-arm it and a reboot does.
+- it acts ONCE (one marker for the host, not per interface) until re-armed,
+  with the state in /run, so a service restart does not re-arm it and a
+  reboot does. A failed disconnect leaves no marker.
 
 Every decision is logged to stdout, which the systemd unit sends to journald
 under the identifier dock-watchdog. It touches no container, volume or
-wireless interface. Standard library only; run with `python3 -I`.
+wireless interface. Standard library only; run with `python3 -I`. Commands
+run by absolute path.
 
 Usage:
   dock_watchdog.py                 follow the kernel log (the service)
   dock_watchdog.py dry-fire <if>   act now, skipping only the gateway check
-  dock_watchdog.py rearm <if>      clear the once-only state and reconnect
+  dock_watchdog.py rearm <if>      clear the once-only state and reconnect <if>
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import subprocess
@@ -39,7 +44,10 @@ from pathlib import Path
 
 DRIVER = "cdc_ncm"
 STATE_DIR = Path("/run/dock-watchdog")
+MARKER = "fired"
 PINGS = 3
+IP, PING = "/usr/bin/ip", "/usr/bin/ping"
+NMCLI, JOURNALCTL = "/usr/bin/nmcli", "/usr/bin/journalctl"
 
 # "<driver> <bus> <if>: NETDEV WATCHDOG: ... transmit queue N timed out ..."
 _NEW = re.compile(r"(?:^|\s)(?P<driver>[\w-]+) \S+ (?P<ifname>[\w.-]+): NETDEV WATCHDOG:"
@@ -47,16 +55,21 @@ _NEW = re.compile(r"(?:^|\s)(?P<driver>[\w-]+) \S+ (?P<ifname>[\w.-]+): NETDEV W
 # "NETDEV WATCHDOG: <if> (<driver>): transmit queue N timed out"
 _OLD = re.compile(r"NETDEV WATCHDOG: (?P<ifname>[\w.-]+) \((?P<driver>[\w-]+)\): "
                   r"transmit queue \d+ timed out")
-_IFNAME = re.compile(r"^[\w.-]{1,15}$")
+# The kernel's own rule, narrowed: 1 to 15 characters, no leading '-' or '.'.
+_IFNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z")
 
 Runner = Callable[[list[str]], "tuple[int, str]"]
+
+
+def valid_ifname(name: str) -> bool:
+    return bool(_IFNAME.match(name))
 
 
 def jammed_interface(line: str) -> tuple[str, str] | None:
     """(interface, driver) for a kernel transmit-timeout line, else None. Pure."""
     for pattern in (_NEW, _OLD):
         m = pattern.search(line)
-        if m and _IFNAME.match(m.group("ifname")):
+        if m and valid_ifname(m.group("ifname")):
             return m.group("ifname"), m.group("driver")
     return None
 
@@ -64,9 +77,19 @@ def jammed_interface(line: str) -> tuple[str, str] | None:
 def _run(argv: list[str]) -> tuple[int, str]:
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except FileNotFoundError as exc:
         return 127, str(exc)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 126, str(exc)
     return r.returncode, r.stdout
+
+
+def _network(dst: object) -> ipaddress.IPv4Network | None:
+    try:
+        net = ipaddress.ip_network(str(dst), strict=False)
+    except ValueError:
+        return None
+    return net if isinstance(net, ipaddress.IPv4Network) else None
 
 
 class Watchdog:
@@ -86,7 +109,8 @@ class Watchdog:
             return None
 
     def is_wireless(self, ifname: str) -> bool:
-        return (self._net(ifname) / "wireless").is_dir()
+        net = self._net(ifname)
+        return (net / "wireless").exists() or (net / "phy80211").exists()
 
     def _json(self, argv: list[str]) -> list[dict]:
         rc, out = self.run(argv)
@@ -98,48 +122,61 @@ class Watchdog:
             return []
         return data if isinstance(data, list) else []
 
-    def wifi_fallback(self) -> str | None:
-        """A wireless interface with an IPv4 address and a LAN (non-default)
-        route of its own, or None."""
-        addrs = self._json(["ip", "-j", "addr"])
-        routes = self._json(["ip", "-j", "route"])
-        for entry in addrs:
+    def _routes(self) -> list[dict]:
+        return self._json([IP, "-j", "route"])
+
+    def lan_of(self, ifname: str, routes: list[dict]) -> list[ipaddress.IPv4Network]:
+        nets = [_network(r.get("dst")) for r in routes
+                if r.get("dev") == ifname and r.get("dst") != "default"]
+        return [n for n in nets if n is not None]
+
+    def wifi_fallback(self, dock: str) -> str | None:
+        """A wireless interface with an IPv4 address and a route covering every
+        LAN subnet the dock routes, or None."""
+        routes = self._routes()
+        dock_lans = self.lan_of(dock, routes)
+        if not dock_lans:
+            return None
+        for entry in self._json([IP, "-j", "addr"]):
             name = str(entry.get("ifname", ""))
             if not name or not self.is_wireless(name):
                 continue
-            has_v4 = any(a.get("family") == "inet" for a in entry.get("addr_info") or [])
-            has_lan = any(r.get("dev") == name and r.get("dst") != "default" for r in routes)
-            if has_v4 and has_lan:
+            if not any(a.get("family") == "inet" for a in entry.get("addr_info") or []):
+                continue
+            wifi_lans = self.lan_of(name, routes)
+            if all(any(d.subnet_of(w) for w in wifi_lans) for d in dock_lans):
                 return name
         return None
 
     def gateway_of(self, ifname: str) -> str | None:
-        for r in self._json(["ip", "-j", "route"]):
+        for r in self._routes():
             if r.get("dev") == ifname and r.get("dst") == "default" and r.get("gateway"):
                 return str(r["gateway"])
         return None
 
-    def gateway_answers(self, ifname: str) -> bool | None:
-        """True or False, or None when there is no gateway to ask."""
+    def gateway_check(self, ifname: str) -> str:
+        """'answers', 'silent', 'no gateway' or 'ping unavailable'."""
         gw = self.gateway_of(ifname)
         if gw is None:
-            return None
+            return "no gateway"
         for _ in range(PINGS):
-            rc, _out = self.run(["ping", "-c", "1", "-W", "2", "-I", ifname, gw])
+            rc, _out = self.run([PING, "-c", "1", "-W", "2", "-I", ifname, gw])
             if rc == 0:
-                return True
-        return False
+                return "answers"
+            if rc in (126, 127):
+                return "ping unavailable"
+        return "silent"
 
-    # -- once-only state ---------------------------------------------------------
-    def _marker(self, ifname: str) -> Path:
-        return self.state_dir / f"fired-{ifname}"
+    # -- once-only state: one marker for the host --------------------------------
+    def _marker(self) -> Path:
+        return self.state_dir / MARKER
 
-    def fired(self, ifname: str) -> bool:
-        return self._marker(ifname).exists()
+    def fired(self) -> bool:
+        return self._marker().exists()
 
     def rearm(self, ifname: str) -> None:
-        self._marker(ifname).unlink(missing_ok=True)
-        self.log(f"dock-watchdog: re-armed for {ifname}")
+        self._marker().unlink(missing_ok=True)
+        self.log(f"dock-watchdog: re-armed (for {ifname})")
 
     # -- the decision ------------------------------------------------------------
     def handle(self, line: str) -> None:
@@ -153,7 +190,7 @@ class Watchdog:
         self._act(ifname, check_gateway=False, why="dry-fire (gateway check skipped)")
 
     def _act(self, ifname: str, *, check_gateway: bool, why: str) -> None:
-        if not _IFNAME.match(ifname):
+        if not valid_ifname(ifname):
             self.log(f"dock-watchdog: not acting: {ifname!r} is not an interface name")
             return
         driver = self.driver_of(ifname)
@@ -164,36 +201,40 @@ class Watchdog:
         if self.is_wireless(ifname):
             self.log(f"dock-watchdog: not acting on {ifname}: it is wireless")
             return
-        if self.fired(ifname):
+        if self.fired():
             self.log(f"dock-watchdog: not acting on {ifname}: already fired; "
                      "re-arm to act again")
             return
         if check_gateway:
-            answers = self.gateway_answers(ifname)
-            if answers:
+            verdict = self.gateway_check(ifname)
+            if verdict == "answers":
                 self.log(f"dock-watchdog: not acting on {ifname}: its gateway still "
                          "answers through it")
                 return
-        wifi = self.wifi_fallback()
+            if verdict in ("no gateway", "ping unavailable"):
+                self.log(f"dock-watchdog: not acting on {ifname}: {verdict}, so the jam "
+                         "is not confirmed")
+                return
+        wifi = self.wifi_fallback(ifname)
         if wifi is None:
             self.log(f"dock-watchdog: not acting on {ifname}: no Wi-Fi fallback (no "
-                     "wireless interface with an address and a LAN route); disconnecting "
-                     "would leave the host offline")
+                     "wireless interface with an address and a route covering the dock's "
+                     "LAN); disconnecting would leave the host offline")
             return
-        rc, out = self.run(["nmcli", "device", "disconnect", ifname])
+        rc, out = self.run([NMCLI, "device", "disconnect", ifname])
         if rc != 0:
             self.log(f"dock-watchdog: FAILED to disconnect {ifname} (nmcli exit {rc}): "
                      f"{out.strip()[:200]}")
             return
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self._marker(ifname).write_text(why + "\n", encoding="utf-8")
+        self._marker().write_text(f"{ifname}: {why}\n", encoding="utf-8")
         self.log(f"dock-watchdog: FIRED: disconnected {ifname} ({DRIVER}) after {why}; "
                  f"the LAN now falls back to {wifi}. Re-arm: dock_watchdog.py rearm {ifname}")
 
     # -- the service -------------------------------------------------------------
     def follow(self) -> int:
         self.log(f"dock-watchdog: watching the kernel log for {DRIVER} transmit timeouts")
-        proc = subprocess.Popen(["journalctl", "-k", "-f", "-n", "0", "-o", "cat"],
+        proc = subprocess.Popen([JOURNALCTL, "-k", "-f", "-n", "0", "-o", "cat"],
                                 stdout=subprocess.PIPE, text=True)
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -205,12 +246,15 @@ def main(argv: list[str]) -> int:
     wd = Watchdog(log=lambda msg: print(msg, flush=True))
     if not argv:
         return wd.follow()
+    if len(argv) == 2 and argv[0] in ("dry-fire", "rearm") and not valid_ifname(argv[1]):
+        print(f"not an interface name: {argv[1]!r}", file=sys.stderr)
+        return 2
     if len(argv) == 2 and argv[0] == "dry-fire":
         wd.dry_fire(argv[1])
-        return 0 if wd.fired(argv[1]) else 1
+        return 0 if wd.fired() else 1
     if len(argv) == 2 and argv[0] == "rearm":
         wd.rearm(argv[1])
-        rc, out = wd.run(["nmcli", "device", "connect", argv[1]])
+        rc, out = wd.run([NMCLI, "device", "connect", argv[1]])
         print(out.strip(), flush=True)
         return rc
     print(__doc__, file=sys.stderr)

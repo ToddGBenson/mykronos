@@ -15,10 +15,18 @@ SyslogIdentifier=dock-watchdog
 # re-arm it; /run is emptied at boot, so a reboot does.
 RuntimeDirectory=dock-watchdog
 RuntimeDirectoryPreserve=yes
-# It reads the kernel log and asks NetworkManager over D-Bus; nothing else.
+# It reads the kernel log, asks NetworkManager over D-Bus (as root, which
+# polkit allows with no capability) and pings through one interface
+# (`ping -I` binds to a device: CAP_NET_RAW). Nothing else.
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
 PrivateTmp=yes
 
 [Install]

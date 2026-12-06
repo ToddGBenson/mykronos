@@ -293,16 +293,21 @@ Wi-Fi. The reliable fix is an adapter with another driver; this is the stopgap.
 - It follows the kernel log. It acts only on a transmit timeout of an
   interface whose driver (read from sysfs, not from the log line) is
   `cdc_ncm` and which is not wireless.
-- It pings that interface's own gateway through it, three times, and leaves
-  an adapter that still answers.
-- It acts only when a Wi-Fi interface has an address and a LAN route of its
-  own; otherwise disconnecting would leave the host offline.
+- It pings that interface's own gateway through it, up to three times, and
+  leaves an adapter that answers any of them. If there's no gateway to ask,
+  or no `ping`, it doesn't act: an unconfirmed jam is left alone.
+- It acts only when a Wi-Fi interface has an address and a route covering
+  the dock's own LAN subnet; otherwise disconnecting would leave the host
+  offline.
 - Its one action is `nmcli device disconnect <if>`. NetworkManager then
   doesn't re-activate the device until someone reconnects it, so it doesn't
   flap.
-- It acts **once** per interface until re-armed. The state is in
-  `/run/dock-watchdog`, which survives a service restart and is cleared
-  by a reboot.
+- It acts **once** for the host, whichever adapter it was, until re-armed.
+  The state is in `/run/dock-watchdog`, which survives a service restart and
+  is cleared by a reboot. A failed disconnect leaves no state, so it may try
+  again.
+- The unit keeps only `CAP_NET_RAW` (for `ping -I`) and the address
+  families it uses, and can't change kernel tunables or modules.
 - It never touches a container, a volume or a wireless interface.
 - Every decision is logged to journald as `dock-watchdog`:
   `journalctl -t dock-watchdog`. A firing logs a line containing

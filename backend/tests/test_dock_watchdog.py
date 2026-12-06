@@ -158,7 +158,8 @@ class FakeHost:
 
 
 def _watchdog(wd, host: FakeHost, logs: list[str], **kw: Any) -> Any:
-    return wd.Watchdog(run=host.command, sysfs=host.sys, state_dir=host.state, log=logs.append, **kw)
+    return wd.Watchdog(run=host.command, sysfs=host.sys, state_dir=host.state,
+                       log=logs.append, **kw)
 
 
 # -- AC1: the action --------------------------------------------------------------
