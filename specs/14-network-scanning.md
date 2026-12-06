@@ -45,7 +45,7 @@ ingestion token granted `network` (`mykronos grant <owner/repo> network`):
 
     $env:MYKRONOS_INGESTION_TOKEN = '<token>'
     python -m mykronos.lan_scan --repo <owner/repo> --ingestion-url http://localhost:8180 `
-        --cidr 192.168.0.20/32 --authorization-reference "<who authorised this, when>"
+        --cidr 192.0.2.20/32 --authorization-reference "<who authorised this, when>"
 
 A port found on loopback or on the scanning host's own address is recorded as
 `host` vantage, not `lan` — Windows does not filter host-to-self traffic.

@@ -1483,7 +1483,7 @@ deliberately left out are listed here.
 **2026-09-14 — two, both of which had been finished for days and were still
 filed under Open.** B-054, where the image registry the deploy path pulls from
 accepted anonymous writes on port 5000: D-109's rule is in place and enabled,
-three inbound Block rules cover `192.168.0.0/24`, and the build path keeps its
+three inbound Block rules cover `192.0.2.0/24`, and the build path keeps its
 route because every Docker bridge on this host sits inside the `172.16.0.0/12`
 scope the rule relies on. Executed and verified 2026-09-11, with the caveat
 recorded there that an anonymous `curl` from this host still answers and is not
