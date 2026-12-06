@@ -18,10 +18,11 @@ remembering to add it.
 from __future__ import annotations
 
 import re
+import secrets
 import tempfile
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,9 +34,10 @@ from starlette.routing import compile_path
 from starlette.websockets import WebSocketDisconnect
 
 from mykronos.adminauth import ActorKind, Principal, Role
-from mykronos.agents import AgentCredentialError, mint_agent_credential
+from mykronos.agents import TOKEN_PREFIX, AgentCredentialError, mint_agent_credential
+from mykronos.auth import hash_token
 from mykronos.config import Settings
-from mykronos.db.models import AuditLogEntry, Delegation
+from mykronos.db.models import AgentCredential, AuditLogEntry, Delegation
 from mykronos.gate import TOKEN_HEADER, is_agent_readable, is_exempt
 from mykronos.github import FakeGitHubClient
 from mykronos.github.factory import FakeGitHubClientFactory
@@ -239,6 +241,8 @@ class TestEveryMutatingRouteIsRefused:
         only some routes fails too."""
         assert MUTATING_ROUTES
         assert "POST /api/approvals/{request_id}/decisions" in MUTATING_ROUTES
+        assert OTHER_GETS
+        assert "GET /api/agents/credentials" in OTHER_GETS
 
     @pytest.mark.parametrize("carrier", CARRIERS)
     @pytest.mark.parametrize("key", MUTATING_ROUTES)
@@ -313,6 +317,38 @@ class TestEveryOtherReadIsRefused:
         assert entry.detail["method"] == "POST"
 
 
+class TestAPathIsMatchedWhole:
+    """In Python's `re`, `$` also matches before a trailing newline, and so
+    does Starlette's router: `GET /api/approvals%0a` is served as
+    `/api/approvals`. The allow-lists match the whole path the router sees,
+    so a trailing newline is neither an agent read nor an exempt path."""
+
+    def test_the_patterns(self) -> None:
+        assert is_agent_readable("GET", "/api/approvals")
+        assert is_exempt("/healthz")
+        assert not is_agent_readable("GET", "/api/approvals\n")
+        assert not is_agent_readable("GET", "/api/agents/whoami\n")
+        assert not is_exempt("/healthz\n")
+        assert not is_exempt("/api/oracle/deploy-gate\n")
+
+    @pytest.mark.parametrize("carrier", CARRIERS)
+    def test_a_verifier_read_with_a_trailing_newline(
+        self, apps: dict[str, Any], carrier: str
+    ) -> None:
+        client, headers = _caller(apps, carrier)
+
+        response = client.get("/api/approvals%0a", headers=headers)
+
+        assert response.status_code == 403, _say(response)
+
+    def test_a_trailing_newline_is_not_exempt(self, apps: dict[str, Any]) -> None:
+        client, _ = apps["gated"]
+
+        response = client.get("/healthz%0a")
+
+        assert response.status_code == 401, _say(response)
+
+
 # --------------------------------------------------------------------------
 # 2. The agent read routes answer 200.
 # --------------------------------------------------------------------------
@@ -321,12 +357,11 @@ IMAGE = "postgres:15"
 RULE = "CVE-2026-62766"
 
 
-@pytest.fixture(scope="module")
-def estate(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, Any]]:
-    """A gated app with one of everything a read route names: a repository,
-    a finding, a risk acceptance and its approval request, a delegation."""
-    root = tmp_path_factory.mktemp("verifier-estate")
-    with TestClient(create_app(_settings(root, GATE))) as client:
+@contextmanager
+def _estate(root: Path, gate: str) -> Iterator[dict[str, Any]]:
+    """An app with one of everything a read route names: a repository, a
+    finding, a risk acceptance and its approval request, a delegation."""
+    with TestClient(create_app(_settings(root, gate))) as client:
         github = FakeGitHubClient()
         github.add_repo(REPO, files={"README.md": "# payments"})
         github.installations[INSTALLATION] = {"id": INSTALLATION, "suspended_at": None}
@@ -439,30 +474,57 @@ def estate(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, Any]]
         }
 
 
+@pytest.fixture(scope="module")
+def estates(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, dict[str, Any]]]:
+    """The estate behind a gate, and on a deployment with none."""
+    with ExitStack() as stack:
+        yield {
+            name: stack.enter_context(
+                _estate(tmp_path_factory.mktemp(f"verifier-estate-{name}"), gate)
+            )
+            for name, gate in (("gated", GATE), ("open", ""))
+        }
+
+
+@pytest.fixture(scope="module")
+def estate(estates: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    return estates["gated"]
+
+
+def _reader(
+    estates: dict[str, dict[str, Any]], carrier: str
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The estate a carrier reads, and the verifier's headers there."""
+    if carrier == "no-gate-configured":
+        return estates["open"], _bearer(estates["open"]["token"])
+    headers = _bearer(estates["gated"]["token"])
+    if carrier == "beside-the-perimeter-token":
+        headers = {TOKEN_HEADER: GATE, **headers}
+    return estates["gated"], headers
+
+
 class TestTheAgentReadRoutesAnswer:
     def test_the_read_routes_are_the_pinned_list(self) -> None:
         assert set(READABLE) == READ_ROUTES
 
-    @pytest.mark.parametrize("carrier", ["alone", "beside-the-perimeter-token"])
+    @pytest.mark.parametrize("carrier", CARRIERS)
     @pytest.mark.parametrize("key", sorted(READ_ROUTES))
-    def test_200(self, estate: dict[str, Any], key: str, carrier: str) -> None:
-        client: TestClient = estate["client"]
+    def test_200(self, estates: dict[str, dict[str, Any]], key: str, carrier: str) -> None:
+        estate, headers = _reader(estates, carrier)
         url = _url(key.split(" ", 1)[1], estate["ids"])
-        headers = _bearer(estate["token"])
-        if carrier == "beside-the-perimeter-token":
-            headers = {TOKEN_HEADER: GATE, **headers}
 
-        response = client.get(url, headers=headers)
+        response = estate["client"].get(url, headers=headers)
 
         assert response.status_code == 200, f"{url} -> {_say(response)}"
 
-    @pytest.mark.parametrize("carrier", ["alone", "beside-the-perimeter-token"])
-    def test_as_a_viewer_whatever_it_carries(self, estate: dict[str, Any], carrier: str) -> None:
-        """Served as a viewer even beside the perimeter token: raw output stays
-        withheld, and no `may_write` check in any handler can pass."""
-        headers = _bearer(estate["token"])
-        if carrier == "beside-the-perimeter-token":
-            headers = {TOKEN_HEADER: GATE, **headers}
+    @pytest.mark.parametrize("carrier", CARRIERS)
+    def test_as_a_viewer_whatever_it_carries(
+        self, estates: dict[str, dict[str, Any]], carrier: str
+    ) -> None:
+        """Served as a viewer even beside the perimeter token or with no gate:
+        raw output stays withheld, and no `may_write` check in any handler can
+        pass."""
+        estate, headers = _reader(estates, carrier)
 
         me = estate["client"].get("/api/agents/whoami", headers=headers)
 
@@ -506,32 +568,89 @@ class TestAVerifierAnAgentMintedIsNoWider:
 # --------------------------------------------------------------------------
 
 
-class TestAtMint:
-    @pytest.mark.parametrize(
-        "purpose",
-        [
-            "Verifier",
-            "VERIFIER",
-            # A zero-width space and a soft hyphen: printed, each reads as
-            # `verifier`, and without this check each would be a full agent.
-            "verifier\u200b",
-            "veri\u00adfier",
-        ],
+#: Each prints as `verifier`, or folds to it, and is not it. Written as escapes:
+#: ruff refuses literal invisible characters in source.
+LOOKALIKES = {
+    "zero-width-space": "verifier\u200b",
+    "soft-hyphen": "veri\u00adfier",
+    "variation-selector-16": "verifier\ufe0f",
+    "hangul-filler": "verifier\u3164",
+    "braille-blank": "verifier\u2800",
+    "fullwidth": "\uff56\uff45\uff52\uff49\uff46\uff49\uff45\uff52",
+    "mathematical-bold": (
+        "\U0001d42f\U0001d41e\U0001d42b\U0001d422\U0001d41f\U0001d422\U0001d41e\U0001d42b"
+    ),
+    "cyrillic-ie": "v\u0435rifi\u0435r",
+    "cyrillic-i": "ver\u0456f\u0456er",
+    "dotless-i": "ver\u0131fier",
+    "combining-acute": "ve\u0301rifier",
+    "no-break-space": "verif\u00a0ier",
+}
+
+#: Plain ASCII that is not `verifier` and names it: refused, not guessed at.
+#: Any purpose whose letters contain `verif` must be exactly `verifier`.
+ASCII_NEAR_MISSES = [
+    "Verifier",
+    "VERIFIER",
+    "verifiers",
+    "verifier-agent",
+    "verifer",
+    "veri-fier",
+    "verification-bot",
+]
+
+
+def _mint_as_operator(client: TestClient, auth: dict[str, str], purpose: str) -> Any:
+    return client.post(
+        "/api/agents/credentials",
+        json={"family": "claude-opus-5.5", "purpose": purpose},
+        headers=auth,
     )
-    def test_a_purpose_that_only_looks_like_verifier_is_refused(
+
+
+class TestAtMint:
+    """A near miss of a purpose that RESTRICTS fails open: the operator meant
+    a read-only credential and would get one that may write. So it is refused
+    at mint rather than issued and trusted."""
+
+    @pytest.mark.parametrize("purpose", [pytest.param(v, id=k) for k, v in LOOKALIKES.items()])
+    def test_a_lookalike_of_verifier_is_refused(
         self, client: TestClient, admin_auth: dict[str, str], purpose: str
     ) -> None:
-        """A near miss of a purpose that RESTRICTS fails open: the operator
-        meant a read-only credential and would get one that may write. So it
-        is refused at mint rather than issued and trusted."""
-        response = client.post(
-            "/api/agents/credentials",
-            json={"family": "claude-opus-5.5", "purpose": purpose},
-            headers=admin_auth,
-        )
+        response = _mint_as_operator(client, admin_auth, purpose)
 
         assert response.status_code == 403, _say(response)
-        assert "'verifier'" in response.json()["detail"]
+        assert "ASCII" in response.json()["detail"], _say(response)
+
+    @pytest.mark.parametrize("purpose", ASCII_NEAR_MISSES)
+    def test_an_ascii_near_miss_is_refused(
+        self, client: TestClient, admin_auth: dict[str, str], purpose: str
+    ) -> None:
+        response = _mint_as_operator(client, admin_auth, purpose)
+
+        assert response.status_code == 403, _say(response)
+        assert "'verifier'" in response.json()["detail"], _say(response)
+
+    @pytest.mark.parametrize(
+        "purpose",
+        [pytest.param("r\u00e9viseur", id="accented"), pytest.param("auth\tor", id="tab")],
+    )
+    def test_any_purpose_that_is_not_printable_ascii_is_refused(
+        self, client: TestClient, admin_auth: dict[str, str], purpose: str
+    ) -> None:
+        response = _mint_as_operator(client, admin_auth, purpose)
+
+        assert response.status_code == 403, _say(response)
+        assert "ASCII" in response.json()["detail"], _say(response)
+
+    @pytest.mark.parametrize(
+        "purpose",
+        ["author", "independent-reviewer", "security-champion", "delivery", "ux", "a b", ""],
+    )
+    def test_other_ascii_purposes_mint_as_before(
+        self, client: TestClient, admin_auth: dict[str, str], purpose: str
+    ) -> None:
+        assert _mint_as_operator(client, admin_auth, purpose).status_code == 201
 
     def test_the_exact_spelling_mints(self, client: TestClient, admin_auth: dict[str, str]) -> None:
         response = client.post(
@@ -557,3 +676,59 @@ class TestAtMint:
             mint_agent_credential(
                 client.app.state.db, minted_by=reader, family="claude", purpose="author"
             )
+
+
+def _written(client: TestClient, purpose: str) -> str:
+    """A credential row written straight to the store, past mint: one minted
+    before the mint rule, or by code that does not call it."""
+    token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    with client.app.state.db.session() as session:
+        session.add(
+            AgentCredential(
+                token_sha256=hash_token(token),
+                actor=f"agent:test:{uuid.uuid4().hex[:8]}",
+                family="claude-opus-5.5",
+                lineage=[],
+                on_behalf_of="operator",
+                purpose=purpose,
+                minted_by="operator",
+                minted_at=utcnow(),
+                expires_at=utcnow() + timedelta(hours=1),
+            )
+        )
+    return token
+
+
+class TestTheRestrictionAgreesWithMint:
+    """Whatever mint refuses because it reads as `verifier` is held to the
+    verifier's reads if it exists anyway, beside the perimeter token too."""
+
+    @pytest.mark.parametrize(
+        "purpose",
+        [
+            *(pytest.param(v, id=k) for k, v in LOOKALIKES.items()),
+            pytest.param("Verifier", id="capital"),
+            pytest.param("verifier-2", id="suffixed-digit"),
+        ],
+    )
+    def test_held_to_the_reads(self, apps: dict[str, Any], purpose: str) -> None:
+        client, _ = apps["gated"]
+        full = {TOKEN_HEADER: GATE, **_bearer(_written(client, purpose))}
+
+        me = client.get("/api/agents/whoami", headers=full)
+        write = client.post("/api/agents/credentials", headers=full, json={"family": "x"})
+
+        assert me.status_code == 200, _say(me)
+        assert me.json()["role"] == "viewer", _say(me)
+        assert write.status_code == 403, _say(write)
+        assert write.json() == {"detail": VERIFIER_REFUSED}
+
+    def test_a_purpose_that_only_contains_it_is_not(self, apps: dict[str, Any]) -> None:
+        """Mint refuses `verification-bot` now; one that exists already keeps
+        what it had, so shipping this breaks no live credential but a verifier."""
+        client, _ = apps["gated"]
+        full = {TOKEN_HEADER: GATE, **_bearer(_written(client, "verification-bot"))}
+
+        me = client.get("/api/agents/whoami", headers=full)
+
+        assert me.json()["role"] == "agent", _say(me)
