@@ -21,6 +21,7 @@ platform cannot prove which model answers when the credential is used (spec 34
 from __future__ import annotations
 
 import secrets
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -45,16 +46,45 @@ MAX_TTL_HOURS = 24 * 7
 #: of this purpose may make the GETs in `gate.AGENT_READ` and nothing else,
 #: whatever else the request carries (`gate.VerifierScope`), and is served as
 #: a viewer (`adminauth.require_principal`). Every other purpose stays free
-#: text and is a full agent, as before.
+#: text (printable ASCII, `purpose_refusal`) and is a full agent, as before.
 VERIFIER_PURPOSE = "verifier"
+
+#: The commonest non-Latin letters that print as the letters of `verifier`,
+#: after casefolding. Not complete, and it need not be: mint refuses every
+#: purpose that is not ASCII, so this only has to catch a row written before
+#: that rule, or by code that does not mint.
+_LOOKALIKES = str.maketrans(
+    {
+        "ѵ": "v",  # Cyrillic izhitsa
+        "ν": "v",  # Greek nu
+        "ʋ": "v",  # Latin v with hook
+        "е": "e",  # Cyrillic ie
+        "ҽ": "e",  # Cyrillic abkhasian che
+        "℮": "e",  # estimated sign
+        "г": "r",  # Cyrillic ghe
+        "ᴦ": "r",  # small capital gamma
+        "і": "i",  # Cyrillic byelorussian-ukrainian i
+        "ı": "i",  # Latin dotless i
+        "ι": "i",  # Greek iota
+        "ɩ": "i",  # Latin iota
+        "ӏ": "i",  # Cyrillic palochka
+        "ƒ": "f",  # Latin f with hook
+        "ꞙ": "f",  # Latin f with stroke
+    }
+)
 
 
 def purpose_key(purpose: object) -> str:
-    """A purpose as it reads: invisible characters dropped, whitespace single,
-    casefolded. `Verifier`, or `verifier` with a zero-width space in it,
-    prints as `verifier` and is not it byte for byte."""
-    kept = "".join(c for c in str(purpose or "") if c.isprintable() or c.isspace())
-    return " ".join(kept.split()).casefold()
+    """A purpose as it reads, as plain letters a-z.
+
+    Compatibility forms folded (NFKD: fullwidth, mathematical, a no-break
+    space), casefolded, the lookalikes above mapped, and everything that is
+    not a-z dropped: accents, digits, punctuation, spaces and every invisible
+    character. `Verifier`, `verifier-2`, a fullwidth `verifier` and `verifier`
+    with a zero-width space all read `verifier`.
+    """
+    folded = unicodedata.normalize("NFKD", str(purpose or "")).casefold()
+    return "".join(c for c in folded.translate(_LOOKALIKES) if "a" <= c <= "z")
 
 
 def is_verifier(provenance: dict[str, Any]) -> bool:
@@ -62,6 +92,31 @@ def is_verifier(provenance: dict[str, Any]) -> bool:
     reads, not its exact bytes: a restriction that a near miss escaped would
     fail open, so this one fails closed."""
     return purpose_key(provenance.get("purpose")) == VERIFIER_PURPOSE
+
+
+def purpose_refusal(purpose: str) -> str | None:
+    """Why mint refuses this purpose, or `None` (TheHub #62766).
+
+    A near miss of a purpose that RESTRICTS is the one mistake at mint that
+    fails open: the operator meant a read-only credential and would be handed
+    one that may write. So nothing is guessed. A purpose is printable ASCII,
+    and one whose letters contain `verif` is exactly `verifier` or refused:
+    `verifiers`, `verifier-agent` and `verification-bot` included.
+    """
+    if not (purpose.isascii() and purpose.isprintable()):
+        return (
+            f"`purpose` {ascii(purpose)} is not printable ASCII. A character outside it can "
+            f"make one purpose print as another, and a lookalike of {VERIFIER_PURPOSE!r}, "
+            "which is read-only, would be issued as an agent that may write."
+        )
+    if purpose != VERIFIER_PURPOSE and "verif" in purpose_key(purpose):
+        return (
+            f"`purpose` {purpose!r} names {VERIFIER_PURPOSE!r} without being it. A "
+            f"{VERIFIER_PURPOSE!r} credential is read-only and a near miss would be issued "
+            f"as an agent that may write: spell it exactly {VERIFIER_PURPOSE!r}, or choose "
+            "a purpose that does not contain 'verif'."
+        )
+    return None
 
 
 class AgentCredentialError(ValueError):
@@ -112,16 +167,9 @@ def mint_agent_credential(
     if not family:
         raise AgentCredentialError("`family` is required: which model the agent runs as.")
     purpose = (purpose or "").strip()
-    if purpose_key(purpose) == VERIFIER_PURPOSE and purpose != VERIFIER_PURPOSE:
-        # [TheHub #62766] A near miss of a purpose that RESTRICTS is the one
-        # mistake here that fails open: the operator meant a read-only
-        # credential and would be handed one that may write.
-        raise AgentCredentialError(
-            f"`purpose` {purpose!r} reads as {VERIFIER_PURPOSE!r} but is not spelled that "
-            f"way. A {VERIFIER_PURPOSE!r} credential is read-only and a near miss would "
-            f"be issued as an agent that may write: spell it exactly {VERIFIER_PURPOSE!r}, "
-            "or choose another purpose."
-        )
+    refusal = purpose_refusal(purpose)
+    if refusal is not None:
+        raise AgentCredentialError(refusal)
     if not 0 < ttl_hours <= MAX_TTL_HOURS:
         raise AgentCredentialError(
             f"`ttl_hours` must be between 0 and {MAX_TTL_HOURS}; an agent credential "

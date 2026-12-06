@@ -381,6 +381,8 @@ trust_boundaries:
       Since TheHub #62766 a verifier-purpose credential reads on the same
       terms and is refused every other request with a 403 wherever it goes
       (gate.VerifierScope, behind the gate, installed with or without it).
+      EXEMPT and AGENT_READ are matched whole against the path the router
+      sees, so a trailing %0a is neither exempt nor a read.
     exposure: internet
     evidence_ref: backend/mykronos/gate.py
 

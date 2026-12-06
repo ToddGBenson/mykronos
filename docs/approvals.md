@@ -173,10 +173,19 @@ host directly; through the tunnel the perimeter token is still wanted. Every
 refused request is in the audit log as `verifier.refused`, or as
 `perimeter.agent_refused` where the perimeter refused it first.
 
-A purpose that only reads as `verifier` (`Verifier`, or one with an invisible
-character in it) is refused at mint: it would otherwise be issued as an agent
-that may write. The other purposes are free text, as before. No delegation
-makes a verifier an approver: the decision route is one it is refused.
+Mint guesses nothing about a purpose, because a near miss of `verifier` would
+be issued as an agent that may write. A purpose must be printable ASCII: an
+invisible character, a fullwidth or mathematical form, or a Cyrillic or other
+lookalike letter is refused, whatever the purpose. And a purpose whose letters
+contain `verif` must be exactly `verifier`: `Verifier`, `verifiers`,
+`verifier-agent` and `verification-bot` are refused. Every other printable
+ASCII purpose is free text, as before.
+
+A credential that already exists with a purpose that reads as `verifier` once
+case, accents, compatibility forms, common lookalike letters and everything but
+the letters are set aside (`Verifier`, `verifier-2`) is held to the verifier's
+reads. No delegation makes a verifier an approver: the decision route is one
+it is refused.
 
 ## Letting an agent approve
 

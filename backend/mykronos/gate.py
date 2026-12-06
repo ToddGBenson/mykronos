@@ -121,7 +121,7 @@ EXEMPT = re.compile(
       | /api/repo-read/posture-summary
                                       # per-repo read token (api/repo_read.py)
       | /webhooks/github              # HMAC over the body
-    )$""",
+    )\Z""",
     re.VERBOSE,
 )
 
@@ -153,7 +153,7 @@ AGENT_READ = re.compile(
       | /api/dashboard/findings/[^/]+
       | /api/dashboard/repos/[^/]+/(findings|open-findings|scan-health)
       | /api/dashboard/repos/[^/]+/risk-acceptances(/[^/]+)?
-    )$""",
+    )\Z""",
     re.VERBOSE,
 )
 
@@ -198,7 +198,7 @@ def is_exempt(path: str) -> bool:
     """
     if ".." in path:
         return False
-    return EXEMPT.match(path) is not None
+    return EXEMPT.fullmatch(path) is not None
 
 
 def is_agent_readable(method: str, path: str) -> bool:
@@ -206,7 +206,18 @@ def is_agent_readable(method: str, path: str) -> bool:
     GET only (not HEAD), and never a path containing `..`, as for `is_exempt`."""
     if ".." in path:
         return False
-    return method == "GET" and AGENT_READ.match(path) is not None
+    return method == "GET" and AGENT_READ.fullmatch(path) is not None
+
+
+def route_path(connection: HTTPConnection) -> str:
+    """The path the router matches, which is the one to judge (TheHub #62766).
+
+    `scope["path"]`, percent-decoded and not cleaned up. Not `request.url.path`:
+    building the URL drops a tab, CR or LF (urllib), so `/api/approvals%0a`
+    read as `/api/approvals` here while the router, whose `$` also matches
+    before a trailing newline, served it. Both patterns above end in `\\Z`
+    and are matched whole, so such a path is neither a read nor exempt."""
+    return str(connection.scope["path"])
 
 
 def scoped_agent(request: Request) -> Principal | None:
@@ -307,7 +318,7 @@ class PerimeterGate(BaseHTTPMiddleware):
         if not self.token:
             return await call_next(request)
 
-        path = request.url.path
+        path = route_path(request)
         if is_exempt(path) or request.method == "OPTIONS":
             return await call_next(request)
 
@@ -410,7 +421,7 @@ class VerifierScope:
         elif scope["type"] == "http":
             request = Request(scope)
             verifier = verifier_credential(request)
-            path = request.url.path
+            path = route_path(request)
             if verifier is not None and not is_agent_readable(request.method, path):
                 _audit_agent(request, verifier, "verifier.refused")
                 logger.warning(
