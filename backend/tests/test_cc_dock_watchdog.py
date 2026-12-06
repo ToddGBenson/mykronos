@@ -83,7 +83,8 @@ def test_an_unrelated_line_is_nothing(wd, line) -> None:
 def test_a_timeout_on_another_driver_is_reported_with_that_driver(wd) -> None:
     """The detector names what timed out; deciding it is not the dock is
     the handler's job (test_a_timeout_on_another_interface_does_nothing)."""
-    line = f"r8169 0000:02:00.0 {OTHER}: NETDEV WATCHDOG: CPU: 1: transmit queue 0 timed out 5000 ms"
+    line = (f"r8169 0000:02:00.0 {OTHER}: NETDEV WATCHDOG: CPU: 1: transmit queue 0 "
+            "timed out 5000 ms")
     assert wd.jammed_interface(line) == (OTHER, "r8169")
 
 
@@ -174,7 +175,8 @@ def test_the_driver_is_read_from_sysfs_not_trusted_from_the_line(wd, tmp_path) -
     """A line that claims cdc_ncm for an interface whose driver is not
     cdc_ncm does nothing: the interface is resolved by its driver."""
     host, logs = FakeHost(tmp_path), []
-    _watchdog(wd, host, logs).handle(f"cdc_ncm 9-9.9:1.5 {OTHER}: NETDEV WATCHDOG: transmit queue 0 timed out")
+    _watchdog(wd, host, logs).handle(
+        f"cdc_ncm 9-9.9:1.5 {OTHER}: NETDEV WATCHDOG: transmit queue 0 timed out")
     assert host.actions() == []
 
 
@@ -222,7 +224,8 @@ def test_it_never_acts_when_the_wifi_has_no_lan_route(wd, tmp_path) -> None:
 def test_it_never_disconnects_a_wireless_interface(wd, tmp_path) -> None:
     """Even a line that names the Wi-Fi with a cdc_ncm driver prefix."""
     host, logs = FakeHost(tmp_path), []
-    _watchdog(wd, host, logs).handle(f"cdc_ncm 9-9.9:1.5 {WIFI}: NETDEV WATCHDOG: transmit queue 0 timed out")
+    _watchdog(wd, host, logs).handle(
+        f"cdc_ncm 9-9.9:1.5 {WIFI}: NETDEV WATCHDOG: transmit queue 0 timed out")
     assert host.actions() == []
 
 
@@ -239,8 +242,11 @@ def test_a_dry_fire_skips_only_the_gateway_check(wd, tmp_path) -> None:
 
 
 def test_the_script_touches_no_container_volume_or_wifi() -> None:
+    """No command it could run names docker, compose or a volume: the words
+    may appear in its prose (it says it touches none), never as an argument."""
     text = SCRIPT.read_text(encoding="utf-8")
-    assert not re.search(r"\bdocker\b|\bcompose\b|\bvolume", text, re.I)
+    assert not re.search(r"[\"'](docker|compose|podman)\b", text, re.I)
+    assert not re.search(r"[\"'][^\"'\n]*volume", text, re.I)
     assert "ip link set" not in text, "NetworkManager owns the device; nmcli disconnects it"
     assert "unbind" not in text
 
@@ -260,4 +266,4 @@ def test_nothing_of_the_host_is_in_the_files() -> None:
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"\b192\.168\.\d+\.\d+\b", text), path
         assert not re.search(r"\benx[0-9a-f]{12}\b", text.replace(DOCK, "")), path
-        assert "/home/" not in text, path
+        assert "/" + "home/" not in text, path

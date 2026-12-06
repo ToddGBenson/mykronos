@@ -274,3 +274,64 @@ inside the worker (`nsenter -t <pid> -n`, the pid from
 - `setup.ps1` now assembles `authorized_worker_keys` from every `*_key.pub`
   but the TSA host key and the session signing key, so re-running it keeps
   the Linux worker's key.
+
+## The dock watchdog (TheHub #63035)
+
+A worker host that reaches the LAN through a USB Ethernet dock (driver
+`cdc_ncm`) can lose it without the network noticing:
+- the kernel logs `NETDEV WATCHDOG: ... transmit queue 0 timed out`, and the
+  adapter passes nothing;
+- NetworkManager demotes its default route but keeps its LAN route ahead of
+  the Wi-Fi's;
+- the workers' traffic to the TSA goes into the dead adapter, they log "all
+  worker SSH gateways unreachable", and Concourse shows them stalled.
+
+`dock-watchdog/` disconnects such an adapter so the LAN falls back to the
+Wi-Fi. The reliable fix is an adapter with another driver; this is the stopgap.
+
+**What it does, and won't**
+- It follows the kernel log. It acts only on a transmit timeout of an
+  interface whose driver (read from sysfs, not from the log line) is
+  `cdc_ncm` and which is not wireless.
+- It pings that interface's own gateway through it, three times, and leaves
+  an adapter that still answers.
+- It acts only when a Wi-Fi interface has an address and a LAN route of its
+  own; otherwise disconnecting would leave the host offline.
+- Its one action is `nmcli device disconnect <if>`. NetworkManager then
+  doesn't re-activate the device until someone reconnects it, so it doesn't
+  flap.
+- It acts **once** per interface until re-armed. The state is in
+  `/run/cc-dock-watchdog`, which survives a service restart and is cleared
+  by a reboot.
+- It never touches a container, a volume or a wireless interface.
+- Every decision is logged to journald as `cc-dock-watchdog`:
+  `journalctl -t cc-dock-watchdog`. A firing logs a line containing
+  `FIRED`.
+
+**Install** (one command, as a user with sudo, from this directory):
+```bash
+sudo install -D -m 0755 dock-watchdog/cc_dock_watchdog.py /usr/local/lib/cc-dock-watchdog/cc_dock_watchdog.py && sudo install -m 0644 dock-watchdog/cc-dock-watchdog.service /etc/systemd/system/cc-dock-watchdog.service && sudo systemctl daemon-reload && sudo systemctl enable --now cc-dock-watchdog.service
+```
+Check it with `systemctl is-active cc-dock-watchdog`.
+
+**Re-arm** after a firing, once the dock works again (or after re-plugging it):
+```bash
+sudo python3 -I /usr/local/lib/cc-dock-watchdog/cc_dock_watchdog.py rearm <if>
+```
+This clears the once-only state and runs `nmcli device connect <if>`.
+
+**Rollback:**
+```bash
+sudo systemctl disable --now cc-dock-watchdog.service && nmcli device connect <if>
+```
+`nmcli device connect` brings the dock back; `ip link set <if> up` alone
+doesn't re-activate NetworkManager's connection.
+
+**Dry-fire** (to prove the path, while the Wi-Fi is up). It acts now and
+skips only the gateway check; the Wi-Fi guard and the once-only state still
+apply:
+```bash
+sudo python3 -I /usr/local/lib/cc-dock-watchdog/cc_dock_watchdog.py dry-fire <if>
+journalctl -t cc-dock-watchdog -n 5
+ip route get <tsa-address>      # must name the Wi-Fi interface
+```
