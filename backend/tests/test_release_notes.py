@@ -96,7 +96,14 @@ class TestTheGenerator:
         assert "12.50 &rarr; 11.00 (deploy gate: allow)" in page
         assert "Introduced: 0 critical, 1 high; fixed: 2 critical, 0 high" in page
         assert "Open before: 3 critical, 9 high; open after: 1 critical, 10 high" in page
-        assert f".\\deploy.ps1 -Tag {PREV}" in page
+        # #1273: a bare -Tag of an older sha refuses as a downgrade, so the note gives the
+        # two commands that work and says when to use each (TheHub #62919).
+        assert f".\\deploy.ps1 -Restore -Tag {PREV}" in page
+        assert f".\\deploy.ps1 -Tag {PREV} -AllowDowngrade" in page
+        assert "Right after this deploy" in page
+        assert "Any older sha" in page
+        assert f".\\deploy.ps1 -Tag {PREV}</code>" not in page
+        assert "add <code>-Restore</code> if the backend is down" not in page
 
     def test_open_counts_read_a_decisions_findings_terms(self) -> None:
         snapshot = json.dumps({"terms": [
