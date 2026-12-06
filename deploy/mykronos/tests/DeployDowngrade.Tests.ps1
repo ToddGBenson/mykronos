@@ -14,7 +14,11 @@
 #     running sha the test chose, and every call is logged;
 #   - backend/.env carries no token, so the ratchet is never asked over the
 #     network: a run that gets past the downgrade check stops at
-#     `risk_unasked` before anything is pulled.
+#     `risk_unasked` before anything is pulled;
+#   - [TheHub #62920] a run with -Force goes past the ratchet, takes the deploy
+#     lock (a TestDrive directory via MYKRONOS_DEPLOY_LOCK_DIR, never the
+#     host's) and meets the second check; one that passes it stops at the
+#     stub's failed `docker pull` (`pull_failed`), so nothing is ever pulled.
 # Run from the repository root:
 #   pwsh -NoProfile -c "Invoke-Pester deploy/mykronos/tests/DeployDowngrade.Tests.ps1"
 
@@ -44,9 +48,21 @@ BeforeAll {
     Invoke-FixtureGit $origin @('commit', '-q', '--allow-empty', '-m', 'c4') | Out-Null
     $script:C4 = "$(Invoke-FixtureGit $origin @('rev-parse', 'HEAD'))".Trim()
 
+    # [TheHub #62920] A commit on a line of its own, off c1: neither it nor c3
+    # contains the other (diverged). Made with commit-tree and kept by a ref,
+    # so the deploy checkout's working tree is never switched.
+    $c1Tree = "$(Invoke-FixtureGit $script:Tree @('rev-parse', "$($script:C[0])^{tree}"))".Trim()
+    $script:Side = "$(Invoke-FixtureGit $script:Tree @('commit-tree', $c1Tree, '-p', $script:C[0], '-m', 'side'))".Trim()
+    Invoke-FixtureGit $script:Tree @('update-ref', 'refs/heads/side', $script:Side) | Out-Null
+
     $deployDir = Join-Path $script:Tree 'deploy\mykronos'
     New-Item -ItemType Directory -Path $deployDir -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\deploy.ps1') -Destination (Join-Path $deployDir 'deploy.ps1')
+    # [TheHub #62920] A run that gets past the ratchet (-Force) takes the deploy
+    # lock, so the lock helper travels with the script. The lock directory is
+    # always a TestDrive one (MYKRONOS_DEPLOY_LOCK_DIR), never the host's.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\DeployLock.ps1') -Destination (Join-Path $deployDir 'DeployLock.ps1')
+    $script:LockDir = Join-Path $script:Base 'deploy.lock'
     $script:Deploy = Join-Path $deployDir 'deploy.ps1'
     $script:Ledger = Join-Path $deployDir 'deploy-risk-log.jsonl'
     New-Item -ItemType Directory -Path (Join-Path $script:Tree 'backend') -Force | Out-Null
@@ -58,7 +74,11 @@ BeforeAll {
     $script:DockerLog = Join-Path $script:Base 'docker-calls.log'
     Set-Content -LiteralPath (Join-Path $script:StubDir 'docker.ps1') -Encoding ascii -Value @'
 Add-Content -LiteralPath $env:STUB_DOCKER_LOG -Value ($args -join ' ')
+# [TheHub #62920] STUB_RUNNING_LATER models a deploy that ships while this one
+# waits: once the first `docker exec` has answered STUB_RUNNING, every later
+# read (exec and inspect) answers STUB_RUNNING_LATER.
 $running = $env:STUB_RUNNING
+if ($env:STUB_RUNNING_LATER -and (Test-Path -LiteralPath $env:STUB_SWITCH_FILE)) { $running = $env:STUB_RUNNING_LATER }
 if ($args[0] -eq 'inspect') {
     if (-not $running) { exit 1 }
     Write-Output "MYKRONOS_BUILD_SHA=$running"
@@ -67,35 +87,51 @@ if ($args[0] -eq 'inspect') {
 if ($args[0] -eq 'exec' -and $args[1] -eq 'mykronos-backend' -and $args[2] -eq 'printenv' -and $args[3] -eq 'MYKRONOS_BUILD_SHA' -and $args.Count -eq 4) {
     if (-not $running -or $env:STUB_EXEC_FAILS) { exit 1 }
     Write-Output $running
+    if ($env:STUB_RUNNING_LATER) { New-Item -ItemType File -Path $env:STUB_SWITCH_FILE -Force | Out-Null }
     exit 0
 }
 exit 1
 '@
+    $script:SwitchFile = Join-Path $script:Base 'stub-switched'
 
     function Invoke-Deploy {
         # deploy.ps1 in a child pwsh; returns its exit code, output and the
         # pre-move refusal kind it printed (or $null).
-        param([string]$Running, [string[]]$DeployArgs, [switch]$ExecFails)
-        Remove-Item -LiteralPath $script:DockerLog, $script:Ledger -Force -ErrorAction SilentlyContinue
+        #   -RunningLater  what production runs after the first exec read
+        #                  (a deploy that shipped during this one's wait)
+        #   -LedgerBlocked the ledger path is a directory: every write fails
+        param([string]$Running, [string[]]$DeployArgs, [switch]$ExecFails, [string]$RunningLater, [switch]$LedgerBlocked)
+        Remove-Item -LiteralPath $script:DockerLog, $script:SwitchFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $script:Ledger, $script:LockDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($LedgerBlocked) { New-Item -ItemType Directory -Path $script:Ledger -Force | Out-Null }
         $log = Join-Path $script:Base ("run-" + [guid]::NewGuid().ToString('N') + '.log')
-        $saved = @{ PATH = $env:PATH; R = $env:STUB_RUNNING; L = $env:STUB_DOCKER_LOG; E = $env:STUB_EXEC_FAILS }
+        $saved = @{ PATH = $env:PATH; R = $env:STUB_RUNNING; L = $env:STUB_DOCKER_LOG; E = $env:STUB_EXEC_FAILS
+            RL = $env:STUB_RUNNING_LATER; SF = $env:STUB_SWITCH_FILE; LD = $env:MYKRONOS_DEPLOY_LOCK_DIR; LT = $env:MYKRONOS_DEPLOY_LOCK_TOKEN }
         try {
             $env:PATH = "$script:StubDir;$env:PATH"
             $env:STUB_RUNNING = $Running
             $env:STUB_DOCKER_LOG = $script:DockerLog
             $env:STUB_EXEC_FAILS = $(if ($ExecFails) { '1' } else { '' })
+            $env:STUB_RUNNING_LATER = $RunningLater
+            $env:STUB_SWITCH_FILE = $script:SwitchFile
+            $env:MYKRONOS_DEPLOY_LOCK_DIR = $script:LockDir
+            $env:MYKRONOS_DEPLOY_LOCK_TOKEN = $null
             & $script:Pwsh -NoProfile -NonInteractive -File $script:Deploy @DeployArgs *> $log
             $code = $LASTEXITCODE
         } finally {
             $env:PATH = $saved.PATH; $env:STUB_RUNNING = $saved.R; $env:STUB_DOCKER_LOG = $saved.L; $env:STUB_EXEC_FAILS = $saved.E
+            $env:STUB_RUNNING_LATER = $saved.RL; $env:STUB_SWITCH_FILE = $saved.SF
+            $env:MYKRONOS_DEPLOY_LOCK_DIR = $saved.LD; $env:MYKRONOS_DEPLOY_LOCK_TOKEN = $saved.LT
         }
         $text = (Get-Content -LiteralPath $log -Raw)
         $kind = $null
         if ($text -match 'DEPLOY-PRE-MOVE-REFUSAL kind=([a-z_]+)') { $kind = $Matches[1] }
         $calls = @(if (Test-Path -LiteralPath $script:DockerLog) { Get-Content -LiteralPath $script:DockerLog })
-        $ledger = @(if (Test-Path -LiteralPath $script:Ledger) { Get-Content -LiteralPath $script:Ledger | ForEach-Object { $_ | ConvertFrom-Json } })
-        return [pscustomobject]@{ Code = $code; Text = $text; Kind = $kind; DockerCalls = $calls; Ledger = $ledger }
+        $ledger = @(if (Test-Path -LiteralPath $script:Ledger -PathType Leaf) { Get-Content -LiteralPath $script:Ledger | ForEach-Object { $_ | ConvertFrom-Json } })
+        return [pscustomobject]@{ Code = $code; Text = $text; Kind = $kind; DockerCalls = $calls; Ledger = $ledger
+            LockLeft = (Test-Path -LiteralPath $script:LockDir) }
     }
+    $script:Forced = @('-GateWaitMinutes', '0', '-Force', '-ForceReason', 'fixture: an unjudged sha forced through the ratchet')
 }
 
 AfterAll {
@@ -164,8 +200,11 @@ Describe 'deploy.ps1 does not refuse what is not a downgrade (TheHub #62904)' {
         $r.Kind | Should -Be 'risk_unasked'
         $r.Text | Should -Not -Match 'DOWNGRADE'
     }
-    It 'with no running backend to read, there is nothing to downgrade from: it says so and goes on' {
-        $r = Invoke-Deploy -Running $script:C[2] -ExecFails -DeployArgs @('-Tag', $script:C[0], '-GateWaitMinutes', '0')
+    It 'with no backend container at all (neither exec nor inspect reads a sha), there is nothing to downgrade from: it says so and goes on' {
+        # [TheHub #62920] Was -ExecFails with a running sha; a stopped backend
+        # now falls back to docker inspect (F3, below), so "nothing to read"
+        # is no container at all.
+        $r = Invoke-Deploy -Running '' -DeployArgs @('-Tag', $script:C[0], '-GateWaitMinutes', '0')
         $r.Kind | Should -Be 'risk_unasked'
         $r.Text | Should -Match 'downgrade check skipped'
     }
@@ -173,5 +212,107 @@ Describe 'deploy.ps1 does not refuse what is not a downgrade (TheHub #62904)' {
         $r = Invoke-Deploy -Running $script:C[2] -DeployArgs @('-Tag', $script:C[0], '-Restore', '-GateWaitMinutes', '0')
         $r.Kind | Should -Be 'restore_refused'
         $r.Text | Should -Not -Match 'DOWNGRADE'
+    }
+}
+
+Describe 'F2: deploy.ps1 checks for a downgrade again once it holds the deploy lock (TheHub #62920)' {
+    # The first check runs before the ratchet, whose wait can last 45 minutes.
+    # A deploy that ships in that wait (Auto Deploy) can make a forward -Tag a
+    # downgrade; -Force overrides the ratchet's baseline_disagrees, so only a
+    # second check under the lock stops it. The stub moves production from
+    # c1 to c3 right after the first read; the -Tag is c2.
+
+    It 'production moved past the -Tag during the wait: a forced sha is refused under the lock, before any pull' {
+        $r = Invoke-Deploy -Running $script:C[0] -RunningLater $script:C[2] -DeployArgs (@('-Tag', $script:C[1]) + $script:Forced)
+        $r.Code | Should -Not -Be 0
+        $r.Kind | Should -Be 'downgrade_refused'
+        $r.Text | Should -Match ('production already contains ' + $script:C[1].Substring(0, 12))
+        @($r.DockerCalls | Where-Object { $_ -match '^pull ' }).Count | Should -Be 0
+    }
+    It 'records the second refusal against the sha that runs now, and says it was made under the lock' {
+        $r = Invoke-Deploy -Running $script:C[0] -RunningLater $script:C[2] -DeployArgs (@('-Tag', $script:C[1]) + $script:Forced)
+        $line = @($r.Ledger | Where-Object { $_.event -eq 'refused' -and $_.kind -eq 'downgrade_refused' })
+        $line.Count | Should -Be 1
+        $line[0].deployed | Should -Be $script:C[2]
+        $line[0].when | Should -Be 'after_lock'
+        @($r.Ledger | Where-Object { $_.event -eq 'deploying' }).Count | Should -Be 0
+    }
+    It 'releases the lock it took when the second check refuses' {
+        $r = Invoke-Deploy -Running $script:C[0] -RunningLater $script:C[2] -DeployArgs (@('-Tag', $script:C[1]) + $script:Forced)
+        $r.Kind | Should -Be 'downgrade_refused'
+        $r.LockLeft | Should -BeFalse
+    }
+    It 'control: production did not move: the forced forward sha passes the second check and goes on to the pull' {
+        $r = Invoke-Deploy -Running $script:C[0] -DeployArgs (@('-Tag', $script:C[1]) + $script:Forced)
+        $r.Kind | Should -Be 'pull_failed'
+        $r.Text | Should -Not -CMatch 'DOWNGRADE'
+        @($r.DockerCalls | Where-Object { $_ -match '^exec ' }).Count | Should -Be 2
+    }
+    It '-AllowDowngrade still passes the second check, and records it against the sha that runs now' {
+        $r = Invoke-Deploy -Running $script:C[0] -RunningLater $script:C[2] -DeployArgs (@('-Tag', $script:C[1], '-AllowDowngrade') + $script:Forced)
+        $r.Kind | Should -Be 'pull_failed'
+        $line = @($r.Ledger | Where-Object { $_.event -eq 'downgrade_allowed' })
+        $line.Count | Should -Be 1
+        $line[0].deployed | Should -Be $script:C[2]
+        $line[0].when | Should -Be 'after_lock'
+    }
+}
+
+Describe 'F3: a stopped backend falls back to docker inspect (TheHub #62920)' {
+    It 'docker exec fails but docker inspect reads the running sha: an older -Tag is still refused' {
+        $r = Invoke-Deploy -Running $script:C[2] -ExecFails -DeployArgs @('-Tag', $script:C[0], '-GateWaitMinutes', '0')
+        $r.Code | Should -Not -Be 0
+        $r.Kind | Should -Be 'downgrade_refused'
+        $r.Text | Should -Match 'docker inspect'
+        $r.Text | Should -Not -Match 'downgrade check skipped'
+    }
+    It 'the stopped backend''s forward -Tag is not refused' {
+        $r = Invoke-Deploy -Running $script:C[0] -ExecFails -DeployArgs @('-Tag', $script:C[2], '-GateWaitMinutes', '0')
+        $r.Kind | Should -Be 'risk_unasked'
+        $r.Text | Should -Not -CMatch 'DOWNGRADE'
+        $r.Text | Should -Not -Match 'downgrade check skipped'
+    }
+}
+
+Describe 'F4: the ledger says what the check found, and an -AllowDowngrade that cannot be recorded does not happen (TheHub #62920)' {
+    It 'a downgrade_unverified refusal is recorded with state unknown, not downgrade' {
+        $r = Invoke-Deploy -Running $script:C[2] -DeployArgs @('-Tag', ('d' * 40), '-GateWaitMinutes', '0')
+        $r.Kind | Should -Be 'downgrade_unverified'
+        $line = @($r.Ledger | Where-Object { $_.kind -eq 'downgrade_unverified' })
+        $line.Count | Should -Be 1
+        $line[0].state | Should -Be 'unknown'
+    }
+    It '-AllowDowngrade whose ledger line cannot be written refuses before anything moves' {
+        $r = Invoke-Deploy -Running $script:C[2] -LedgerBlocked -DeployArgs @('-Tag', $script:C[0], '-GateWaitMinutes', '0', '-AllowDowngrade')
+        $r.Code | Should -Not -Be 0
+        $r.Kind | Should -Be 'downgrade_unrecorded'
+        $r.Text | Should -Match 'Nothing has been pulled'
+    }
+    It 'the same with an unknown -Tag: an unrecorded -AllowDowngrade is refused' {
+        $r = Invoke-Deploy -Running $script:C[2] -LedgerBlocked -DeployArgs @('-Tag', ('d' * 40), '-GateWaitMinutes', '0', '-AllowDowngrade')
+        $r.Kind | Should -Be 'downgrade_unrecorded'
+    }
+}
+
+Describe 'F5: diverged, and unknown with -AllowDowngrade (TheHub #62920)' {
+    It 'a -Tag on another line of history (diverged) is not a downgrade: it says so and goes on to the ratchet' {
+        $r = Invoke-Deploy -Running $script:C[2] -DeployArgs @('-Tag', $script:Side, '-GateWaitMinutes', '0')
+        $r.Kind | Should -Be 'risk_unasked'
+        $r.Text | Should -Match 'different lines of history'
+        $r.Text | Should -Not -CMatch 'DOWNGRADE'
+        @($r.Ledger | Where-Object { $_.kind -like 'downgrade*' -or $_.event -eq 'downgrade_allowed' }).Count | Should -Be 0
+    }
+    It 'diverged with -AllowDowngrade: there was nothing to allow, and nothing is recorded as allowed' {
+        $r = Invoke-Deploy -Running $script:C[2] -DeployArgs @('-Tag', $script:Side, '-GateWaitMinutes', '0', '-AllowDowngrade')
+        $r.Kind | Should -Be 'risk_unasked'
+        @($r.Ledger | Where-Object { $_.event -eq 'downgrade_allowed' }).Count | Should -Be 0
+    }
+    It 'an unknown -Tag with -AllowDowngrade passes to the ratchet, says it could not rule it out, and records state unknown' {
+        $r = Invoke-Deploy -Running $script:C[2] -DeployArgs @('-Tag', ('d' * 40), '-GateWaitMinutes', '0', '-AllowDowngrade')
+        $r.Kind | Should -Be 'risk_unasked'
+        $r.Text | Should -Match 'DOWNGRADE NOT RULED OUT, ALLOWED'
+        $line = @($r.Ledger | Where-Object { $_.event -eq 'downgrade_allowed' })
+        $line.Count | Should -Be 1
+        $line[0].state | Should -Be 'unknown'
     }
 }
