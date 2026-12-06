@@ -4160,10 +4160,31 @@ jobs:
                         reason="$(head -c 1000 "$MEMGUARD/reason" 2>/dev/null || true)"
                         no_verdict 137 "${reason:-INFRASTRUCTURE, NOT A VERDICT: killed: out of memory - the api-inventory backend and check exited 137, so the API was not checked.}" ;;
                       75)
-                        # The backend could not start in develop's newest built
-                        # image: develop's dependencies may be newer than it. Not
-                        # judged, as a dependency change; the output has why.
-                        echo "api-inventory not judged: the backend could not be brought up in develop's built image (exit 75; its dependencies may be newer than that image). The post-merge api-inventory job judges this." ;;
+                        # The backend died before /health or took over 180 s. Boot
+                        # develop's own tree (the gates' judge) in the same image to
+                        # tell why: if it starts, the pull request broke its backend
+                        # (pr-gates runs no app tests, so this is where it shows);
+                        # if it gives 75 too, develop is ahead of its newest built
+                        # image (build lag), which is not the pull request's to
+                        # answer. Anything else could not tell: cancelled.
+                        judge="$(cd pr/.git/judge 2>/dev/null && pwd)" || judge=""
+                        if [ -z "$judge" ] || [ ! -f "$judge/scripts/ci/api-inventory-ephemeral.sh" ]; then
+                          no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the backend did not start (exit 75) and there is no develop tree to compare with, so the API was not checked."
+                        fi
+                        echo "The backend did not start (exit 75); booting develop's own tree in the same image to tell why."
+                        MEMORY_GUARD_DIR="$MEMGUARD" MEMORY_GUARD_LABEL="develop's backend, for comparison" \
+                          python -c "$MEMORY_GUARD" bash "$judge/scripts/ci/api-inventory-ephemeral.sh" "$judge" < /dev/null 2>&1
+                        jrc=$?
+                        case "$jrc" in
+                          0|1)
+                            echo "::error::The pull request's backend does not start: it exited 75 before /health, where develop's"
+                            echo "          own tree starts in the same image. The lines above have its output."
+                            exit 1 ;;
+                          75)
+                            echo "api-inventory not judged: neither this pull request's backend nor develop's starts in develop's newest built image (exit 75 both): develop is ahead of that image. The post-merge api-inventory job judges this." ;;
+                          *)
+                            no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the backend did not start (exit 75), and develop's tree, booted to compare, exited ${jrc}, so the cause is unknown and the API was not checked." ;;
+                        esac ;;
                       *)
                         no_verdict "$rc" "NO VERDICT: api-inventory-ephemeral.sh exited ${rc} without checking the API (2 is a refusal: see the task's output)." ;;
                     esac
