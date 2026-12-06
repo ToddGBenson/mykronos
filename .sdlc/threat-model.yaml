@@ -19,6 +19,11 @@
 # so `localhost:5000/mykronos-backend` is the image `mykronos-backend`),
 # `addresses` and `hostnames` for network and DAST.
 #
+# `hub-lan` in an address selector is the hub host's LAN address. This
+# repository is public, so the address itself is not written here: the sync
+# swaps `hub-lan` for the platform's MYKRONOS_HUB_LAN_ADDRESS (TheHub #63037).
+# Unset, the selector stays `hub-lan:<port>` and matches nothing.
+#
 # Re-confirming a control is editing its `reviewed_at`.
 
 version: 1
@@ -220,7 +225,7 @@ entry_points:
         - localhost:5000/mykronos-backend
       addresses:
         - 127.0.0.1:8100
-        - 192.168.0.14:8100
+        - hub-lan:8100
       hostnames:
         - mykronos.toddbenson.net
 
@@ -280,14 +285,14 @@ entry_points:
         - registry
       addresses:
         - 127.0.0.1:5000
-        - 192.168.0.14:5000
+        - hub-lan:5000
 
   - id: minio-api
     name: MinIO S3 API (tcp/9000) and console (127.0.0.1:9001)
     description: >-
       S3 API observed bound 0.0.0.0/[::]:9000 on 2026-10-17, with LAN access
       blocked by 'Mykronos app ports - deny the LAN' (port 9000), and forwarded
-      by netsh portproxy 127.0.0.1:9000 -> 172.20.112.1:9000. Console on
+      by a netsh portproxy from loopback into the WSL virtual NIC. Console on
       127.0.0.1:9001. Compose on main declares both on 127.0.0.1. Exposure kept
       `internal` because only the firewall rule keeps the LAN out of what is
       running.
@@ -296,7 +301,7 @@ entry_points:
     selectors:
       addresses:
         - 127.0.0.1:9000
-        - 192.168.0.14:9000
+        - hub-lan:9000
         - 127.0.0.1:9001
 
   - id: concourse

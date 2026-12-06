@@ -7,10 +7,11 @@ drift between spec and behaviour is visible in one file.
 
 from __future__ import annotations
 
+import ipaddress
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -864,6 +865,25 @@ class Settings(BaseSettings):
         default="main",
         description="Concourse team whose pipelines cover these repositories.",
     )
+
+    hub_lan_address: str = Field(
+        default="",
+        description=(
+            "The hub host's address on its LAN (TheHub #63037). A repository's "
+            "`.sdlc/threat-model.yaml` writes `hub-lan:<port>` in an address "
+            "selector instead of the address, because the repository can be "
+            "public; the threat-model sync stores this value in its place. "
+            "Empty leaves `hub-lan` unresolved, so those selectors match nothing."
+        ),
+    )
+
+    @field_validator("hub_lan_address")
+    @classmethod
+    def _hub_lan_address_is_an_ip(cls, value: str) -> str:
+        value = value.strip()
+        if value:
+            ipaddress.ip_address(value)  # ValueError names the bad value
+        return value
 
     timeout_audit_interval_seconds: int = Field(
         default=86_400,

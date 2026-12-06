@@ -40,7 +40,7 @@ services:
       # dial Docker Desktop's host gateway by IP, 192.168.65.254, which lands
       # on this machine's loopback. Measured 2026-10-18: a 127.0.0.1 publish
       # answers there and refuses on the LAN address. Nothing on the LAN
-      # reached this anyway: the host firewall has denied 192.168.0.0/24 on
+      # reached this anyway: the host firewall has denied 192.0.2.0/24 on
       # this port since F-15.
       - "${MYKRONOS_BIND:-127.0.0.1}:8100:8100"
     environment:
@@ -95,6 +95,9 @@ services:
       # browser, which is the sort of thing that looks fine until somebody
       # clicks it.
       MYKRONOS_CONCOURSE_URL: ${MYKRONOS_CONCOURSE_URL:-http://concourse:8080}
+      # The hub host's LAN address, for `hub-lan` in threat-model address
+      # selectors (TheHub #63037). Private: set in backend/.env, never here.
+      MYKRONOS_HUB_LAN_ADDRESS: ${MYKRONOS_HUB_LAN_ADDRESS:-}
       # Read-only and unauthenticated: /v1/sys/health needs no token and says
       # whether Vault is sealed. Defaulted rather than left to .env because an
       # unset value silently disables the one check that notices a sealed
