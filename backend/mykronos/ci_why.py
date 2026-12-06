@@ -81,6 +81,30 @@ GITHUB_DEADLINE = 8.0
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
+#: A JSON Web Token: `eyJ`, then three dot-separated base64url segments. The
+#: first form began a match at every `eyJ` and read each one's segment to the
+#: end of the run, then backtracked through it: `eyJ` x 21845 (64 KB, the
+#: largest GitHub annotation text) took 2.5 s inside `clean`, which the event
+#: loop waits for, because the engine holds the GIL for a whole match.
+#:
+#: The match is anchored at the start of a run of segment characters
+#: (`(?<![A-Za-z0-9_\-])`), skips to the first `eyJ` of that run, and takes
+#: each segment possessively. Two facts make that lose no match. A segment
+#: never holds a dot, so once it has taken the whole run nothing a shorter
+#: segment could match would be followed by the dot. And a later `eyJ` in the
+#: same run has a segment that is a suffix of the first one's with the same
+#: tail, so it cannot match when the first one does not, and when the first
+#: one does the match is the one the unanchored pattern found. So no character
+#: of a run is read more than twice, however many `eyJ` it holds: the skip
+#: reads up to the first `eyJ`, the segment reads from there, and every other
+#: position in the run fails the lookbehind at once. What precedes the first
+#: `eyJ` in the run is kept, as it was. The test file holds the earlier
+#: pattern and compares the two.
+_JWT = re.compile(
+    r"(?<![A-Za-z0-9_\-])(?P<keep>(?:(?!eyJ)[A-Za-z0-9_\-])*+)"
+    r"eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]{8,}+"
+)
+
 #: Shapes a credential takes in this estate's output. Masked, not dropped, so
 #: a reader sees that something was there.
 #:
@@ -89,7 +113,11 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 #: character, so `x_ghp_...` or `id7ghp_...` was not a boundary and the token
 #: was shown. Each prefix is distinctive enough to mask wherever it appears;
 #: the cost is that a longer word that happens to contain one is masked too,
-#: the safe direction for a mask.
+#: the safe direction for a mask. (Not narrowed to `(?<![a-z])` for `ghs_`,
+#: which would stop `weighs_...` being masked: that lookbehind would also let
+#: `xghp_<token>` through, and a missed token costs more than a masked word.)
+#:
+#: The JWT shape is `_JWT`, above.
 #:
 #: The last shape, a secret-looking name followed by `=` or `:` and a value,
 #: is written so that no input makes it backtrack through a long word. Its
@@ -113,7 +141,7 @@ _SECRET_SHAPES = (
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"AKIA[0-9A-Z]{16}\b"),
     re.compile(r"xox[abprs]-[A-Za-z0-9\-]{8,}"),
-    re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
+    _JWT,
     re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}"),
     re.compile(r"(?i)://[^/\s:@]+:[^/\s@]+@"),
     re.compile(
@@ -130,6 +158,8 @@ _RUNNER_EXIT = re.compile(r"^Process completed with exit code \d+\.?$", re.IGNOR
 
 
 def _mask(match: re.Match[str]) -> str:
+    if "keep" in match.re.groupindex:
+        return f"{match.group('keep')}[redacted]"
     if match.re.groups >= 3:
         return f"{match.group(1)}{match.group(2)}[redacted]"
     if match.re.groups == 1:
@@ -147,9 +177,12 @@ def mask_credentials(text: str) -> str:
     characters and adds `[redacted]`, ` `, `://` and `@`, so it never adds a
     control character or a backtick.
 
-    Linear in the length of `text` (TheHub #62782): it is called on the event
-    loop with text a pull request wrote, and a regex match cannot be
-    interrupted, so no input may make a shape backtrack. See `_SECRET_SHAPES`.
+    Linear in the length of `text` (TheHub #62782, #62924): it is called on the
+    event loop with text a pull request wrote, and a regex match cannot be
+    interrupted, so no input may make a shape backtrack or restart at every
+    repeat in a run. `SCALING_INPUTS` in `tests/test_ci_why.py` holds hostile
+    inputs for the shapes that could do either, and the test beside it fails
+    when four times the text costs more than eight times as long. See `_SECRET_SHAPES`.
     """
     for shape in _SECRET_SHAPES:
         text = shape.sub(_mask, text)

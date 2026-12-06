@@ -198,12 +198,19 @@ SCALING_INPUTS: dict[str, Callable[[int], str]] = {
     "url credentials": lambda n: _repeat("://a:b", n),
     "github prefix": lambda n: _repeat("ghp_", n),
     "jwt prefix": lambda n: _repeat("eyJaaaaaaaa.", n),
+    # TheHub #62924: every eyJ in a run was a start that scanned to the run's end.
+    "eyJ repeated": lambda n: _repeat("eyJ", n),
+    "eyJ- repeated": lambda n: _repeat("eyJ-", n),
+    "eyJ_ repeated": lambda n: _repeat("eyJ_", n),
+    "eyJ then dots": lambda n: _repeat("eyJaaaaaaaa.eyJaaaaaaaa..", n),
+    "eyJ one dot": lambda n: "eyJ" * (n // 6) + "." + "eyJ" * (n // 6),
 }
 
 
 class TestMaskingIsLinear:
-    """TheHub #62782 N1: `mask_credentials` ran on the event loop and the
-    key-value shape was quadratic in a word that repeats a keyword.
+    """TheHub #62782 N1, and #62924 for the JWT shape: `mask_credentials` ran on
+    the event loop and the key-value shape was quadratic in a word that repeats
+    a keyword, the JWT shape in a run that repeats `eyJ`.
 
     Moving it to a thread would not have helped: the regex engine holds the
     GIL for the whole of a match, so the loop is stalled for as long as the
@@ -725,3 +732,115 @@ class TestTheEndpoint:
             "note": None,
             "unavailable": None,
         }
+
+
+class TestAHostileJwtRunIsMaskedInMilliseconds:
+    """TheHub #62924: `clean` runs on the event loop over up to 64 KB of GitHub
+    annotation text. `eyJ` x 21845 took 2.5 s through the JWT shape, which
+    began at every `eyJ` of a run and read to the run's end. The bound is
+    coarse (a tenth of the old cost) so it holds on a slow runner; the growth
+    test above is the one that pins linearity."""
+
+    @pytest.mark.parametrize("unit", ["eyJ", "eyJ-", "eyJ_"])
+    def test_64_kb_of_it_through_clean(self, unit: str) -> None:
+        text = _repeat(unit, 64 * 1024)
+
+        elapsed = _best_of(clean, text, rounds=3, calls=1)
+
+        assert elapsed < 0.25, f"{unit!r} x 64 KB took {elapsed * 1000:.0f} ms"
+
+
+#: The JWT shape as it was before #62924, kept as the reference the rewrite
+#: must agree with: what it masks is not changed, only how long it takes.
+_OLD_JWT = re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")
+
+
+_B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+
+
+def _b64url(rng: random.Random, n: int) -> str:
+    return "".join(rng.choice(_B64URL) for _ in range(n))
+
+
+def _a_jwt(rng: random.Random) -> str:
+    header = "eyJ" + _b64url(rng, rng.randint(5, 30))
+    if rng.random() < 0.8:
+        payload = "eyJ" + _b64url(rng, rng.randint(5, 60))
+    else:
+        payload = _b64url(rng, rng.randint(8, 60))
+    return f"{header}.{payload}.{_b64url(rng, rng.randint(8, 80))}"
+
+
+#: Words and punctuation a JWT is found among: glued to a word, after `=`,
+#: `:`, `/`, `?`, `#`, `&`, `;`, in a URL, a header, a cookie, a quoted value,
+#: next to another JWT, and next to fragments that nearly are one.
+_AROUND = [
+    "", " ", "  ", "x", "x_", "id7", "a.b_", "tests/test_a.py::test_one[", "]", "\n", "\t",
+    "https://api.example.test/v1/x?access=", "&sig=", "#frag=", "/path/", "Cookie: s=", ";",
+    "Authorization: ", "'", '"', "(", ")", ",", ".", "-", "_", "=", ":", "eyJ", "eyJ-", "eyJ.",
+    "eyJabc", "eyJabcdefgh.", "eyJabcdefgh.abcdefgh", ".abcdefgh.", "weighs ", "é", "中",
+]
+
+
+class TestTheJwtMaskIsUnchanged:
+    @staticmethod
+    def _old(text: str) -> str:
+        return _OLD_JWT.sub(ci_why._mask, text)
+
+    @staticmethod
+    def _new(text: str) -> str:
+        return ci_why._JWT.sub(ci_why._mask, text)
+
+    @pytest.mark.parametrize("seed", range(8))
+    def test_it_masks_what_the_old_pattern_masked_in_jwt_bearing_text(self, seed: int) -> None:
+        rng = random.Random(seed)
+        for _ in range(1500):
+            parts: list[str] = []
+            for _ in range(rng.randint(1, 5)):
+                parts.append(rng.choice(_AROUND))
+                parts.append(_a_jwt(rng) if rng.random() < 0.7 else rng.choice(_AROUND))
+            text = "".join(parts)
+
+            assert self._new(text) == self._old(text), repr(text)
+
+    @pytest.mark.parametrize("seed", range(4))
+    def test_it_masks_what_the_old_pattern_masked_in_near_misses(self, seed: int) -> None:
+        rng = random.Random(100 + seed)
+        for _ in range(3000):
+            pieces = _AROUND + ["eyJ", "eyJ", "."]
+            text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 16)))
+
+            assert self._new(text) == self._old(text), repr(text)
+
+    @pytest.mark.parametrize(
+        "glue", ["", "x", "x_", "7", "_", "-", "_x_", "a.b_", "weighs", "eyJ", "eyJ-"]
+    )
+    @pytest.mark.parametrize("tail", ["", " end", "]", "&x=1", "/more", ".", ".zzzzzzzz"])
+    def test_a_real_shaped_jwt_is_masked_wherever_it_sits(self, glue: str, tail: str) -> None:
+        jwt = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        )
+        for text in (
+            f"{glue}{jwt}{tail}",
+            f"https://x.test/cb?token={glue}{jwt}{tail}",
+            f"see {glue}{jwt}{tail}",
+        ):
+            assert jwt not in mask_credentials(text), text
+            assert mask_credentials(text) == self._old_all(text), text
+            assert "[redacted]" in mask_credentials(text)
+
+    @staticmethod
+    def _old_all(text: str) -> str:
+        """`mask_credentials` with the old JWT shape swapped in."""
+        shapes = tuple(_OLD_JWT if s is ci_why._JWT else s for s in ci_why._SECRET_SHAPES)
+        for shape in shapes:
+            text = shape.sub(ci_why._mask, text)
+        return text
+
+    def test_a_jwt_after_another_jwt_prefix_in_the_same_word_is_still_masked(self) -> None:
+        jwt = "eyJ" + "a" * 10 + "." + "b" * 10 + "." + "c" * 10
+
+        assert mask_credentials("eyJeyJ" + jwt) == "[redacted]"
+        assert mask_credentials("x" * 5000 + jwt) == "x" * 5000 + "[redacted]"
