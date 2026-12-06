@@ -10,6 +10,10 @@ degrades to "reason unavailable" instead of failing the page.
 from __future__ import annotations
 
 import json
+import random
+import re
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -25,6 +29,7 @@ from mykronos.ci_why import (
     clean,
     explain_failures,
     github_why,
+    mask_credentials,
     step_names,
     why_from_events,
     why_from_run,
@@ -111,6 +116,167 @@ class TestCleaning:
 
     def test_it_is_bounded(self) -> None:
         assert len(clean("x" * 5000)) <= ci_why.MAX_MESSAGE_LENGTH
+
+
+#: Synthetic credentials, built from parts so no literal looks like a live key.
+GLUEABLE = [
+    pytest.param("ghp_" + "A" * 36, id="github token"),
+    pytest.param("github_pat_" + "B" * 30, id="github fine-grained token"),
+    pytest.param("mka_" + "c" * 20, id="mykronos token"),
+    pytest.param("hvs." + "D" * 24, id="vault token"),
+    pytest.param("sk-ant-" + "e" * 24, id="anthropic key"),
+    pytest.param("AKIA" + "F" * 16, id="aws access key id"),
+    pytest.param("xoxb-" + "g" * 20, id="slack token"),
+    pytest.param("eyJ" + "h" * 10 + "." + "i" * 10 + "." + "j" * 10, id="jwt"),
+]
+
+
+class TestACredentialGluedToAWordIsStillMasked:
+    """TheHub #62782 N6: the credential shapes began with `\\b`, which holds
+    only between a word character and a non-word one. `x_ghp_...` has an
+    underscore, a word character, in front, so it was not a boundary and the
+    token was shown. `ci_why.clean` shares the shapes, so it had the same hole."""
+
+    @pytest.mark.parametrize("glue", ["x_", "x", "7", "_", "_x_", "a.b_"])
+    @pytest.mark.parametrize("secret", GLUEABLE)
+    def test_a_credential_after_a_word_character_is_masked(self, glue: str, secret: str) -> None:
+        text = f"tests/test_a.py::test_one[{glue}{secret}]"
+
+        masked = mask_credentials(text)
+
+        assert secret not in masked
+        assert "[redacted]" in masked
+
+    @pytest.mark.parametrize("secret", GLUEABLE)
+    def test_clean_masks_it_too(self, secret: str) -> None:
+        assert secret not in clean(f"upload refused for x_{secret} today")
+
+    @pytest.mark.parametrize("secret", GLUEABLE)
+    def test_one_after_a_space_is_masked_as_before(self, secret: str) -> None:
+        assert mask_credentials(f"refused for {secret} today") == "refused for [redacted] today"
+
+    def test_the_text_around_a_glued_credential_is_kept(self) -> None:
+        assert mask_credentials("id x_ghp_" + "A" * 20 + " end") == "id x_[redacted] end"
+
+
+def _best_of(fn: Callable[[str], str], text: str, *, rounds: int = 5, calls: int = 4) -> float:
+    """The fastest of `rounds` timings of `calls` calls: the one least disturbed
+    by whatever else the machine was doing."""
+    best = float("inf")
+    for _ in range(rounds):
+        start = time.perf_counter()
+        for _ in range(calls):
+            fn(text)
+        best = min(best, (time.perf_counter() - start) / calls)
+    return best
+
+
+def _repeat(unit: str, size: int) -> str:
+    return (unit * (size // len(unit) + 1))[:size]
+
+
+#: One input shape per credential shape, and the hostile layouts of the
+#: key-value shape, each built to size. `token` x 819 is 4095 bytes, the
+#: largest `detail` the check-run schema accepts, and cost about 74 ms in the
+#: review of #1263 against about 1 ms for an ordinary test id.
+SCALING_INPUTS: dict[str, Callable[[int], str]] = {
+    "token repeated": lambda n: _repeat("token", n),
+    "api_key repeated": lambda n: _repeat("api_key", n),
+    "apikey repeated": lambda n: _repeat("apikey", n),
+    "x_token repeated": lambda n: _repeat("x_token", n),
+    "Secret_Password repeated": lambda n: _repeat("Secret_Password_", n),
+    "api-key repeated": lambda n: _repeat("api-key", n),
+    "token= repeated": lambda n: _repeat("token=", n),
+    "token: repeated": lambda n: _repeat("token: ", n),
+    "quoted values": lambda n: _repeat('token="a" ', n),
+    "unterminated quotes": lambda n: _repeat('token="', n),
+    "a= repeated": lambda n: _repeat("a=", n),
+    "blanks then key": lambda n: " " * (n - 5) + "token",
+    "key then blanks": lambda n: "token" + " " * (n - 5),
+    "key= then blanks": lambda n: "token=" + " " * (n - 6),
+    "bearer repeated": lambda n: _repeat("Bearer ", n),
+    "url credentials": lambda n: _repeat("://a:b", n),
+    "github prefix": lambda n: _repeat("ghp_", n),
+    "jwt prefix": lambda n: _repeat("eyJaaaaaaaa.", n),
+}
+
+
+class TestMaskingIsLinear:
+    """TheHub #62782 N1: `mask_credentials` ran on the event loop and the
+    key-value shape was quadratic in a word that repeats a keyword.
+
+    Moving it to a thread would not have helped: the regex engine holds the
+    GIL for the whole of a match, so the loop is stalled for as long as the
+    match runs, in a thread or not. The cost has to come out of the pattern.
+
+    The test is about growth, not about a speed, so it holds on a slow runner:
+    the same input at a quarter of the size. Linear work takes about 4 times
+    as long on four times the text and quadratic takes about 16, and the bound
+    sits between at 8. Each side is the best of several rounds.
+    """
+
+    SMALL = 1023
+    LARGE = 4095
+
+    @pytest.mark.parametrize("name", list(SCALING_INPUTS))
+    def test_four_times_the_text_costs_about_four_times_as_long(self, name: str) -> None:
+        build = SCALING_INPUTS[name]
+
+        small = _best_of(mask_credentials, build(self.SMALL))
+        large = _best_of(mask_credentials, build(self.LARGE))
+
+        assert large / small < 8, (
+            f"{name}: {self.LARGE} bytes took {large * 1000:.2f} ms against "
+            f"{small * 1000:.2f} ms for {self.SMALL}, {large / small:.1f} times as long"
+        )
+
+
+#: The key-value pattern as it was before #62782, kept here as the reference
+#: the rewrite must agree with: what it masks is not changed, only how long
+#: it takes.
+_OLD_KEY_VALUE = re.compile(
+    r"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key)[A-Za-z0-9_]*)"
+    r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
+)
+
+#: Pieces that build identifiers, separators and values for the comparison.
+#: None can form another credential shape (no `ghp_`, `://`, `bearer`), so
+#: the key-value pattern alone decides what is masked.
+_FRAGMENTS = [
+    "token", "secret", "password", "passwd", "api", "key", "api_key", "apikey", "api-key",
+    "TOKEN", "Api-Key", "x", "ab", "9", "_", "-", ".", "=", ":", " ", "  ", "\t", "\n",
+    '"', "'", "é", "中", "/", "[", "]", "v", "tokenx", "xtoken",
+]
+
+
+class TestTheKeyValueMaskIsUnchanged:
+    @pytest.mark.parametrize("seed", range(8))
+    def test_it_masks_what_the_old_pattern_masked(self, seed: int) -> None:
+        rng = random.Random(seed)
+        for _ in range(1500):
+            text = "".join(rng.choice(_FRAGMENTS) for _ in range(rng.randint(1, 14)))
+
+            want = _OLD_KEY_VALUE.sub(ci_why._mask, text)
+
+            assert mask_credentials(text) == want, repr(text)
+
+    @pytest.mark.parametrize(
+        ("text", "want"),
+        [
+            ("HUB_TOKEN=s3cr3t rest", "HUB_TOKEN=[redacted] rest"),
+            ("my-api-key: abc def", "my-api-key: [redacted] def"),
+            ("x-API_KEY = 'quoted value' z", "x-API_KEY = [redacted] z"),
+            ('password="two words" z', "password=[redacted] z"),
+            ("passwd:x", "passwd:[redacted]"),
+            ("foo=token=y", "foo=token=[redacted]"),
+            ("a-b-token=v", "a-b-token=[redacted]"),
+            ("tokenization is fine", "tokenization is fine"),
+            ("token", "token"),
+            ("é_token=v", "é_token=v"),
+        ],
+    )
+    def test_cases_worth_naming(self, text: str, want: str) -> None:
+        assert mask_credentials(text) == want
 
 
 class TestConcourseEvents:
