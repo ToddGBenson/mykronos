@@ -18,6 +18,16 @@
 # pipeline pins; gate-smoke compares develop's file with it every night),
 # pip-freeze.txt (what TheHub's floors resolved to) and pwsh-version.txt.
 #
+# Not reproducible, by design: the base image (by digest) and pwsh (by
+# version and sha256) are pinned; apt and pip are not. apt upgrades and
+# installs whatever Debian serves that day (APT_REFRESH only names the
+# refresh), TheHub's requirements.txt is floors, so pip takes the newest
+# each allows, and test-constraints.txt pins exact versions without hashes.
+# Two builds from the same commits can differ. What makes the image
+# immutable is the digest pin alone: Concourse and the compose entry take
+# it by digest, never by tag. So a rebuild is a new image to review: read
+# its pip-freeze.txt before pinning it (a bad resolve has shipped before).
+#
 # checkov:skip=CKV_DOCKER_2: No HEALTHCHECK: a task image, never a service.
 # checkov:skip=CKV_DOCKER_3: Concourse tasks run as root in their container; the run drops to uid 65534 for the tests (62722) and to postgres for the database.
 ARG BASE_IMAGE=python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f

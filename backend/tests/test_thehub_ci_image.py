@@ -4,16 +4,22 @@ A pull request's unit run (62722, not built here) needs TheHub's whole
 dependency set, Postgres with pgvector, node and git. Installing them per run
 is ~200 s of every unit build on develop (62416). PR A bakes them once:
 
-  AC1  `deploy/images/thehub-ci/Dockerfile`, built by Delivery from a TheHub
-       checkout's backend/ and pushed to the local registry; the pipeline
-       pins tag, digest AND the sha256 of the requirements.txt it was built
-       from, in one anchor (`thehub_ci`), and the compose entry names the same
-       reference. The image never floats: a refresh is a pin-only commit.
+  AC1  `deploy/images/thehub-ci/Dockerfile`, built by Delivery with build.sh
+       from TheHub develop's requirements.txt blob and pushed to the local
+       registry; the pipeline pins tag, digest AND the sha256 of the
+       requirements.txt it was built from, in one anchor (`thehub_ci`), and
+       the compose entry names the same reference. The image never floats:
+       a refresh is a pin-only commit.
   drift  "built when requirements change" under that pin: every night
        gate-smoke compares develop's requirements.txt with the pinned hash,
        and a mismatch reaches the Hub as a failed `thehub_ci_drift` stage
        (one CI incident per drift, keyed by the new hash), never as a red
        gate-smoke.
+  AC2  (the shape half, extended 2026-12-06) a task that runs TheHub's unit
+       tier for a pull request names thehub-ci by the anchor's digest, and
+       every step of the TheHub pipeline can be placed on a worker
+       deploy/concourse plans. No pull request runs the unit tier yet; the
+       checks are proven on built examples and hold whatever adds one.
 
 The environment matches develop's `unit` lane (same base as TheHub's
 backend/Dockerfile, Debian's postgresql + pgvector, nodejs, git,
@@ -26,6 +32,7 @@ working tree (test_thehub_ci_build_script.py).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.server
 import json
@@ -220,6 +227,189 @@ def test_the_containers_lane_scores_it_as_a_tool(tmp_path: Path) -> None:
     assert estate_images.annotate_reports(derivation, tmp_path)["tool_reports"] == 1
     run = json.loads(report.read_text())["runs"][0]
     assert run["properties"]["mykronosRole"] == "tool"
+
+
+# -- AC2: a pull request's unit tier runs thehub-ci by digest, on a planned worker
+
+
+# The jobs that judge a TheHub pull request: pr-gates, and gate-smoke, which
+# runs pr-gates' steps (the `pr_gates_task` anchor) every night on a fixed head.
+PR_JOBS = ("pr-gates", "gate-smoke")
+# TheHub's unit tier: `tests/unit` itself, as an argument or a value, not a
+# path below it (pr-gates' `gates` runs one SBOM test in tests/unit/scripts).
+UNIT_TIER = re.compile(r"(?<![\w/.-])tests/unit/?(?![\w/.-])")
+LINUX_WORKER = ROOT / "deploy" / "concourse" / "linux-worker"
+HOOKS = ("on_success", "on_failure", "on_error", "on_abort", "ensure")
+
+
+def _steps(node: Any) -> Iterator[dict[str, Any]]:
+    """Every get, put and task of a plan, hooks included: tags place a hook too."""
+    if isinstance(node, list):
+        for item in node:
+            yield from _steps(item)
+        return
+    if not isinstance(node, dict):
+        return
+    if any(key in node for key in ("task", "get", "put")):
+        yield node
+    for key in ("do", "in_parallel", "aggregate"):
+        inner = node.get(key)
+        yield from _steps(inner.get("steps") if isinstance(inner, dict) else inner)
+    for key in ("try", *HOOKS):
+        if key in node:
+            yield from _steps(node[key])
+
+
+def _run_text(task: dict[str, Any]) -> str:
+    run = (task.get("config") or {}).get("run") or {}
+    return "\n".join([str(run.get("path", "")), *(str(a) for a in run.get("args") or [])])
+
+
+def _is_unit_task(task: dict[str, Any]) -> bool:
+    return bool(UNIT_TIER.search(_run_text(task))) or bool(
+        re.search(r"(^|-)unit(-|$)", str(task["task"])))
+
+
+def _pr_unit_tasks(doc: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    return [(job["name"], step) for job in doc["jobs"] if job["name"] in PR_JOBS
+            for step in _steps(job.get("plan")) if "task" in step and _is_unit_task(step)]
+
+
+def _planned_workers() -> set[frozenset[str]]:
+    """The tag set of each worker deploy/concourse defines: this host's
+    compose workers, and the linux-worker compose's default tags plus each
+    WORKER_TAGS its .env.example names (linux-3's `linux,small`)."""
+    planned: set[frozenset[str]] = set()
+    for svc in yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"].values():
+        if svc.get("command") == "worker":
+            tag = str((svc.get("environment") or {}).get("CONCOURSE_TAG") or "")
+            planned.add(frozenset(t.strip() for t in tag.split(",") if t.strip()))
+    linux = yaml.safe_load((LINUX_WORKER / "docker-compose.yml").read_text(encoding="utf-8"))
+    tag = str(linux["x-worker-env"]["CONCOURSE_TAG"])
+    default = re.fullmatch(r"\$\{WORKER_TAGS:-([\w,-]+)\}", tag)
+    assert default, tag
+    env_example = (LINUX_WORKER / ".env.example").read_text(encoding="utf-8")
+    for value in (default.group(1), *re.findall(r"WORKER_TAGS=([\w,-]+)", env_example)):
+        planned.add(frozenset(value.split(",")))
+    return planned
+
+
+def _placeable(tags: Any, planned: set[frozenset[str]]) -> bool:
+    """Concourse runs a tagged step on a worker carrying ALL its tags, and an
+    untagged step only on an untagged worker."""
+    want = frozenset(tags or ())
+    return any(want <= worker if want else not worker for worker in planned)
+
+
+def _unit_task_faults(task: dict[str, Any], pin: dict[str, str],
+                      planned: set[frozenset[str]]) -> list[str]:
+    name = task["task"]
+    faults = [f"{name}: its image comes from `{key}:`, not the thehub_ci image_resource"
+              for key in ("file", "image") if key in task]
+    resource = (task.get("config") or {}).get("image_resource") or {}
+    source = resource.get("source") or {}
+    want = f"((registry))/{pin['THEHUB_CI_REPOSITORY']}"
+    if source.get("repository") != want:
+        faults.append(f"{name}: runs {source.get('repository') or 'no image_resource'}, not {want}")
+    digest = (resource.get("version") or {}).get("digest")
+    if resource and not digest:
+        faults.append(f"{name}: names its image by tag alone, with no version digest")
+    elif digest and digest != pin["THEHUB_CI_DIGEST"]:
+        faults.append(f"{name}: digest {digest} is not the thehub_ci anchor's")
+    if source.get("tag") not in (None, pin["THEHUB_CI_TAG"]):
+        faults.append(f"{name}: tag {source.get('tag')} is not the thehub_ci anchor's")
+    if not _placeable(task.get("tags"), planned):
+        faults.append(f"{name}: tags {task.get('tags')}, which no planned worker carries")
+    return faults
+
+
+def test_the_planned_workers_are_the_ones_deploy_concourse_defines() -> None:
+    """This host's untagged worker and its `thehub` one, the linux workers'
+    `linux`, and linux-3's `linux,small` (the staging host's, #62099). A new
+    worker's tags reach this set through its compose file or .env.example."""
+    assert _planned_workers() == {
+        frozenset(), frozenset({"thehub"}), frozenset({"linux"}), frozenset({"linux", "small"}),
+    }
+
+
+def test_the_unit_tier_finder_sees_develops_unit_lanes() -> None:
+    """A finder that matched nothing would pass every pull request check below."""
+    found = {(job["name"], step["task"]) for job in _doc()["jobs"]
+             for step in _steps(job.get("plan")) if "task" in step and _is_unit_task(step)}
+    assert {("unit", "pytest-on-linux"), ("post-merge", "grade")} <= found, found
+    assert ("pr-gates", "gates") not in found, "one SBOM test below tests/unit is not the tier"
+
+
+def test_every_pull_request_unit_task_runs_thehub_ci_by_digest_on_a_planned_worker() -> None:
+    doc = _doc()
+    assert set(PR_JOBS) <= {job["name"] for job in doc["jobs"]}, "a renamed job hides its tasks"
+    pin, planned = _anchor(), _planned_workers()
+    faults = [f"{job}/{fault}" for job, task in _pr_unit_tasks(doc)
+              for fault in _unit_task_faults(task, pin, planned)]
+    assert faults == [], faults
+
+
+def test_every_step_of_the_thehub_pipeline_can_be_placed() -> None:
+    """A step whose tags no worker carries waits for one forever: in Concourse
+    8.3 the wait comes before a step's own timeout starts."""
+    doc, planned = _doc(), _planned_workers()
+    stranded = [f"{job['name']}/{step.get('task') or step.get('get') or step.get('put')}: "
+                f"{step.get('tags')}" for job in doc["jobs"] for step in _steps(job.get("plan"))
+                if not _placeable(step.get("tags"), planned)]
+    stranded += [f"{kind} {item['name']}: {item.get('tags')}"
+                 for kind in ("resources", "resource_types") for item in doc.get(kind) or []
+                 if not _placeable(item.get("tags"), planned)]
+    assert stranded == [], stranded
+
+
+def test_the_unit_task_checks_can_fail() -> None:
+    pin, planned = _anchor(), _planned_workers()
+    good: dict[str, Any] = {
+        "task": "unit-shard", "tags": ["thehub"],
+        "config": {
+            "platform": "linux",
+            "image_resource": {
+                "type": "registry-image",
+                "source": {"repository": f"((registry))/{pin['THEHUB_CI_REPOSITORY']}",
+                           "tag": pin["THEHUB_CI_TAG"], "insecure": True},
+                "version": {"digest": pin["THEHUB_CI_DIGEST"]},
+            },
+            "run": {"path": "bash", "args": ["-c", "python -m pytest -n 2 tests/unit"]},
+        },
+    }
+    assert _unit_task_faults(good, pin, planned) == []
+
+    def source(t: dict[str, Any]) -> dict[str, Any]:
+        found: dict[str, Any] = t["config"]["image_resource"]["source"]
+        return found
+
+    bad = {
+        "another image": lambda t: source(t).update(repository="((registry))/mykronos/ci-tools"),
+        "another registry": lambda t: source(t).update(repository="docker.io/mykronos/thehub-ci"),
+        "a tag-only reference": lambda t: t["config"]["image_resource"].pop("version"),
+        "another digest": lambda t: t["config"]["image_resource"].update(
+            version={"digest": "sha256:" + "f" * 64}),
+        "another tag": lambda t: source(t).update(tag="2-p20990101"),
+        "an artifact image": lambda t: t.update(image="thehub-image"),
+        "a config file": lambda t: t.update(file="source/ci/unit.yml"),
+        "an unplanned tag": lambda t: t.update(tags=["pr-check"]),
+        "tags no single worker carries": lambda t: t.update(tags=["linux", "thehub"]),
+    }
+    for case, mutate in bad.items():
+        task = copy.deepcopy(good)
+        mutate(task)
+        assert _unit_task_faults(task, pin, planned), case
+
+    def unit(script: str, name: str = "gates") -> bool:
+        return _is_unit_task({"task": name, "config": {"run": {"path": "bash",
+                                                               "args": ["-c", script]}}})
+
+    assert unit("python -m pytest tests/unit tests/integration -q")
+    assert unit("TIER=tests/unit\npytest \"$TIER\"")
+    assert unit("pytest -n 2 tests/unit/")
+    assert unit("true", name="unit")
+    assert not unit("python3 -m pytest --noconftest tests/unit/scripts/test_sbom.py")
+    assert not unit("ls backend/tests/unitary")
 
 
 # -- the drift check --------------------------------------------------------
