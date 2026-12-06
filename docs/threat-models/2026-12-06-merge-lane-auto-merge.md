@@ -115,8 +115,23 @@
     instructions already ask for "tests that would fail without the change".
 - **Tampering with the classification.**
   - **Threat.** A PR edits `.sdlc/sensitive-paths.yaml` to drop its own paths.
-  - **Control.** The file is read at the **merge base**, never at the head.
-    The file is itself sensitive, so a person approves every edit to it.
+    Or its author branches from an old commit of the default branch, from
+    before a path was added to the list, so that the list as it stood at the
+    merge base classes that path as low-risk.
+  - **Controls.**
+    - The file is read at the **tip of the base branch**, never at the head
+      and never at the merge base. The PR's own edit is not on the tip, and
+      the merge base the author chose does not pick the list.
+    - It is read twice: when the request is classed, and again right before
+      the merge call. If the second read classes any file higher, the lane
+      refuses. A carried approval (`carry()`) does not carry its
+      classification.
+    - TheHub's DEV-B gate already reads its gate from the base branch's tip
+      (`pr-gates` in `deploy/concourse/pipelines/thehub.yml`).
+    - The file is itself sensitive, so a person approves every edit to it.
+  - **Test.** A branch cut before a path joined the list, changing that path,
+    is refused as `sensitive`. A path added to the list on the tip after the
+    request was classed is refused at the merge call.
 - **A tampered dependency.**
   - **Threat.** A malicious patch release is pulled in by a lockfile bump.
   - **Controls.**
@@ -241,8 +256,9 @@
     - a case-folded or C-quoted path (TheHub #62156);
     - the drift between hand-kept lists that already exists today.
   - **Controls.**
-    - There is one declared list per repository, read at the merge base, and
-      a missing or invalid list makes the whole PR sensitive.
+    - There is one declared list per repository, read at the base branch's
+      tip when the request is classed and again right before the merge call.
+      A missing or invalid list makes the whole PR sensitive.
     - A rename counts on both sides.
     - A symlink or submodule is always sensitive.
     - Paths are matched both as written and lowercased, after decoding git's

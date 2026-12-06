@@ -106,7 +106,9 @@ merge call, and any read it cannot make is a refusal.
    forged one costs a delay and nothing else. A force-push does not erase a
    veto (#62418's review, T3).
 5. **Its change class is lane-eligible:** `routine`, `production` or `pin`
-   (§Q1). It is never `governance` or `sensitive`.
+   (§Q1). It is never `governance` or `sensitive`. The classes are computed
+   against `.sdlc/sensitive-paths.yaml` as it stands at the base branch's tip,
+   re-read for this check, not against the copy the request was classed with.
 6. **Every check on the lane's list is `SUCCESS` at this head.** Neutral,
    skipped or missing counts as a failure. Each check is accepted only from
    its pinned source (§Q3), and an empty list refuses. The lists are:
@@ -136,7 +138,7 @@ row and moves the story to `tested` (the #62129 stop-gap). If the parent is
 wrong (a retarget raced the merge), the lane trips its own kill switch and
 says so.
 
-### Q1. Sensitive paths: one source of truth per repository, read at the merge base
+### Q1. Sensitive paths: one source of truth per repository, read at the base branch's tip
 
 **Where the list lives.** Each repository declares its sensitive paths in
 `.sdlc/sensitive-paths.yaml` at its root, and that file is the source of
@@ -157,12 +159,29 @@ truth.
 
 **Who reads it.**
 
-- **MyKronos.** When the approval engine computes a pull request's tier, it
-  reads the file **at the PR's merge base**. A PR therefore cannot change its
-  own classification. A file the list matches gets a new class, `sensitive`,
-  with a person-only tier: no cooling-off, and ranked below `governance` and
-  above `production`. A missing or unparseable file at the merge base makes
-  every file in the PR `sensitive`, so the rule fails closed.
+- **MyKronos.** It reads the file **at the tip of the PR's base branch**,
+  never at the merge base and never at the head. It reads it twice:
+  - when the approval engine computes the PR's tier for the request;
+  - again in the lane, immediately before the merge call, from the tip as it
+    stands then. If that read classes any file higher than the request's
+    evidence did, the lane refuses and the PR goes to the operator.
+
+  A PR cannot change its own classification, because its edit to the file is
+  not on the tip until it merges. Nor can its author pick the list by picking
+  where to branch. A branch cut from an old commit of the default branch is
+  judged by today's list, not by the list as it stood at that commit. (Reading
+  at the merge base would let that old list ride: `strict` is off, so nothing
+  forces a rebase, and `carry()` keeps an approval while the merge base is
+  unchanged.) TheHub's DEV-B gate already works this way. Its `pr-gates` job
+  takes the base branch's tip from `ls-remote` and reads `devb_gate.py` and
+  `deploy.sh` out of that commit's tree, never the PR's
+  (`deploy/concourse/pipelines/thehub.yml`, the `BASE_SHA` lines from about
+  line 3364).
+
+  A file the list matches gets a new class, `sensitive`, with a person-only
+  tier: no cooling-off, and ranked below `governance` and above `production`.
+  A missing or unparseable file at the tip makes every file in the PR
+  `sensitive`, so the rule fails closed.
 - **The approval evidence.** The evidence already lists each file with its
   computed class. It gains each file's `sensitive` and `devb` flags.
 - **The operator's merge script.** It drops `$DevbSensitive` and reads those
@@ -182,7 +201,8 @@ itself, these make a file or PR `sensitive`:
 - a symlink or submodule change;
 - a path whose lowercase form matches the list (checkouts on Windows fold
   case);
-- a path matched by TheHub's live DEV-B regex, read at the merge base. Until
+- a path matched by TheHub's live DEV-B regex, read from the base branch's
+  tip, as the list is. Until
   that gate reads the file, the lane takes the **union** of the two. Drift
   can then only make the lane more careful, and when the two disagree the
   lane raises a notice;
@@ -302,7 +322,9 @@ reviewers can read the same request. Three things close the race:
 
 `carry()` (D-184) may keep an approval valid across a clean merge of the base
 into the PR. That is the only way an approval outlives a push, and it already
-requires the base binding.
+requires the base binding. A carried approval does not carry its
+classification: rule 5 re-reads the list at the base branch's tip before every
+merge call.
 
 ### Q4. The digest
 
