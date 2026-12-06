@@ -304,7 +304,8 @@ function git {{
     $global:LASTEXITCODE = 0; return $Matches[1].PadRight(40, '0')
   }}
   if ($joined -match 'merge-base --is-ancestor (\\S+) (\\S+)') {{
-    $global:LASTEXITCODE = $(if ($Matches[2] -eq '{tag}'.PadRight(40, '0')) {{ 0 }} else {{ 1 }}); return
+    $isTag = ($Matches[2] -eq '{tag}'.PadRight(40, '0'))
+    $global:LASTEXITCODE = $(if ($isTag) {{ 0 }} else {{ 1 }}); return
   }}
   $global:LASTEXITCODE = 1
 }}
