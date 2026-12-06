@@ -75,6 +75,11 @@ def _job() -> dict[str, Any]:
     return next(j for j in _doc()["jobs"] if j["name"] == JOB)
 
 
+def _repo() -> str:
+    """The repository every report names, as `check_params` sets it."""
+    return str(_doc()["anchors"]["check_params"]["REPO_FULL_NAME"])
+
+
 def _probe_wrapper() -> dict[str, Any]:
     """The top-level plan step that holds the linux-worker probe."""
     (step,) = [s for s in _job()["plan"]
@@ -296,7 +301,7 @@ def _plan_pick(cache: Path, url: str, refs: str = REFS) -> str:
     (work / "refs").write_text(refs, encoding="utf-8")
     env = {**os.environ, "PR_REFS": str(work / "refs"), "PR_PICK": str(work / "pick"),
            "PR_TIMES": str(work / "no-times"), "THEHUB_BRANCH": "develop",
-           "MYKRONOS_URL": url, "MYKRONOS_TOKEN": "tok", "REPO_FULL_NAME": "ToddGBenson/TheHub"}
+           "MYKRONOS_URL": url, "MYKRONOS_TOKEN": "tok", "REPO_FULL_NAME": _repo()}
     r = subprocess.run([sys.executable, "-I", "-c", _pick_script()], env=env, cwd=work,
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -346,7 +351,7 @@ def test_with_no_linux_worker_the_head_it_would_have_judged_gets_a_not_judged_fa
     first = failures[0]
     assert first["commit_sha"] == would_judge == OLDER_HEAD
     assert first["job"] == "pr-gates"
-    assert first["repo_full_name"] == "ToddGBenson/TheHub"
+    assert first["repo_full_name"] == _repo()
     assert NOT_JUDGED in first["detail"]
     # It names the build: the job and the tick that triggered it.
     assert "pr-gates" in first["detail"] and TICK in first["detail"]
