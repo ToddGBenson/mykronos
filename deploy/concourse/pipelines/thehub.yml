@@ -386,6 +386,23 @@ anchors:
     source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261203, insecure: true }
     version: { digest: "sha256:fe0a34c0927100adcfc457fb3bcb96997f43f06b2db6ebf5b04b9ce1ac78a766" }
 
+  # -- TheHub's unit environment, pre-baked (TheHub #62438) ----------------
+  #
+  # deploy/images/thehub-ci/Dockerfile, built by Delivery with build.sh
+  # beside it (develop's requirements.txt from git) and pushed to the local
+  # registry. Pinned here, never
+  # floating: tag, digest and the sha256 of the requirements.txt the image
+  # was built from, as params so a task can take all four with `<<:`. The
+  # compose `thehub-ci` entry names the same reference (the containers lane
+  # scans it). A refresh is a Delivery rebuild and a pin-only commit;
+  # gate-smoke's `thehub-ci-drift` says when one is due. A pull request's
+  # unit run (62722) is what will use it; nothing does yet.
+  thehub_ci: &thehub_ci
+    THEHUB_CI_REPOSITORY: mykronos/thehub-ci
+    THEHUB_CI_TAG: 1-p20261203
+    THEHUB_CI_DIGEST: "sha256:1d411d3bd947e044ca0ead2ebfb9358d4955ff943bcc29d53befb1b43f0f51ce"
+    THEHUB_CI_REQUIREMENTS_SHA256: "f555361e5b1b035048618dfa919c3674ffb31377cc807f9e197cbb52935acdf3"
+
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
   #
   # `apt-get install curl jq git` fails in task containers with "network is
@@ -4269,6 +4286,98 @@ jobs:
         attempts: *retry_fetch
       - <<: *preflight
         tags: [thehub]
+      # [TheHub #62438] Is the pinned thehub-ci image still develop's? Its
+      # requirements.txt against the hash the image was built from. Drift is
+      # a failed `thehub_ci_drift` stage on the Hub, which files one devops
+      # incident per new hash (the deploy_id carries it), so a stale image is
+      # a CI signal, not a log line; then `finish`, which closes the run.
+      # "develop's requirements" is the unit lane's install set: backend/
+      # requirements.txt must match, and any other file that loop installs
+      # is drift. A missing requirements.txt is drift too. Never a red
+      # gate-smoke: `try:`, and the script exits 0 on every path.
+      - try:
+          task: thehub-ci-drift
+          tags: [thehub]
+          container_limits: {cpu: 512}
+          timeout: 10m
+          params: { <<: [*hub_params, *thehub_ci] }
+          config:
+            platform: linux
+            image_resource: *ci_tools
+            inputs: [{ name: source }]
+            run:
+              path: bash
+              args:
+                - -c
+                - |
+                  python3 -I - <<'DRIFT'
+                  import hashlib, json, os, pathlib, re, urllib.request
+                  src = pathlib.Path("source")
+                  want = os.environ.get("THEHUB_CI_REQUIREMENTS_SHA256", "")
+                  problems, have = [], "missing"
+                  try:
+                      have = hashlib.sha256((src / "backend/requirements.txt").read_bytes()).hexdigest()
+                  except OSError as exc:
+                      problems.append(f"develop has no readable backend/requirements.txt ({exc.strerror})")
+                  # The files develop's unit lane installs (its loop, from the repository
+                  # root), other than the one baked in. One level down only, as the loop.
+                  extra = sorted({str(p.relative_to(src)) for pattern in
+                                  ("requirements.txt", "requirements-dev.txt",
+                                   "*/requirements.txt", "*/requirements-dev.txt")
+                                  for p in src.glob(pattern)} - {"backend/requirements.txt"})
+                  if have != "missing" and have != want:
+                      problems.append(f"develop's backend/requirements.txt is sha256 {have[:12]}, "
+                                      f"the pinned image was built from {want[:12]}")
+                  if extra:
+                      problems.append("develop's unit lane also installs " + ", ".join(extra)
+                                      + ", which the image does not carry")
+                  if not problems:
+                      print(f"thehub-ci matches develop's requirements.txt (sha256 {have[:12]}).")
+                      raise SystemExit(0)
+                  msg = ("THEHUB-CI IS STALE, RE-PIN IT: " + "; ".join(problems) + ". Rebuild it with "
+                         "deploy/images/thehub-ci/build.sh and re-pin its digest and requirements hash "
+                         "in thehub.yml's thehub_ci anchor (TheHub #62438).")
+                  print("::warning::" + msg)
+                  url, token = os.environ.get("HUB_URL", ""), os.environ.get("HUB_DEPLOY_TOKEN", "")
+                  if not url or not token:
+                      print("TheHub reporting is not configured; the drift is in this log only.")
+                      raise SystemExit(0)
+                  try:
+                      sha = (src / ".git/HEAD").read_text().strip()[:64]
+                  except OSError:
+                      sha = ""
+                  link = (os.environ.get("CONCOURSE_URL") or "http://localhost:8080") + "/teams/main/pipelines/thehub/jobs/gate-smoke"
+                  common = {
+                      "deploy_id": f"thehub-ci-drift-{have[:12]}", "status": "failed",
+                      "git_sha": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None,
+                      "git_branch": os.environ.get("SCANNED_BRANCH") or "develop",
+                      "commit_message": "thehub-ci image drift", "actor": "concourse",
+                      "target_env": "pull-request", "exit_code": 1, "log_tail": msg + " -- " + link,
+                  }
+                  # The stage, then `finish`: only `finish` closes the run this minted
+                  # deploy_id opens, as the pipeline-apply hook does (#60492); without it
+                  # the zombie sweep files about a run that was never a deploy.
+                  posts = [
+                      dict(common, stage="thehub_ci_drift",
+                           notes="The pinned thehub-ci image no longer matches develop's requirements: re-pin it.",
+                           meta={"source": "concourse", "pipeline": "thehub", "check": "thehub_ci_drift",
+                                 "pinned_requirements_sha256": want, "develop_requirements_sha256": have}),
+                      dict(common, stage="finish",
+                           meta={"source": "concourse", "pipeline": "thehub", "self_contained": True}),
+                  ]
+                  for body in posts:
+                      req = urllib.request.Request(url + "/api/ops/deploys", data=json.dumps(body).encode(),
+                                                   method="POST", headers={"Content-Type": "application/json",
+                                                                           "X-Ops-Deploy-Token": token})
+                      try:
+                          with urllib.request.urlopen(req, timeout=20):
+                              pass
+                          print(f"Reported {body['stage']}=failed for thehub-ci-drift-{have[:12]}.")
+                      except Exception as exc:  # noqa: BLE001 - a signal, never a verdict
+                          print(f"Could not report the drift to TheHub ({exc}); it is in this log only.")
+                          break
+                  DRIFT
+                  exit 0
       - task: smoke-inputs
         # [TheHub #61607] With `gates` (tagged by its anchor), so its
         # outputs stay on the worker that task runs on.

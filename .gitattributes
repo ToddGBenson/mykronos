@@ -20,3 +20,7 @@ deploy/concourse/linux-worker/*.sh text eol=lf
 # Deploy files are LF in the repository; a Windows checkout must not commit them back as CRLF.
 deploy/**/Dockerfile* text eol=lf
 deploy/**/*.yml text eol=lf
+
+# thehub-ci's build script runs under Git Bash on the Concourse host, and the
+# Dockerfile and constraints are copied into its build context (TheHub #62438).
+deploy/images/thehub-ci/* text eol=lf
