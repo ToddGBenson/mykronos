@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -46,6 +48,8 @@ DRIVER = "cdc_ncm"
 STATE_DIR = Path("/run/dock-watchdog")
 MARKER = "fired"
 PINGS = 3
+THROTTLE_S = 600   # a repeated refusal is logged once per 10 minutes per reason
+EX_CONFIG = 78     # a tool is missing; the unit's RestartPreventExitStatus stops the loop
 IP, PING = "/usr/bin/ip", "/usr/bin/ping"
 NMCLI, JOURNALCTL = "/usr/bin/nmcli", "/usr/bin/journalctl"
 
@@ -84,6 +88,11 @@ def _run(argv: list[str]) -> tuple[int, str]:
     return r.returncode, r.stdout
 
 
+def missing_tools(exists: Callable[[str], bool] = os.path.exists) -> list[str]:
+    """The commands the watchdog needs that are not where it runs them."""
+    return [p for p in (IP, PING, NMCLI) if not exists(p)]
+
+
 def _network(dst: object) -> ipaddress.IPv4Network | None:
     try:
         net = ipaddress.ip_network(str(dst), strict=False)
@@ -94,8 +103,20 @@ def _network(dst: object) -> ipaddress.IPv4Network | None:
 
 class Watchdog:
     def __init__(self, run: Runner = _run, sysfs: Path = Path("/sys"),
-                 state_dir: Path = STATE_DIR, log: Callable[[str], None] = print) -> None:
+                 state_dir: Path = STATE_DIR, log: Callable[[str], None] = print,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.run, self.sysfs, self.state_dir, self.log = run, sysfs, state_dir, log
+        self.clock = clock
+        self._said: dict[str, float] = {}
+
+    def _refuse(self, reason: str, message: str) -> None:
+        """A refusal or failure, logged once per THROTTLE_S per reason."""
+        now = self.clock()
+        last = self._said.get(reason)
+        if last is not None and now - last < THROTTLE_S:
+            return
+        self._said[reason] = now
+        self.log(message)
 
     # -- the host, read --------------------------------------------------------
     def _net(self, ifname: str) -> Path:
@@ -160,10 +181,10 @@ class Watchdog:
         if gw is None:
             return "no gateway"
         for _ in range(PINGS):
-            rc, _out = self.run([PING, "-c", "1", "-W", "2", "-I", ifname, gw])
+            rc, _out = self.run([PING, "-4", "-c", "1", "-W", "2", "-I", ifname, gw])
             if rc == 0:
                 return "answers"
-            if rc in (126, 127):
+            if rc != 1:   # only 1 is "no answer"; 2 is ping's own error, 126/127 no ping
                 return "ping unavailable"
         return "silent"
 
@@ -191,40 +212,48 @@ class Watchdog:
 
     def _act(self, ifname: str, *, check_gateway: bool, why: str) -> None:
         if not valid_ifname(ifname):
-            self.log(f"dock-watchdog: not acting: {ifname!r} is not an interface name")
+            self._refuse(f"name:{ifname}",
+                         f"dock-watchdog: not acting: {ifname!r} is not an interface name")
             return
         driver = self.driver_of(ifname)
         if driver != DRIVER:
-            self.log(f"dock-watchdog: not acting on {ifname}: its driver is "
-                     f"{driver or 'unknown'}, not {DRIVER}")
+            self._refuse(f"driver:{ifname}",
+                         f"dock-watchdog: not acting on {ifname}: its driver is "
+                         f"{driver or 'unknown'}, not {DRIVER}")
             return
         if self.is_wireless(ifname):
-            self.log(f"dock-watchdog: not acting on {ifname}: it is wireless")
+            self._refuse(f"wireless:{ifname}",
+                         f"dock-watchdog: not acting on {ifname}: it is wireless")
             return
         if self.fired():
-            self.log(f"dock-watchdog: not acting on {ifname}: already fired; "
-                     "re-arm to act again")
+            self._refuse(f"fired:{ifname}",
+                         f"dock-watchdog: not acting on {ifname}: already fired; "
+                         "re-arm to act again")
             return
         if check_gateway:
             verdict = self.gateway_check(ifname)
             if verdict == "answers":
-                self.log(f"dock-watchdog: not acting on {ifname}: its gateway still "
-                         "answers through it")
+                self._refuse(f"answers:{ifname}",
+                             f"dock-watchdog: not acting on {ifname}: its gateway still "
+                             "answers through it")
                 return
             if verdict in ("no gateway", "ping unavailable"):
-                self.log(f"dock-watchdog: not acting on {ifname}: {verdict}, so the jam "
-                         "is not confirmed")
+                self._refuse(f"{verdict}:{ifname}",
+                             f"dock-watchdog: not acting on {ifname}: {verdict}, so the jam "
+                             "is not confirmed")
                 return
         wifi = self.wifi_fallback(ifname)
         if wifi is None:
-            self.log(f"dock-watchdog: not acting on {ifname}: no Wi-Fi fallback (no "
-                     "wireless interface with an address and a route covering the dock's "
+            self._refuse(f"fallback:{ifname}",
+                         f"dock-watchdog: not acting on {ifname}: no Wi-Fi fallback (no "
+                         "wireless interface with an address and a route covering the dock's "
                      "LAN); disconnecting would leave the host offline")
             return
         rc, out = self.run([NMCLI, "device", "disconnect", ifname])
         if rc != 0:
-            self.log(f"dock-watchdog: FAILED to disconnect {ifname} (nmcli exit {rc}): "
-                     f"{out.strip()[:200]}")
+            self._refuse(f"failed:{ifname}",
+                         f"dock-watchdog: FAILED to disconnect {ifname} (nmcli exit {rc}): "
+                         f"{out.strip()[:200]}")
             return
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._marker().write_text(f"{ifname}: {why}\n", encoding="utf-8")
@@ -244,6 +273,10 @@ class Watchdog:
 
 def main(argv: list[str]) -> int:
     wd = Watchdog(log=lambda msg: print(msg, flush=True))
+    missing = missing_tools()
+    if missing:
+        print(f"dock-watchdog: refusing to start: missing {', '.join(missing)}", flush=True)
+        return EX_CONFIG
     if not argv:
         return wd.follow()
     if len(argv) == 2 and argv[0] in ("dry-fire", "rearm") and not valid_ifname(argv[1]):

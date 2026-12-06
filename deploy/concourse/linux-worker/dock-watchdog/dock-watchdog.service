@@ -10,6 +10,8 @@ Type=simple
 ExecStart=/usr/bin/python3 -I /usr/local/lib/dock-watchdog/dock_watchdog.py
 Restart=always
 RestartSec=5
+# A missing ip, ping or nmcli exits 78 (EX_CONFIG): said once, not restarted in a loop.
+RestartPreventExitStatus=78
 SyslogIdentifier=dock-watchdog
 # The once-only state. Kept when the service restarts, so a restart does not
 # re-arm it; /run is emptied at boot, so a reboot does.
