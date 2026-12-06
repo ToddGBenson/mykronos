@@ -291,9 +291,23 @@ function docker {{
   }}
   if ($a -like 'inspect *Config.Env*') {{ return "MYKRONOS_BUILD_SHA=$global:Current" }}
   if ($a -like 'logs *') {{ return $global:Access }}
+  # TheHub #62920: a running backend answers the downgrade check's printenv.
+  if ($a -eq 'exec mykronos-backend printenv MYKRONOS_BUILD_SHA') {{ return $global:Current }}
   if ($a -like 'exec *') {{ return 'briefing' }}
 }}
-function git {{ $global:LASTEXITCODE = 1 }}
+# TheHub #62920: the downgrade check's two git questions, answered as a
+# forward deploy (each sha is a commit; only the -Tag has the other as an
+# ancestor). Every other git call fails, as before.
+function git {{
+  $joined = $args -join ' '
+  if ($joined -match 'rev-parse --verify --quiet ([0-9a-f]+)\\^\\{{commit\\}}') {{
+    $global:LASTEXITCODE = 0; return $Matches[1].PadRight(40, '0')
+  }}
+  if ($joined -match 'merge-base --is-ancestor (\\S+) (\\S+)') {{
+    $global:LASTEXITCODE = $(if ($Matches[2] -eq '{tag}'.PadRight(40, '0')) {{ 0 }} else {{ 1 }}); return
+  }}
+  $global:LASTEXITCODE = 1
+}}
 function Start-Sleep {{
   if ({ps_bool[sleep_throws]} -and $global:Current -eq '{SHA}' -and $global:Samples -ge 4) {{
     throw 'simulated: the watch itself failed'
