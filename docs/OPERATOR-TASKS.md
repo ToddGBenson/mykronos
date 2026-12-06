@@ -376,7 +376,7 @@ same keys, so a rotation does not mean registering again.
    - Add the LAN scan with both of the following. With only one, the script
      refuses (spec 14 §3). There is no default range.
 
-         -LanCidr 192.168.0.14/32,192.168.0.20/32 `
+         -LanCidr 192.0.2.14/32,192.0.2.20/32 `
          -LanAuthorizationReference "CHG-nn: Todd authorises a daily scan of his own hosts, 2026-10-20"
 
      It runs at 05:30 and files under `-LanRepo` (default mykronos). Write the
