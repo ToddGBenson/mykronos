@@ -399,7 +399,7 @@ def estate(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, Any]]
                 "justification": "Debian has not published a fix for this package.",
                 "residual_likelihood": "low",
                 "residual_impact": "low",
-                "risk_owner": "tgb",
+                "risk_owner": "risk-owner",
                 "requested_until": (date.today() + timedelta(days=60)).isoformat(),
                 "premises": [{"type": "no_fixed_version"}],
                 "milestones": [
@@ -473,7 +473,8 @@ class TestTheAgentReadRoutesAnswer:
     def test_through_the_tunnel_the_perimeter_token_is_still_wanted(
         self, estate: dict[str, Any]
     ) -> None:
-        headers = {**_bearer(estate["token"]), "Cf-Connecting-Ip": "203.0.113.9"}
+        # The gate looks for the header, not its value.
+        headers = {**_bearer(estate["token"]), "Cf-Connecting-Ip": "the-edge"}
 
         response = estate["client"].get("/api/approvals", headers=headers)
 
