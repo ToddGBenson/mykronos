@@ -27,10 +27,21 @@ answered (a 404 for a dummy id that would be a 200 with a real one, a 422 for a
 body the handler's own validation refused, and so on).
 
 **Nothing real is touched.** A scratch lake and SQLite database in a temporary
-directory, no `.env` file, every `MYKRONOS_*` variable removed from this
-process before the backend is imported, and every outbound connection or name
-lookup that is not loopback refused. The agent credentials it mints live only
-in the scratch database and are never printed or written.
+directory, every `MYKRONOS_*` variable removed from this process before the
+backend is imported, and every outbound connection or name lookup that is not
+loopback refused. The agent credentials it mints live only in the scratch
+database and are never printed or written.
+
+**No `.env` is read.** Importing `mykronos.main` runs its module-level
+`app = create_app()`, and `Settings` reads `.env` from the working directory.
+So the script changes into an empty temporary directory of its own before the
+backend is imported, and stops if a `.env` is there. The apps it measures are
+built with `_env_file=None` as well.
+
+Two limits of the network guard: loopback is allowed, so a local service is
+out of reach only because the scratch settings name none; and it patches
+`socket.socket.connect` and `socket.getaddrinfo` in this process only, so a
+subprocess, or a Windows overlapped connect, is not covered.
 
     python scripts/agent_route_inventory.py          # rewrite both outputs
     python scripts/agent_route_inventory.py --check  # exit 1 if either drifted
@@ -42,11 +53,13 @@ and its tests, like `scripts/dump_openapi.py`.
 from __future__ import annotations
 
 import argparse
+import atexit
 import inspect
 import json
 import logging
 import os
 import re
+import shutil
 import socket
 import sys
 import tempfile
@@ -91,6 +104,23 @@ def _loopback_getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
 
 socket.socket.connect = _loopback_connect  # type: ignore[method-assign,assignment]
 socket.getaddrinfo = _loopback_getaddrinfo
+
+# `mykronos.main` builds an app at import, and its `Settings` reads `.env` from
+# the working directory (and puts the default `datalake` there). Import it from
+# an empty directory, so a `.env` beside the caller is never loaded. Every path
+# this script writes is absolute.
+_IMPORT_CWD = Path(tempfile.mkdtemp(prefix="agent-route-inventory-"))
+os.chdir(_IMPORT_CWD)
+
+
+@atexit.register
+def _remove_import_cwd() -> None:
+    os.chdir(REPO_ROOT)
+    shutil.rmtree(_IMPORT_CWD, ignore_errors=True)
+
+
+if Path(".env").exists():
+    raise SystemExit("agent_route_inventory: a .env is in the import directory; refusing to import")
 
 sys.path.insert(0, str(BACKEND))
 
@@ -412,7 +442,9 @@ def render(data: dict[str, Any]) -> str:
         "The appendix to [D-187](decisions/D-187-agent-credential-purposes-are-an-allow-list-"
         "with-a-route-scope-each.md) (TheHub #63018, #63020). Regenerate with "
         "`python scripts/agent_route_inventory.py`; `--check` fails if this file or "
-        "`backend/tests/fixtures/agent_routes/inventory.json` has drifted from the route table.",
+        "`backend/tests/fixtures/agent_routes/inventory.json` has drifted from the route table. "
+        "No CI job runs `--check` yet (a D-187 follow-up), so this is a snapshot of the "
+        "commit it was last generated on.",
         "",
         "Each row is measured, not read from the code: the authz matrix's dummy request "
         "(valid enough to reach the handler, naming nothing that exists) sent to a "

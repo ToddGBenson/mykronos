@@ -37,7 +37,12 @@ The appendix has every row. The totals:
   answers. 60 are measured. One, `PATCH /api/libraries/managed`, is read from
   the handler: an agent may mark an in-use library tolerated and set its owner
   and note, but banning is a person's. The beside and no-gate answers agree on
-  every route.
+  every route. **58 of the 61 can write** (2 retired answer 410, the
+  patchwork preview writes nothing): `POST /api/triage/{finding_id}/groom`
+  and `POST /api/triage/repos/{repo_id}/combinations/{combination_id}/groom`
+  are retired and answer 410 to everyone, and
+  `POST /api/patchwork/findings/{finding_id}/preview` writes nothing and is
+  open to a viewer by design.
 - **42 refuse every agent:** 20 `HumanDep`, 6 whose handler requires the
   admin role (the PO console's and product-owner tab's decisions), and 16 that
   do not accept an agent credential at all (15 ingestion-token routes and the
@@ -62,6 +67,18 @@ The appendix has every row. The totals:
   `libraries/baseline`, `libraries/facts/refresh`) answer 200 to
   `security-champion` and `delivery` beside the token and with no gate. They
   are 7 of the 61.
+- **Three limits of the measurement.** (1) It is stateful: on
+  `POST /api/dashboard/rule-vectors`, `POST /api/exposure/endpoints` and
+  `POST /api/libraries/requests` the first purpose measured gets a 201 and
+  later ones a 409, so "the child gets exactly what `author` gets" holds for
+  the class (`admitted`), not the status. 63018's tests compare the class.
+  (2) The `exempt` column fills path parameters from a three-name map
+  (`capability`, `sha`, `subject`; anything else gets a UUID). A mutating
+  route under a constrained exempt pattern, as `by-commit/{commit_sha}` is
+  for a GET, would read as not exempt. No such route exists today. (3)
+  **Nothing runs `--check` yet.** The appendix is a snapshot of main at
+  9651fc91 until a CI job runs it: a follow-up wires `--check` into CI when
+  63018's tests start to read the fixture.
 
 Other facts the design rests on:
 
@@ -195,44 +212,90 @@ purposes:
 | `reads` | `all`, or a list of route groups | validated | which GETs it may make |
 | `writes` | route groups; empty for a viewer | validated against the route table | the only mutating routes it may call |
 | `alone_at_gate` | passes the perimeter gate alone, for `agent-read` GETs only, and only on a person-minted credential | a test pins it to `gate.AGENT_READ_PURPOSES` | becomes the gate's source |
-| `minted_by` | which kind of principal may mint it | **mint enforces** | |
-| `may_mint` | which purposes a credential of this one may mint for a sub-agent | **mint enforces** | |
+| `minted_by` | which kind of principal may mint it | **mint enforces; the deploy check reports a live row that breaks it as off-list** | **request time refuses a live row that breaks it** |
+| `may_mint` | which purposes a credential of this one may mint for a sub-agent. A minter whose own purpose is unlisted, or whose own row is off-list, has none | **mint enforces** | |
 | `owner` | the roster role | documentation | |
+
+**`minted_by` holds for the life of a credential, not only at mint.** The
+minter kind is read from the row as the gate reads it today: `platform` when
+`platform_started` is set, `agent` when `lineage` is not empty, `human`
+otherwise. A live credential whose minter kind is not in its purpose's
+`minted_by` is **off-list**, exactly as an unlisted purpose is: the deploy
+check reports it (§1.5) and, after Part 2, request time refuses it. Without
+this an agent-minted child named `security-champion` (which the inventory
+measures) would be invisible to the report, and after Part 2 it would hold
+`finding-dispositions` and `risk-acceptance-proposals`, which its `author`
+parent does not. The same rule covers a row written by code that does not
+mint.
 
 #### 1.3 Validation at load (each failure stops startup)
 
 1. `version` is known, every key is known (`extra=forbid`), and every field is
    present. A missing field is an error, never a default.
-2. **A purpose name is `^[a-z][a-z0-9-]{1,31}$`.** That is stricter than
+2. **A purpose name is a full match of `[a-z][a-z0-9-]{1,31}`**
+   (`re.fullmatch`, or `\A[a-z][a-z0-9-]{1,31}\Z`; never `$`, which admits a
+   trailing newline, §2.2). That is stricter than
    #1284's printable-ASCII rule: no capitals, no spaces, no punctuation but a
    hyphen.
 3. **No two names are confusable.** `skeleton(name)` folds as #1284's
    `purpose_key` does (NFKD, casefold, the lookalike letters). It also maps the
    digits and symbols that stand for letters (`0`→o, `1`→i, `3`→e, `4`→a,
-   `5`→s, `7`→t, `|`→i, `!`→i, `$`→s, `@`→a), reads `l` as `i`, and reads `ph`
-   as `f`, `rn` as `m` and `vv` as `w`. Then it keeps the letters a-z only.
+   `5`→s, `7`→t, `|`→i, `!`→i, `$`→s, `@`→a) and reads `l` as `i`. **Then
+   it drops everything that is not a-z, and only then** reads `ph` as `f`,
+   `rn` as `m` and `vv` as `w`. The order matters: read before the drop, the
+   digraphs miss `verip-hier` and `verip_hier`, whose skeleton would stay
+   `veriphier`, two edits from `verifier`. `verip-hier` is a legal name under
+   rule 2.
 
    Two names collide when their skeletons are equal, or within one edit
    (Damerau-Levenshtein) when both are at least six letters long. They also
    collide when an `agent` purpose's skeleton contains a `viewer` purpose's
    skeleton of six letters or more.
 
-   `v3rifier`, `verlfier` and `veriphier` all have the skeleton `verifier`.
-   So do `Verifier`, `verifier-2` and `veri-fier`, and a fullwidth or
+   `v3rifier`, `verlfier`, `veriphier`, `verip-hier` and `verip_hier` all
+   have the skeleton `verifier`. So do `Verifier`, `verifier-2` and
+   `veri-fier`, and a fullwidth or
    Cyrillic `verifier`. `verifiers` and `verifer` are one edit away. A writer
    named `verifier-agent` contains it. None of them can be added beside
    `verifier`.
 
    `verification-bot` collides with nothing. It is still refused at mint,
    because it is not listed, and #1284's `verif` rule names it. The proposed
-   list in §1.2 passes the rule.
+   list in §1.2 passes the rule under the corrected order: no pair of its
+   eleven names collides by any of the three tests. Their skeletons are
+   `author`, `securitychampion`, `piatformreviewer`, `deiivery`, `verifier`,
+   `hubopsreviewer`, `secrets`, `ux`, `citriage`, `docs` and `triage`.
+   Checked by a throwaway script in the CI venv on 2026-12-06, which also
+   ran 30 look-alike spellings of `verifier` (among them `verip-hier`,
+   `verip_hier`, `verip.hier`, `v3r1f13r` and `vverifier`): every one
+   collides, and the old order missed the three split `ph` spellings. The
+   security review reports the same for its own 30 look-alikes. 63020's
+   load test carries the cases.
+
+   **Where each collision applies:**
+
+   | Collision | The file, at load | Mint | A live row (§1.5) |
+   |---|---|---|---|
+   | equal skeletons | refuses | the name must be exactly listed anyway; the 403 names the purpose it reads as | a near miss of a listed `viewer` purpose: refuses the deploy in any mode |
+   | one edit, both six letters or more | refuses | as above | as above |
+   | an `agent` skeleton contains a `viewer` one of six letters or more | refuses | as above | **does not apply** |
+
+   Containment is a rule for names a person writes into the file. A live
+   row is free text, and containment would make `auto-triage`,
+   `triage-helper`, `secrets-scan` or `ci-triage-watch` stop every deploy,
+   because `triage` and `secrets` are six letters or more. Those rows are
+   off-list and follow the mode (`report` by default); none of them is equal
+   to or one edit from a listed `viewer` purpose. A live row that is off-list
+   only by its minter (§1.2) has an exact listed name, so it is not a near
+   miss either: it follows the mode.
 4. Every route-group entry is a route the app serves, checked against
    `app.routes` at startup. A `writes` group holds only mutating methods, and
    a `reads` group only GETs.
 5. A `viewer` has `writes: []`. A purpose with `minted_by: [platform]` has no
    other minter.
 6. **Minting cannot escalate.** Every purpose in `may_mint` has `writes` and
-   `reads` that are subsets of the minting purpose's.
+   `reads` that are subsets of the minting purpose's, and lists `agent` in
+   its own `minted_by`.
 7. A test (not startup) refuses a `writes` entry that names a `HumanDep` route
    or one of the six admin-only routes. Listing one grants nothing, so it is
    a mistake in the file.
@@ -251,7 +314,11 @@ purposes:
 - **a minter whose kind is not in `minted_by`.** `platform-reviewer` is
   refused to everyone over the API (`MintRequest` cannot set
   `platform_started`).
-- **an agent minting a purpose outside its own purpose's `may_mint`.**
+- **an agent minting a purpose outside its own purpose's `may_mint`.** A
+  minter whose own purpose is not listed (`""`, `helper`, any free text
+  still live between 63020 and 63018), or whose own row is off-list by its
+  minter (§1.2), has no `may_mint`, so it mints nothing. A person minting is
+  not affected: a person has no purpose.
 - **a `family` that is not printable ASCII, or is longer than 64 characters.**
   This closes the log path through the actor string (§2.3).
 
@@ -272,7 +339,10 @@ the list is already normalised).
 
 `agent_purposes.off_list_credentials(db, policy, now)` returns every live
 credential (not revoked, not expired) whose purpose is not exactly a listed
-name, and every live delegation whose `approver_purposes` names one. For each
+name, **or whose minter kind is not in that purpose's `minted_by`** (§1.2),
+and every live delegation whose `approver_purposes` names an unlisted
+purpose. Part 2's request-time layer calls the same predicate, so the two can
+never disagree about what is off-list. For each
 it gives the actor, the instance, `ascii(purpose)`, the minter, the expiry and
 `platform_started`. It never returns a token or a hash.
 
@@ -288,9 +358,12 @@ it gives the actor, the instance, `ascii(purpose)`, the minter, the expiry and
   - `refuse`: startup raises with the same list. The container never becomes
     healthy, and `deploy.ps1`'s existing switch-back keeps the old images and
     writes `event=switch_back` to the ledger.
-- **A near miss always refuses,** whatever the mode. A live off-list
-  credential whose skeleton collides with a listed `viewer` purpose is the
-  one case that fails open today: someone meant a read-only credential and got
+- **A near miss always refuses,** whatever the mode. A near miss is a live
+  credential whose purpose is not exactly listed and whose skeleton is equal
+  to, or one edit from (both six letters or more), a listed `viewer`
+  purpose's. Containment does not apply to a live row (§1.3, rule 3), and a
+  row that is off-list only by its minter is not a near miss. It is the one
+  case that fails open today: someone meant a read-only credential and got
   a writer. The fix is a person's revoke
   (`POST /api/agents/credentials/{instance}/revoke`).
 - **Legacy reviewer rows are reported and never refuse.** These are live
@@ -309,7 +382,8 @@ blocks the next security fix and buys no protection. This matters under the
 unattended auto-deploy in particular. Part 2's pull request flips the default
 to `refuse` in the same change that starts refusing off-list credentials at
 request time. From then on, a deploy that would strand a live agent stops
-before it serves. (Open question 1.)
+before it serves. (Open question 1.) The security review agreed: before
+request time refuses, a refused deploy protects nothing.
 
 #### 1.6 Migration of the purposes that exist today
 
@@ -327,7 +401,7 @@ before it serves. (Open question 1.)
 
 **The operator's mint script** is the Secrets step that mints the per-role
 credentials (in the private operator repository, not here). It changes in
-three ways:
+four ways:
 
 1. Its role table gains `verifier`, and later `docs` and `triage`. Each new
    role keeps the 168-hour mint and the whoami proof.
@@ -338,9 +412,21 @@ three ways:
 3. Its whoami proof also checks `role`: `viewer` for a `viewer` purpose and
    `agent` for an `agent` one. A read-only credential that comes back as a
    writer is a failed mint.
+4. **Once Part 2 ships,** it also runs the production check (open question
+   4) on each freshly minted read-only credential, beside the whoami proof,
+   and fails the mint on any answer other than the expected one.
 
 **Order.**
 
+0. **Before 63020 merges, a person lists the live purposes.** The existing
+   listing, `GET /api/agents/credentials` with the operator's credential,
+   shows each live row's purpose, minter, lineage and `platform_started`, and
+   never a token. The person revokes any near miss of a listed `viewer`
+   purpose (§1.5) before the merge. Deploys are unattended, so one near miss
+   left live stops the 63020 deploy, and every deploy after it, until a
+   person revokes it. If a near miss comes back after a revoke, an agent on
+   the old image is minting it: revoke that agent's root credential (the
+   row's `lineage` names it), not only the child (§2.2, D row).
 1. Merge and deploy 63020. The startup check reports.
 2. The mint step changes as above.
 3. A person revokes whatever the report names, or lets it expire.
@@ -364,15 +450,25 @@ class in `approval-policy-v1.yaml`. That edit is itself a governance change.
   Every listed route is served. `v3rifier`, `verlfier`, `veriphier`,
   `Verifier`, `verifiers`, `verifer`, a fullwidth and a Cyrillic `verifier`
   each collide with `verifier`, and so does a writer named `verifier-agent`.
-  The proposed list has no collision.
+  `verip-hier` and `verip_hier` collide too, a case that fails if the
+  digraphs are read before non-letters are dropped. A name with a trailing
+  newline (`"author\n"`) fails rule 2. A `may_mint` entry whose `minted_by`
+  lacks `agent` fails rule 6. The proposed list has no collision.
 - **mint:** every listed purpose mints for its `minted_by`. The following are
   refused with a 403: an unknown purpose; the three near-letter spellings,
   which are red on main because they mint 201 today; the empty purpose, also
-  red on main; a child outside `may_mint`; `platform-reviewer` over the API;
-  and a non-ASCII or overlong `family`.
+  red on main; a child outside `may_mint`; any child of a minter whose own
+  purpose is unlisted (a row written directly, as a pre-63020 credential
+  would be); a `security-champion` child of an `author` agent, red on main;
+  `platform-reviewer` over the API; and a non-ASCII or overlong `family`.
 - **check:** a live off-list credential is reported, and an expired or revoked
   one is not. A legacy reviewer row is reported and never refuses. `refuse`
-  stops startup. A near miss stops startup in `report` mode too.
+  stops startup. A near miss stops startup in `report` mode too. A live row
+  with a listed purpose but a minter outside its `minted_by` (an
+  agent-minted `security-champion`, written directly) is reported as
+  off-list and is not a near miss. Live rows named `auto-triage`,
+  `triage-helper`, `secrets-scan` and `ci-triage-watch` are reported and do
+  not stop startup in `report` mode.
 - **the existing suite:** 34 test files mint credentials. The ones that use
   the empty purpose or a test-only purpose move to a listed one. The change is
   mechanical: a default of `author` in the test helpers.
@@ -399,9 +495,9 @@ class in `approval-policy-v1.yaml`. That edit is itself a governance change.
 | Where it refuses | before routing, pure ASGI, behind the gate | in `adminauth` and in a dependency on each route | in the gate, before routing |
 | Beside the perimeter token | closed | closed | closed |
 | No gate configured | closed | closed | closed only because no gate becomes a startup error |
-| Exempt path | closed | closed where the dependency is | **open**: an exempt path skips the gate by definition |
+| Exempt path | closed | closed where the dependency is | **not covered**: an exempt path skips the gate by definition. None admits an agent today (measured); a future one would be outside the check |
 | 403 before routing (AC1 as written) | yes | **no**: after routing, and a bad body can answer 422 first | yes, except on exempt paths |
-| A route added later | refused to every agent until a purpose lists it | read-only purposes refused (as viewers); **writers admitted** unless the author adds the dependency | refused behind the gate; open on exempt paths |
+| A route added later | refused to every agent until a purpose lists it | read-only purposes refused (as viewers); **writers admitted** unless the author adds the dependency (B's meta-test catches a missing one in CI, not at run time) | refused behind the gate; open on exempt paths |
 | Code it touches | `gate.py` (`VerifierScope` becomes `PurposeScope`), `adminauth.py`, `main.py` | `adminauth.py`, plus the signatures of the 61 routes in 16 modules | `gate.py`, `config.py` and `main.py`, and every test that builds the app without a gate |
 | Size | M | L | S of code; L across the tests and the operator's habits |
 | Blast radius | every agent request: a wrong list refuses every agent at once | one route at a time | every deployment without a gate token stops starting |
@@ -410,12 +506,19 @@ class in `approval-policy-v1.yaml`. That edit is itself a governance change.
 **Recommendation: A.** It is the only option that meets AC1 on every carrier
 for every purpose, and the only one that is deny-by-default for routes nobody
 has written yet. B leaves every future write open to every writing purpose
-until someone remembers a dependency. C leaves exempt paths outside the check,
+until someone adds a dependency: its meta-test fails CI, but nothing refuses
+at run time. C leaves exempt paths outside the check,
 and turns a perimeter into the authorisation model the gate's own docstring
 says it is not. A is also #1284's mechanism, already reviewed and in
-production, widened from one purpose to the list. Its only input is the
-63020 file, which a person approves, so widening an agent's authority is
-always a person's change.
+production, widened from one purpose to the list. ("In production" was
+checked read-only on 2026-12-06: the running backend image is tagged with
+main's f80be71f, which contains #1284's 9917855d, and its `mykronos.agents`
+and `mykronos.gate` carry `VERIFIER_PURPOSE` and `VerifierScope`.) Its only
+input is the 63020 file, which a person approves, so widening an agent's authority is
+always a person's change. Ship it in two pull requests: the viewer downgrade
+first, then the layer, enforcing for `viewer` purposes and report-only for
+the writing purposes for one window, with the `minted_by` rule in it from
+the start (option A, "Delivery in two pull requests").
 
 #### Option A: one shared purpose-scope layer, driven by the allow-list
 
@@ -423,27 +526,41 @@ always a person's change.
   whether or not the gate is, behind the gate and before routing, exactly
   where `VerifierScope` is today. It parses the bearer as `HTTPBearer` does.
   For a request carrying an `mka_` bearer that resolves to a live credential:
-  1. a purpose not exactly listed gets a 403 ("not on the allow-list"). That
-     is stricter than #1284's fold, which held a near miss to reads.
-  2. a mutating method passes only when `(method, template)` is in the
-     purpose's `writes`. The template is found the way the router finds it:
-     the listed routes' own compiled `path_regex`, built once from
+  1. an off-list credential gets a 403 ("not on the allow-list"): a purpose
+     not exactly listed, **or a minter kind not in the purpose's
+     `minted_by`** (§1.2), by the same predicate as the deploy check. That
+     is stricter than #1284's fold, which held a near miss to reads. It also
+     refuses an agent-minted child named `security-champion` its parent's
+     missing `finding-dispositions` and `risk-acceptance-proposals`.
+  2. **GET is the only read method.** Every other method passes only when
+     `(method, template)` is in the purpose's `writes`. `writes` holds only
+     POST, PUT, PATCH and DELETE (§1.3, rule 4), so HEAD, OPTIONS and
+     websockets are refused to every purpose, `agent` and `viewer` alike: the
+     method is deny-by-default, as the path is. (Today HEAD and OPTIONS
+     answer 405 on all 203 `/api` paths for an `author` agent, beside the
+     token and with no gate; measured 2026-12-06, so nothing is lost.) The
+     template is found the way the router finds it: the listed routes' own
+     compiled `path_regex`, built once from
      `app.routes` and matched with `fullmatch` against `route_path`
      (`scope["path"]`). #1284 showed that a trailing newline gets past `$`;
      `fullmatch` does not let it. A path that matches nothing listed is
      refused.
   3. a GET passes when `reads` is `all`, or when it matches a listed read
-     group. HEAD, OPTIONS and websockets are refused to a `viewer`, as they
-     are to the verifier today.
+     group.
   4. each refusal writes one audit entry (`purpose.refused`), carrying the
      actor, the purpose, the method and the scrubbed route path. The 403 text
      is written only by this middleware, so a test that matches it proves the
-     layer answered.
+     layer answered. In report-only mode (below) the layer passes the
+     request and writes `purpose.would_refuse` instead.
 - **`adminauth`** serves every `viewer` purpose as `Role.VIEWER` on every
   carrier. That generalises the verifier downgrade and is the depth behind
   the 403: no `may_write` check can pass, and raw output stays withheld.
-  `agent` purposes stay `Role.AGENT`. `HumanDep` and the admin-only handlers
-  are untouched.
+  **That is a change to reads:** the eight `viewer` purposes lose raw
+  scanner output (`may_see_raw_output`), which `hubops-reviewer`,
+  `secrets`, `ci-triage` and `delivery` can read today beside the token.
+  `agent` purposes stay `Role.AGENT`, so `author` and `security-champion`
+  still read raw output, including the context around a secret finding.
+  `HumanDep` and the admin-only handlers are untouched.
 - **The gate** takes `AGENT_READ_PURPOSES` from `alone_at_gate`, still on
   person-minted credentials only. `AGENT_READ` stays its alone-read pattern,
   pinned equal to the `agent-read` group.
@@ -463,7 +580,8 @@ always a person's change.
   inventory generator's walk.
 - **Blast radius.** Every agent call. In particular, the writes not listed in
   §1.2 are refused to every agent from the day it ships. §1.2 lists 8 routes,
-  so 53 of the 61 are lost. That is the point, and the pull request lists
+  so 53 of the 61 are lost (two of the 53 are the retired groom routes,
+  which answer 410 anyway). That is the point, and the pull request lists
   them so the operator sees what agents lose.
 - **Test strategy.** Parametrised over the route table × the listed purposes
   × the carriers (alone, beside, no gate, exempt path, through the tunnel).
@@ -477,12 +595,29 @@ always a person's change.
 - **Rollback.** Revert the one pull request. #1284's `VerifierScope` comes
   back with it. Or, without a deploy of code, widen one purpose's `writes` in
   the file (a governance pull request, approved by a person).
-- **Delivery in two pull requests, if the operator wants the finding closed
-  sooner.** First, `adminauth` serves the `viewer` purposes as viewers (size
-  S). The authz matrix already proves that a viewer is refused every mutating
-  route except the read-only patchwork preview, so this alone closes the
-  finding for read-only purposes on all 61, after routing. Second, the layer
-  above.
+- **Delivery in two pull requests (recommended, as the security review
+  advised).**
+  1. **The viewer downgrade first.** `adminauth` serves the `viewer`
+     purposes as viewers (size S). The authz matrix already proves that a
+     viewer is refused every mutating route except the patchwork preview,
+     which writes nothing and is open to a viewer by design. So this first
+     pull request closes the finding for the read-only purposes on **60 of
+     the 61**, after routing, not on all 61: the preview stays callable by a
+     viewer until the layer ships, and AC1 as quoted says every mutating
+     route.
+  2. **Then the layer, enforcing for `viewer` purposes and report-only for
+     the writing ones for one window.** For every `viewer` purpose it
+     refuses from the day it ships. For the `agent` purposes (`author`,
+     `security-champion`) it runs report-only for one window: it lets the
+     request through and writes `purpose.would_refuse` to the audit log, with
+     the actor, purpose, method and scrubbed path. The audit log already
+     records every agent write with its purpose, so the `writes` lists in
+     §1.2 are then measured rather than estimated from "no recorded use"
+     (open question 2). After the window, a governance pull request adjusts
+     `writes` from the data and the layer enforces for every purpose. The
+     off-list rule in step 1 (a purpose not listed, or a minter outside
+     `minted_by`) enforces from the first day for every purpose; it is not
+     part of the report-only window.
 
 #### Option B: the role from the list, and per-route dependencies
 
@@ -529,14 +664,24 @@ always a person's change.
 
 - **A GET that writes escapes a method-based scope.** `GET
   /api/oracle/deploy-gate` set a latch and wrote the creep ledger until #1260
-  (D-185). A story should audit the GET handlers for writes, and the
+  (D-185). **One does today:** `GET /api/dashboard/repos/{repo_id}/governance`
+  stores the posture reading it fetched (`governance.remember`, then
+  `session.commit()`) on every successful read, for any principal. The
+  caller chooses when, not what, so it is Low, and it is not in
+  `AGENT_READ`. A story should audit the GET handlers for writes, and the
   inventory could flag a GET whose handler writes.
 - **Exempt paths are trusted to authenticate themselves.** A test should pin
   that every exempt route's guard is an ingestion token, a repo-read token,
   HMAC, `HumanDep`, or a read.
 - **Every purpose's token file sits where every agent session on the host can
   read it.** Separation between purposes is by process, not by the platform.
-  No option here changes that.
+  No option here changes that. So the design defends against mistakes and a
+  leaked credential, not against a hostile session on the host: after
+  Part 2, "a read-only purpose cannot write" is true of a credential, not of
+  a session that can read another purpose's file.
+- **Nothing runs the inventory's `--check`.** Follow-up: wire it into CI
+  when 63018's tests start to read the fixture. Until then the appendix is a
+  snapshot of main at 9651fc91.
 
 #### 2.2 STRIDE: the agent-credential trust boundary
 
@@ -553,11 +698,13 @@ then `adminauth`, then the handler.
 | | A path that the router serves but the check reads differently (`%0a`) | closed for `AGENT_READ`/`EXEMPT` by `\Z` (#1284) | n/a | `fullmatch` on the router's own regexes |
 | **R**epudiation | A write that cannot be tied to a purpose | handlers audit the actor; the purpose is on the credential row | a mint refusal names the rule | every refusal is audited with actor, purpose, method and path |
 | | A log line forged through the path or the family | the path is unscrubbed at three gate sites; `family` is unbounded; the root filter is the backstop | `family` is printable ASCII, at most 64 characters | `scrub` at every site (§2.3) |
-| **I**nformation disclosure | A read-only purpose reads raw scanner output | the verifier is a viewer; the others are agents beside the token | unchanged | every `viewer` purpose is served as a viewer |
+| **I**nformation disclosure | A read-only purpose reads raw scanner output | the verifier is a viewer; the others are agents beside the token | unchanged | every `viewer` purpose is served as a viewer and loses raw output; `author` and `security-champion` still read it, including the context around a secret finding |
 | | A refused agent learns which routes exist | a body 422 before a handler-level 403 | n/a | 403 before routing, the same answer for every path |
 | **D**enial of service | A bad list refuses every agent | n/a | load errors stop startup; the deploy switches back | same, plus `refuse` stops a deploy that would strand a live agent |
+| | An agent on the old image mints a near miss (`v3rifier`) again after each revoke, so every deploy of 63020 stops | n/a | Low, visible (the report names it, the audit log names the minter) and no worse than today: it lasts until a person revokes the minting agent's root credential, which the row's `lineage` names; step 0 (§1.6) finds it before the merge | ends once 63020 serves: mint refuses the spelling |
 | **E**levation of privilege | A read-only purpose writes beside the perimeter token or with no gate | **61 routes** (the finding) | unchanged (63020 changes no request-time check) | refused before routing |
 | | A writer writes routes outside its job | any agent writes all 61 | unchanged | `writes` only |
+| | A live credential holds a purpose its minter may not mint (an agent-minted `security-champion`) | any agent beside the token mints it; it writes the 61 | mint refuses it (`minted_by`, `may_mint`); a live one is off-list in the deploy check | off-list: refused at request time (option A, step 1) |
 | | An agent takes a person's decision | refused: 20 `HumanDep` and 6 admin-only handlers | unchanged | unchanged |
 
 #### 2.3 The gate's raw-path logging
@@ -595,8 +742,14 @@ LF or ESC in it.
    (`POST /api/dashboard/raise`)? Should a builder (`author`) also write
    regression tests (`POST .../regression-test`) or patchwork fixes? Should
    the security champion claim and snooze triage items?
-3. **Reads.** `all` keeps today's reads for every purpose except `verifier`.
-   Narrowing reads is a separate story, if wanted.
+3. **Reads.** `all` keeps today's set of GET routes for every purpose
+   except `verifier`, but **under option A reads do change**: the eight
+   `viewer` purposes are served as viewers and lose raw scanner output
+   (`may_see_raw_output`), which `hubops-reviewer`, `secrets`, `ci-triage`
+   and `delivery` read today beside the token. The two `agent` purposes,
+   `author` and `security-champion`, still read raw output, including the
+   context around a secret finding. Narrowing reads further is a separate
+   story, if wanted.
 4. **The production check (AC5) as drafted does not test the fix.** It
    names `POST /api/triage/auto-triage/run`, which is not a route: the
    auto-triage router is under `/api/dashboard`. Measured on main for
@@ -608,12 +761,30 @@ LF or ESC in it.
    deterministic auto-triage in production, which applies dispositions
    (D-169).
 
-   Proposed instead: with each read-only purpose's credential, with and
-   without the perimeter token, `DELETE /api/exposure/endpoints/<a random
-   uuid>` answers 403. Measured on main, beside the token, it answers 404:
-   the handler ran, which is the finding. It added no audit row and changed
-   nothing, because the endpoint does not exist. So a failed check is visible
-   and still harmless.
+   Proposed instead: with each read-only purpose's credential, send
+   `DELETE /api/exposure/endpoints/<a random uuid>`. The expected answers
+   under option A:
+
+   | Purpose | Beside the perimeter token | Alone at the gate |
+   |---|---|---|
+   | `delivery`, `verifier` (`alone_at_gate: true`) | 403, the purpose layer's text | 403, the gate's "reads only" |
+   | `hubops-reviewer`, `secrets`, `ux`, `ci-triage`, `docs`, `triage` | 403, the purpose layer's text | **401**, the gate's |
+
+   The layer sits behind the gate, and the gate answers first, so a
+   purpose that may not pass the gate alone gets the gate's 401 there, fix
+   or no fix. A check that expected 403 on both carriers for all eight would
+   fail a correct fix. Beside the token, assert on the 403's text, so the
+   layer's answer is told apart from a handler's. Measured on main, beside
+   the token, the request answers 404: the handler ran, which is the
+   finding. It added no audit row and changed nothing, because ids are
+   generated by the server and a random UUID names no endpoint. So a failed
+   check is visible and still harmless; a refusal writes one audit row and
+   one log line, which is the intended trace.
+
+   **Run it inside the operator's mint step,** on each freshly minted
+   read-only credential, beside the whoami proof. Then no agent ever holds
+   another purpose's token to run the check. `docs` and `triage` are checked
+   when they are first minted.
 5. **Option A in one pull request or two** (the viewer downgrade first)?
 
 ### Rejected
