@@ -606,24 +606,24 @@ async def publish(
     too. `listing` is the pass's, read once for the repository and used
     for each approval it rechecks instead of a listing per approval.
 
-    A superseded request posts nothing, with one exception: a base void
-    whose failure check GitHub did not hear is posted again
-    (`_unheard_base_void`, TheHub #62713), or the check would stay at the
-    success of an approval that no longer covers the diff.
+    A superseded request posts nothing, with one exception: a void GitHub
+    did not hear is posted again (`_unheard_void`, TheHub #62713, #62714),
+    or the check would stay at the success of an approval that no longer
+    covers the diff, or no longer speaks for the commit.
     """
-    unheard: tuple[str, str] | None = None
+    unheard: tuple[str | None, str, str] | None = None
     with db.session() as session:
         request = session.get(ApprovalRequest, request_id)
         if request is None or request.duty != DUTY:
             return None
         if request.state == "superseded":
-            unheard = _unheard_base_void(session, request)
+            unheard = _unheard_void(session, request)
             repo = str(request.evidence.get("repo", ""))
             sha = str(request.evidence.get("head_sha", ""))
     if unheard is not None:
-        void_title, void_summary = unheard
+        void_conclusion, void_title, void_summary = unheard
         return await _post(
-            db, github_factory, request_id, repo, sha, "superseded", "failure",
+            db, github_factory, request_id, repo, sha, "superseded", void_conclusion,
             void_title, void_summary,
         )
     with db.session() as session:
@@ -1034,12 +1034,19 @@ def _base_voids(session: Any, since: datetime) -> dict[str, tuple[str, datetime]
     }
 
 
-def _unheard_base_void(session: Any, request: ApprovalRequest) -> tuple[str, str] | None:
-    """The failure check to post again for a base void GitHub never heard:
-    the request was superseded because its base changed, the newest post
-    about it is that failure and it errored, and no request for the same
-    head has been opened since, whose own check speaks for it now.
-    Nothing else superseded is ever re-posted (TheHub #62713)."""
+def _unheard_void(
+    session: Any, request: ApprovalRequest
+) -> tuple[str | None, str, str] | None:
+    """The check to post again, (conclusion, title, summary), for a void
+    GitHub never heard: the newest post about it is the void's and it
+    errored, and no request for the same head has been opened since, whose
+    own check speaks for it now.
+
+    Two voids are re-posted (TheHub #62713, #62714): a base void, whose
+    check fails, and a retired approval that owes its commit a cleared
+    check (`CLEARS_CHECK`), unless another approval covers that commit
+    since. Nothing else superseded is ever re-posted.
+    """
     newest = (
         session.execute(
             select(ApprovalStamp)
@@ -1063,9 +1070,9 @@ def _unheard_base_void(session: Any, request: ApprovalRequest) -> tuple[str, str
         ).all()
     }
     found = dict(events.get(BASE_EVENT) or {})
-    if (events.get("superseded") or {}).get("reason") != "base_changed" or found.get(
-        "carried", True
-    ):
+    superseded = dict(events.get("superseded") or {})
+    base_void = superseded.get("reason") == "base_changed" and not found.get("carried", True)
+    if not base_void and not superseded.get(CLEARS_CHECK):
         return None
     newer = session.execute(
         select(ApprovalRequest.id).where(
@@ -1076,8 +1083,150 @@ def _unheard_base_void(session: Any, request: ApprovalRequest) -> tuple[str, str
     ).first()
     if newer is not None:
         return None
+    if not base_void:
+        if _approved_beside(session, request):
+            return None
+        number = int((request.evidence or {}).get("number") or 0)
+        return (None, *_cleared_check(request.id, number, superseded))
     found.pop("carried", None)
-    return _base_void_check(request.id, found, None)
+    return ("failure", *_base_void_check(request.id, found, None))
+
+
+# -- Retiring a live request (TheHub #62714) ----------------------------------
+
+#: Why a live request was retired with no decision made on it: its pull
+#: request moved on to another head, or was closed, or merged.
+HEAD_MOVED = "head_moved"
+CLOSED = "pull_request_closed"
+MERGED = "pull_request_merged"
+
+#: On the `superseded` event of a retired approval whose success may still be
+#: the check its commit shows, with no other approval there: the platform
+#: owes GitHub the post that takes the green off (`_clear`).
+CLEARS_CHECK = "clears_check"
+
+
+def _approved_beside(session: Any, request: ApprovalRequest) -> bool:
+    """Whether another approval of the same repository is at this request's
+    commit: the check there speaks for that one too."""
+    parsed = _parse_ref(str(request.subject_ref))
+    if parsed is None:
+        return False
+    repo, _, sha = parsed
+    return any(
+        (other := _parse_ref(str(ref))) is not None and other[0] == repo
+        for ref in session.execute(
+            select(ApprovalRequest.subject_ref).where(
+                ApprovalRequest.duty == DUTY,
+                ApprovalRequest.state == "approved",
+                ApprovalRequest.id != request.id,
+                ApprovalRequest.subject_ref.endswith(f"@{sha}", autoescape=True),
+            )
+        ).scalars()
+    )
+
+
+def _retire(
+    db: Any, request_ids: Collection[str], reason: str, **detail: Any
+) -> tuple[list[str], list[str]]:
+    """Supersede each of `request_ids` that is still live, for `reason`, with
+    `detail` on its chain: the ids retired, and those whose green must be
+    cleared (`_clear`).
+
+    The decisions stay as the record of what was approved. An approval is
+    the newest check on its commit until something else is posted there,
+    and GitHub shows it to any pull request whose head that commit is: one
+    opened there later, or this one moved back. While it was `approved`,
+    `_hold_shared_heads` held it for them; retired, nothing would. So an
+    approval whose success the check may still show, with no other approval
+    at the commit, clears it. One held, or never posted, shows no green.
+    """
+    retired: list[str] = []
+    clear: list[str] = []
+    if not request_ids:
+        return retired, clear
+    with db.session() as session:
+        for request in session.execute(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.id.in_(list(request_ids)),
+                ApprovalRequest.duty == DUTY,
+                ApprovalRequest.state.in_(LIVE),
+            )
+            .order_by(ApprovalRequest.created_at)
+        ).scalars():
+            was = request.state
+            last = _last_stamp(session, request.id)
+            clears = (
+                was == "approved"
+                and last is not None
+                and last.state == "approved"
+                and not _approved_beside(session, request)
+            )
+            request.state = "superseded"
+            payload: dict[str, Any] = {**detail, "reason": reason}
+            if clears:
+                payload[CLEARS_CHECK] = True
+                clear.append(request.id)
+            _append_event(session, request.id, "superseded", AUTO_REQUESTER.actor, payload)
+            if was == "approved" or reason != HEAD_MOVED:
+                db.audit(
+                    session,
+                    actor="platform",
+                    action="approval.retired",
+                    entity_type="approval_request",
+                    entity_id=request.id,
+                    reason=reason,
+                )
+            retired.append(request.id)
+    return retired, clear
+
+
+def _cleared_check(request_id: str, number: int, found: dict[str, Any]) -> tuple[str, str]:
+    """The check posted on the commit a retired approval leaves."""
+    if found.get("reason") == MERGED:
+        why = f"pull request #{number} was merged"
+    elif found.get("reason") == CLOSED:
+        why = f"pull request #{number} was closed"
+    else:
+        why = f"pull request #{number} moved on to `{str(found.get('head_sha') or '')[:12]}`"
+    return f"No longer approved here: {why}", "\n".join(
+        [
+            f"**Approval record** `{request_id}` approved pull request #{number} at this "
+            f"commit. Since then {why}, so that approval no longer speaks for this commit.",
+            "",
+            "GitHub keeps this check on the commit, not on a pull request, so a pull "
+            "request whose head is this commit would read the old approval as its own. "
+            "The check stays in progress until one is approved here: "
+            f"`POST {ROUTE}`.",
+        ]
+    )
+
+
+async def _clear(
+    db: Any, github_factory: GitHubClientFactory, request_ids: Collection[str]
+) -> None:
+    """Post the cleared check for each retired approval in `request_ids`. A
+    post GitHub does not take is retried by `publish_due` (`_unheard_void`)."""
+    for request_id in request_ids:
+        with db.session() as session:
+            request = session.get(ApprovalRequest, request_id)
+            if request is None:
+                continue
+            found = session.execute(
+                select(ApprovalEvent.payload)
+                .where(ApprovalEvent.request_id == request_id, ApprovalEvent.event == "superseded")
+                .order_by(ApprovalEvent.seq.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            evidence = dict(request.evidence or {})
+        title, summary = _cleared_check(
+            request_id, int(evidence.get("number") or 0), dict(found or {})
+        )
+        await _post(
+            db, github_factory, request_id, str(evidence.get("repo", "")),
+            str(evidence.get("head_sha", "")), "superseded", None, title, summary,
+        )
 
 
 async def rebind(
