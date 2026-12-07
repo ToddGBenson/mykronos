@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 
 from mykronos import (
     __version__,
+    agent_purposes,
     auto_triage,
     briefing_dm,
     briefing_exceptions,
@@ -418,6 +419,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # rest, including uvicorn's own request logging (spec 12 §8).
     logsafe.install()
     logsafe.demote_http_request_logs()
+    # D-187, TheHub #63020: the agent-purpose allow-list, checked against the
+    # routes this app serves. Any error stops startup: an agent's authority is
+    # never read from a file that does not parse. (No behaviour reads it yet.)
+    app.state.agent_purposes = agent_purposes.check_routes(
+        agent_purposes.cached_purpose_policy(settings.agent_purpose_policy_path),
+        agent_purposes.served_routes(app),
+    )
     app.state.catalog = Catalog(settings.datalake_dir)
     app.state.catalog.initialise()
     app.state.buffer = WriteAheadBuffer(settings.buffer_dir)

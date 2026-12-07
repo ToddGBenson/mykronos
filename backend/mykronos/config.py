@@ -457,6 +457,17 @@ class Settings(BaseSettings):
         ),
     )
 
+    agent_purpose_policy_path: Path = Field(
+        default_factory=lambda: (
+            Path(__file__).resolve().parents[2] / "agent-purpose-policy-v1.yaml"
+        ),
+        description=(
+            "The purposes an agent credential may carry, each with its route scope "
+            "(D-187, TheHub #63020). At the repo root and reviewed as governance; "
+            "startup stops if it does not load."
+        ),
+    )
+
     pull_request_auto_request_repos: list[str] = Field(
         default_factory=lambda: ["ToddGBenson/TheHub"],
         description=(

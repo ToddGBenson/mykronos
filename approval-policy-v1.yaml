@@ -121,6 +121,8 @@ duties:
         - "backend/mykronos/approvals/**"   # the engine that enforces all of this
         - "backend/mykronos/adminauth.py"
         - "backend/mykronos/agents.py"
+        - "backend/mykronos/agent_purposes.py"  # the purpose allow-list's loader (D-187, TheHub #63020)
+        - "backend/mykronos/gate.py"             # the perimeter gate and who passes it alone
         - "scripts/approval-queue.ps1"        # the operator's approval queue (D-149)
         - "scripts/approval_queue.py"         # ...and the logic it routes and checks with
         - "scripts/check_decision_numbers.py" # ...and its decision-number guard (D-158)

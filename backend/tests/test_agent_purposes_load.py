@@ -30,9 +30,9 @@ from mykronos.config import Settings
 from tests.test_verifier_purpose import READ_ROUTES, SERVED
 
 try:
-    from mykronos import agent_purposes as AP
+    from mykronos import agent_purposes as ap
 except ImportError:  # red on main: the module does not exist yet
-    AP = None  # type: ignore[assignment]
+    ap = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = ROOT / "agent-purpose-policy-v1.yaml"
@@ -41,21 +41,21 @@ SERVED_KEYS = frozenset(f"{m} {p}" for m, p in SERVED)
 
 @pytest.fixture(autouse=True)
 def _the_module_exists() -> None:
-    assert AP is not None, "mykronos.agent_purposes does not exist"
+    assert ap is not None, "mykronos.agent_purposes does not exist"
 
 
 def _real() -> dict[str, Any]:
     return yaml.safe_load(POLICY.read_text(encoding="utf-8"))
 
 
-def _load(doc: dict[str, Any], tmp_path: Path) -> AP.PurposePolicy:
+def _load(doc: dict[str, Any], tmp_path: Path) -> ap.PurposePolicy:
     path = tmp_path / "agent-purpose-policy-v1.yaml"
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    return AP.load_purpose_policy(path, served=SERVED_KEYS)
+    return ap.load_purpose_policy(path, served=SERVED_KEYS)
 
 
 def _refused(doc: dict[str, Any], tmp_path: Path, words: str) -> None:
-    with pytest.raises(AP.PurposePolicyError) as err:
+    with pytest.raises(ap.PurposePolicyError) as err:
         _load(doc, tmp_path)
     assert words in str(err.value), str(err.value)
 
@@ -67,7 +67,7 @@ def _viewer(**over: Any) -> dict[str, Any]:
 
 # -- the real file -----------------------------------------------------------------
 def test_the_real_file_loads_against_the_served_routes() -> None:
-    policy = AP.load_purpose_policy(POLICY, served=SERVED_KEYS)
+    policy = ap.load_purpose_policy(POLICY, served=SERVED_KEYS)
     assert policy.version == "agent-purposes-v1.0"
     assert set(policy.purposes) == {
         "author", "security-champion", "delivery", "verifier", "hubops-reviewer", "secrets",
@@ -75,15 +75,15 @@ def test_the_real_file_loads_against_the_served_routes() -> None:
 
 
 def test_every_listed_route_is_served() -> None:
-    policy = AP.load_purpose_policy(POLICY)
+    policy = ap.load_purpose_policy(POLICY)
     for group, routes in policy.route_groups.items():
         assert set(routes) <= SERVED_KEYS, (group, set(routes) - SERVED_KEYS)
 
 
 def test_the_proposed_list_has_no_collision() -> None:
     """§1.3: no pair of the eleven names collides by any of the three tests."""
-    policy = AP.load_purpose_policy(POLICY)
-    assert {n: AP.skeleton(n) for n in policy.purposes} == {
+    policy = ap.load_purpose_policy(POLICY)
+    assert {n: ap.skeleton(n) for n in policy.purposes} == {
         "author": "author", "security-champion": "securitychampion",
         "platform-reviewer": "piatformreviewer", "delivery": "deiivery",
         "verifier": "verifier", "hubops-reviewer": "hubopsreviewer", "secrets": "secrets",
@@ -91,20 +91,20 @@ def test_the_proposed_list_has_no_collision() -> None:
 
 
 def test_the_policy_is_frozen() -> None:
-    policy = AP.load_purpose_policy(POLICY)
+    policy = ap.load_purpose_policy(POLICY)
     with pytest.raises(dataclasses.FrozenInstanceError):
         policy.purposes["author"].role = "viewer"  # type: ignore[misc]
 
 
 # -- §1.7: the file and the code cannot drift apart before Part 2 -------------------
 def test_alone_at_gate_is_the_gates_agent_read_purposes() -> None:
-    policy = AP.load_purpose_policy(POLICY)
+    policy = ap.load_purpose_policy(POLICY)
     alone = {n for n, p in policy.purposes.items() if p.alone_at_gate}
     assert alone == set(gate.AGENT_READ_PURPOSES)
 
 
 def test_agent_read_is_the_pinned_verifier_read_routes() -> None:
-    policy = AP.load_purpose_policy(POLICY)
+    policy = ap.load_purpose_policy(POLICY)
     assert set(policy.route_groups["agent-read"]) == set(READ_ROUTES)
 
 
@@ -141,8 +141,8 @@ def test_rule_2_a_name_outside_the_pattern_is_refused(tmp_path: Path, name: str)
 
 def test_rule_2_is_a_full_match_so_a_trailing_newline_fails() -> None:
     """`$` matches before a final newline; `\\Z` does not (§1.3 rule 2, §2.2)."""
-    assert AP.valid_name("author")
-    assert not AP.valid_name("author\n")
+    assert ap.valid_name("author")
+    assert not ap.valid_name("author\n")
 
 
 # -- rule 3: no two names are confusable ---------------------------------------------
@@ -152,30 +152,30 @@ SKELETON_VERIFIER = ["v3rifier", "verlfier", "veriphier", "verip-hier", "verip_h
 
 @pytest.mark.parametrize("name", SKELETON_VERIFIER)
 def test_rule_3_these_read_as_verifier(name: str) -> None:
-    assert AP.skeleton(name) == "verifier", name
+    assert ap.skeleton(name) == "verifier", name
 
 
 def test_rule_3_the_digraphs_are_read_after_the_drop() -> None:
     """Read before non-letters are dropped, `verip-hier` would stay `veriphier`:
     two edits from `verifier`, so no collision."""
-    assert AP.skeleton("verip-hier") == AP.skeleton("verip_hier") == "verifier"
-    assert AP.skeleton("rn") == "m" and AP.skeleton("vv") == "w"
+    assert ap.skeleton("verip-hier") == ap.skeleton("verip_hier") == "verifier"
+    assert ap.skeleton("rn") == "m" and ap.skeleton("vv") == "w"
 
 
 @pytest.mark.parametrize("name", [*SKELETON_VERIFIER, "verifiers", "verifer"])
 def test_rule_3_each_collides_with_verifier(name: str) -> None:
-    assert AP.collision(name, "viewer", "verifier", "viewer")
+    assert ap.collision(name, "viewer", "verifier", "viewer")
 
 
 def test_rule_3_a_writer_containing_a_viewer_collides() -> None:
-    assert AP.collision("verifier-agent", "agent", "verifier", "viewer")
-    assert not AP.collision("verifier-agent", "viewer", "verifier", "viewer"), (
+    assert ap.collision("verifier-agent", "agent", "verifier", "viewer")
+    assert not ap.collision("verifier-agent", "viewer", "verifier", "viewer"), (
         "containment is an agent-over-viewer rule")
 
 
 def test_rule_3_short_names_need_equal_skeletons() -> None:
-    assert not AP.collision("docs", "viewer", "dogs", "viewer"), "one edit, but under six letters"
-    assert not AP.collision("verification-bot", "viewer", "verifier", "viewer")
+    assert not ap.collision("docs", "viewer", "dogs", "viewer"), "one edit, but under six letters"
+    assert not ap.collision("verification-bot", "viewer", "verifier", "viewer")
 
 
 @pytest.mark.parametrize("name,role", [("v3rifier", "viewer"), ("verlfier", "viewer"),
@@ -265,8 +265,8 @@ def test_rule_7_no_writes_group_names_a_person_only_route() -> None:
     app = create_app(Settings(datalake_dir=unused / "datalake",
                               database_url=f"sqlite:///{(unused / 'mykronos.db').as_posix()}",
                               run_compaction_in_background=False, run_jobs_in_background=False))
-    policy = AP.load_purpose_policy(POLICY)
-    human_only = AP.person_only_routes(app)
+    policy = ap.load_purpose_policy(POLICY)
+    human_only = ap.person_only_routes(app)
     written = {r for p in policy.purposes.values() for g in p.writes
                for r in policy.route_groups[g]}
     assert human_only, "the person-only routes were found"
@@ -281,25 +281,25 @@ def test_rule_7_no_writes_group_names_a_person_only_route() -> None:
     (SimpleNamespace(platform_started=None, lineage=None), "human"),
 ])
 def test_minter_kind_reads_the_row_as_the_gate_does(row: Any, kind: str) -> None:
-    assert AP.minter_kind(row) == kind
+    assert ap.minter_kind(row) == kind
 
 
 def test_off_list_is_an_unlisted_purpose_or_a_minter_outside_minted_by() -> None:
-    policy = AP.load_purpose_policy(POLICY)
-    assert not AP.is_off_list("author", "agent", policy)
-    assert AP.is_off_list("security-champion", "agent", policy), "an agent-minted champion"
-    assert AP.is_off_list("helper", "human", policy)
-    assert AP.is_off_list("", "human", policy)
-    assert AP.is_off_list("platform-reviewer", "human", policy)
+    policy = ap.load_purpose_policy(POLICY)
+    assert not ap.is_off_list("author", "agent", policy)
+    assert ap.is_off_list("security-champion", "agent", policy), "an agent-minted champion"
+    assert ap.is_off_list("helper", "human", policy)
+    assert ap.is_off_list("", "human", policy)
+    assert ap.is_off_list("platform-reviewer", "human", policy)
 
 
 def test_a_near_miss_is_a_viewer_lookalike_and_never_containment() -> None:
-    policy = AP.load_purpose_policy(POLICY)
+    policy = ap.load_purpose_policy(POLICY)
     for name in ("v3rifier", "verlfier", "veriphier", "verifiers", "deiivery"):
-        assert AP.near_miss(name, policy), name
+        assert ap.near_miss(name, policy), name
     for name in ("verifier", "auto-triage", "triage-helper", "secrets-scan",
                  "ci-triage-watch", "verification-bot", "author"):
-        assert not AP.near_miss(name, policy), name
+        assert not ap.near_miss(name, policy), name
 
 
 # -- a1: it ships, and is governed -----------------------------------------------------
@@ -344,11 +344,10 @@ def test_a_broken_file_stops_startup(tmp_path: Path) -> None:
     doc = copy.deepcopy(_real())
     doc["version"] = "nope"
     bad.write_text(yaml.safe_dump(doc), encoding="utf-8")
-    AP.cached_purpose_policy.cache_clear()
+    ap.cached_purpose_policy.cache_clear()
     app = create_app(Settings(datalake_dir=tmp_path / "lake",
                               database_url=f"sqlite:///{(tmp_path / 'db.sqlite').as_posix()}",
                               run_compaction_in_background=False, run_jobs_in_background=False,
                               agent_purpose_policy_path=bad))
-    with pytest.raises(AP.PurposePolicyError):
-        with TestClient(app):
-            pass
+    with pytest.raises(ap.PurposePolicyError), TestClient(app):
+        pass
