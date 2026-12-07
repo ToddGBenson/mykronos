@@ -104,7 +104,8 @@ function global:docker {
         if ($services.Count -eq 0) { $services = @('mykronos-backend', 'mykronos-frontend') }
         foreach ($n in $services) {
             $state = $(if (@($W.composeLeavesCreated) -contains $n) { 'created' } else { 'running' })
-            $W.containers[$n] = @{ state = $state; health = 'healthy'; image = $W.latest[$n] }
+            $image = $(if ($W.composeImage -and $W.composeImage[$n]) { $W.composeImage[$n] } else { $W.latest[$n] })
+            $W.containers[$n] = @{ state = $state; health = 'healthy'; image = $image }
             if ($state -eq 'created') { $global:LASTEXITCODE = 1 }
         }
         return
@@ -151,7 +152,7 @@ exit $code
         # deploy.ps1 -Restore over the fake host. -Containers: name ->
         # @{ state; health; image } (a name left out is absent).
         param([hashtable]$Containers, [string]$Tag = $script:Prev, [hashtable]$Latest = $null,
-            [string[]]$ComposeLeavesCreated = @(), [switch]$StartFails)
+            [string[]]$ComposeLeavesCreated = @(), [switch]$StartFails, [hashtable]$ComposeImage = @{}, [switch]$NoStart)
         if (-not $Latest) {
             # After a switch-back, :latest is the previous images again.
             $Latest = @{ 'mykronos-backend' = $script:PrevBack; 'mykronos-frontend' = $script:PrevFront }
@@ -166,10 +167,12 @@ exit $code
             args = @{ Tag = $Tag; Restore = $true; GateWaitMinutes = 0; Registry = 'localhost:5000' }
             containers = $Containers; latest = $Latest; composeLeavesCreated = $ComposeLeavesCreated
             startFails = [bool]$StartFails
+            composeImage = $ComposeImage
             stampOf = @{ $script:PrevBack = $script:Prev; $script:PrevFront = $script:Prev
                 $script:NewBack = $script:New; $script:NewFront = $script:New
                 $script:ThirdBack = $script:Third; $script:ThirdFront = $script:Third }
         }
+        if ($NoStart) { $world.args['NoStart'] = $true }
         $worldPath = Join-Path $out 'world.json'
         $world | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $worldPath -Encoding ascii
         $log = Join-Path $out 'output.log'
@@ -261,6 +264,44 @@ Describe 'deploy.ps1 -Restore resumes a switch-back that left a container unstar
         $absent.Kind | Should -Be 'restore_refused'
         $absent.Text | Should -Match 'mykronos-frontend:latest'
         @($absent.Ledger | Where-Object { $_.event -eq 'refused' })[-1].kind | Should -Be 'restore_refused'
+    }
+
+    It 'F2: a frontend recreated on another sha than the vetted :latest is never started by the health wait' {
+        # The :latest the plan vetted carries the previous sha; by the time
+        # compose recreates the container, it resolves to another image (a
+        # retag under the lock). It is left created, and nothing may start it.
+        $r = Invoke-Restore -Containers @{ 'mykronos-backend' = (Box running $script:PrevBack) } `
+            -ComposeLeavesCreated @('mykronos-frontend') -ComposeImage @{ 'mykronos-frontend' = $script:NewFront }
+        $r.Code | Should -Not -Be 0
+        $r.Calls | Should -Not -Contain 'start mykronos-frontend'
+        $r.After.containers['mykronos-frontend'].state | Should -Be 'created'
+        $r.After.containers['mykronos-frontend'].image | Should -Be $script:NewFront
+        @($r.Ledger | Where-Object { $_.event -eq 'resumed' })[0].ok | Should -BeFalse
+    }
+
+    It 'F3: -Restore -NoStart on a resume refuses before anything is written or moved' {
+        $r = Invoke-Restore -NoStart -Containers @{
+            'mykronos-backend'  = (Box running $script:PrevBack)
+            'mykronos-frontend' = (Box created $script:PrevFront)
+        }
+        $r.Code | Should -Not -Be 0
+        $r.Kind | Should -Be 'usage'
+        $r.Text | Should -Match '-NoStart'
+        $r.Moved | Should -BeNullOrEmpty
+        @($r.Ledger | Where-Object { $_.event -in @('restore', 'resumed') }) | Should -BeNullOrEmpty
+        $r.After.containers['mykronos-frontend'].state | Should -Be 'created'
+    }
+
+    It 'F4: a backend that is itself created is not said to be running; the resume starts both' {
+        $r = Invoke-Restore -Containers @{
+            'mykronos-backend'  = (Box created $script:PrevBack)
+            'mykronos-frontend' = (Box created $script:PrevFront)
+        }
+        $r.Code | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Not -Match 'the backend already runs'
+        $r.Text | Should -Match 'the backend carries it'
+        $r.Calls | Should -Contain 'start mykronos-backend'
+        $r.Calls | Should -Contain 'start mykronos-frontend'
     }
 }
 
@@ -354,8 +395,27 @@ Describe 'the way back is described as it now works (TheHub #63047, D2 and D3)' 
         $runbook = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../../docs/OPERATOR-TASKS.md') -Raw
         $runbook | Should -Match '### Switch-back left a container unstarted'
         $runbook | Should -Match '\| `restore_resume` \|'
-        $runbook | Should -Match '-Restore -GateWaitMinutes 0'
+        $runbook | Should -Match '-Registry localhost:5000 -Restore -GateWaitMinutes 0'
         $script:DeployText | Should -Match 'kind = "restore_resume"'
+    }
+
+    It 'F1: no runbook or deploy script prints a whole container environment' {
+        $root = Join-Path $PSScriptRoot '../../..'
+        $files = @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Recurse -Filter *.md) +
+            @(Get-ChildItem -LiteralPath (Join-Path $root 'deploy') -Recurse -Include *.ps1, *.sh, *.md -File |
+                Where-Object { $_.FullName -notmatch '[\/]tests[\/]' })
+        $bad = foreach ($f in $files) {
+            foreach ($line in (Get-Content -LiteralPath $f.FullName)) {
+                # A line that dumps the environment: docker exec ... env, printenv with no name,
+                # or a Config.Env inspect that nothing filters or assigns to a variable.
+                if ($line -match 'docker (compose )?exec .*\b(env|printenv)\s*(\||$|`)' -or
+                    ($line -match 'docker inspect' -and $line -match 'Config\.Env' -and
+                    $line -notmatch 'Select-String|\$\w+\s*=|\|\s*(grep|findstr)')) {
+                    "$($f.Name): $($line.Trim())"
+                }
+            }
+        }
+        @($bad) | Should -BeNullOrEmpty -Because ($bad -join "`n")
     }
 
     It 'D3: the -NoFast help no longer says the -Restore rollback simply still runs' {

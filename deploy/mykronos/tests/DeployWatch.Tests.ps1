@@ -464,6 +464,42 @@ Describe 'Invoke-DeploySwitchBack: a container compose left created is started, 
         $r.Detail | Should -Match 'mykronos-frontend'
     }
 
+    It 'F6: starts the BACKEND compose left created on the previous image, and leaves the running frontend alone' {
+        $script:LeftCreated = @('mykronos-backend')
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeTrue -Because $r.Detail
+        $script:Calls | Should -Contain 'start mykronos-backend'
+        $script:Calls | Should -Not -Contain 'start mykronos-frontend'
+        $script:Box['mykronos-backend'].State | Should -Be 'running'
+        $script:Box['mykronos-backend'].Image | Should -Be $script:PrevBack
+        $r.Detail | Should -Match 'started mykronos-backend'
+    }
+
+    It 'F6: starts BOTH containers compose left created on their previous images' {
+        $script:LeftCreated = @('mykronos-backend', 'mykronos-frontend')
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeTrue -Because $r.Detail
+        $script:Calls | Should -Contain 'start mykronos-backend'
+        $script:Calls | Should -Contain 'start mykronos-frontend'
+        $script:Box['mykronos-backend'].State | Should -Be 'running'
+        $script:Box['mykronos-frontend'].State | Should -Be 'running'
+        $r.Detail | Should -Match 'started mykronos-backend, mykronos-frontend'
+    }
+
+    It 'F4: the success detail gives each container its own stamp, not the backend''s for both' {
+        $frontPrev = '22c9b4a4' + ('c' * 32)
+        $script:StampOf[$script:PrevFront] = $frontPrev
+        $script:LeftCreated = @()
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -PreviousFrontendSha $frontPrev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeTrue -Because $r.Detail
+        $r.Detail | Should -Match 'mykronos-backend on 11c9b4a4bbbb'
+        $r.Detail | Should -Match 'mykronos-frontend on 22c9b4a4cccc'
+        $r.Detail | Should -Not -Match 'again on both containers'
+    }
+
     It 'AC1: when the start fails, names the container and the state it was left in' {
         $script:StartFails = $true
         $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `

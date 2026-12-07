@@ -665,9 +665,9 @@ it still fails. If one is still left unstarted:
 1. Let the watcher's rollback run, or run it by hand from the production
    checkout (it takes the deploy lock):
 
-       .\deploy\mykronos\deploy.ps1 -Tag <previous sha> -Restore -GateWaitMinutes 0
+       .\deploy\mykronos\deploy.ps1 -Tag <previous sha> -Registry localhost:5000 -Restore -GateWaitMinutes 0
 
-   The backend already runs the previous sha, so this RESUMES
+   The backend already carries the previous sha, so this RESUMES
    (`RESTORE RESUME (kind=restore_resume)` in the output and the rollback log):
    it starts each container on that sha that is `created` or `exited`,
    recreates a missing one with `compose up -d --no-deps <service>` from a
@@ -681,8 +681,14 @@ it still fails. If one is still left unstarted:
    a container forward and never touches a third sha. Read the refusal: it
    names the container, its state and the sha it is on. Then decide by hand:
    `docker start mykronos-frontend` only after
-   `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mykronos-frontend`
+   `docker exec mykronos-frontend printenv MYKRONOS_BUILD_SHA`
    shows the previous sha, or a deliberate `-Tag <sha> -AllowDowngrade`.
+   `docker exec` needs a running container; for one that is `created` or
+   `exited`, read the same single variable from its image config with
+   `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mykronos-frontend | Select-String '^MYKRONOS_BUILD_SHA='`
+   (the filter keeps every other line off the screen). Never print a
+   container's whole environment: the frontend's carries the admin and gate
+   tokens.
 
 3. Confirm: both containers `running` and `healthy`, and
    `docker exec mykronos-backend printenv MYKRONOS_BUILD_SHA` is the previous

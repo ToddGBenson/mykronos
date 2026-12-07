@@ -451,13 +451,13 @@ function Invoke-DeploySwitchBack {
     # which commit; the image id, read the same way it was read before the
     # swap, says it is exactly the image that ran then.
     $stamp = Get-BackendStamp
+    $frontStamp = Get-ContainerStamp -Name 'mykronos-frontend'
     if (-not (Test-SameCommit $stamp $PreviousSha)) {
         return (& $fail "the backend reports '$stamp', not $PreviousSha, after the switch-back")
     }
     # [TheHub #63047, D2] The frontend against its OWN stamp from before the
     # swap, not the backend's sha.
     if ($frontWant) {
-        $frontStamp = Get-ContainerStamp -Name 'mykronos-frontend'
         if (-not (Test-SameCommit $frontStamp $frontWant)) {
             return (& $fail ("mykronos-frontend reports '$frontStamp', not $frontWant, after the " +
                     "switch-back: only the backend went back"))
@@ -474,7 +474,11 @@ function Invoke-DeploySwitchBack {
             return (& $fail "$($pair[0]) runs image $id, not the previous $($pair[1]), after the switch-back")
         }
     }
-    $done = "running $stamp again on both containers, the previous image ids, healthy ($($health.Detail))"
+    # [TheHub #63047, review F4] Each container's own stamp: the frontend's
+    # can legitimately differ from the backend's.
+    $shortBack = "$stamp".Substring(0, [Math]::Min(12, "$stamp".Length))
+    $shortFront = "$frontStamp".Substring(0, [Math]::Min(12, "$frontStamp".Length))
+    $done = "mykronos-backend on $shortBack and mykronos-frontend on $shortFront again, the previous image ids, healthy ($($health.Detail))"
     if ($notes.Count -gt 0) { $done += "; $($notes -join '; ')" }
     return [pscustomobject]@{ Ok = $true; Detail = $done }
 }
@@ -605,7 +609,13 @@ function Invoke-RestoreResume {
             }
         }
     }
-    $health = Wait-DeployHealthy
+    # [TheHub #63047, review F2] The health wait may start a frontend left
+    # created, but only on the image this resume vetted: the frontend as it
+    # stands now, if it carries -Previous. Any other container (another sha,
+    # or none) gets a value no image id equals, so it is never started.
+    $front = Get-ContainerBox -Name 'mykronos-frontend'
+    $vetted = $(if ($front.Exists -and $front.Image -and "$($front.Stamp)".ToLowerInvariant() -ceq $Previous.ToLowerInvariant()) { $front.Image } else { 'no-vetted-image' })
+    $health = Wait-DeployHealthy -FrontendImage $vetted
     $after = @(foreach ($n in $script:DeployWatchContainers) { Get-ContainerBox -Name $n })
     foreach ($b in $after) {
         if ($b.State -ne 'running' -or "$($b.Stamp)".ToLowerInvariant() -cne $Previous.ToLowerInvariant()) {
