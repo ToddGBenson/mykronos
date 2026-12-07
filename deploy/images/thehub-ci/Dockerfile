@@ -16,7 +16,8 @@
 #           of develop's requirements have cp314 manylinux wheels, so it
 #           compiles nothing; the stage keeps the build honest if one stops);
 #   node    fetches the official node build pr-gates pins (version and sha256,
-#           checked before unpacking) and keeps bin/node only: no npm, and no
+#           checked before unpacking; python's tarfile reads the .xz, as the
+#           slim base has no xz) and keeps bin/node only: no npm, and no
 #           Debian nodejs, libnode or node-undici (#358's tests need node, not
 #           Debian's);
 #   final   the base, git, postgresql and its pgvector, ICU, pwsh 7.5.13 by
@@ -76,7 +77,8 @@ RUN NODE_VERSION=24.22.3 \
     && python -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
        "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_NAME}.tar.xz" "$TXZ" \
     && echo "${NODE_SHA256}  ${TXZ}" | sha256sum -c - \
-    && tar -xJf "$TXZ" -C /tmp \
+    && python -c 'import sys, tarfile; t = tarfile.open(sys.argv[1], "r:xz"); t.extract(sys.argv[2] + "/bin/node", "/tmp", filter="data")' \
+       "$TXZ" "$NODE_NAME" \
     && install -m 0755 "/tmp/${NODE_NAME}/bin/node" /usr/local/bin/node \
     && test "$(/usr/local/bin/node --version)" = "v${NODE_VERSION}"
 

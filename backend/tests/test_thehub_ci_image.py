@@ -597,7 +597,8 @@ def test_node_is_the_lanes_pinned_official_binary() -> None:
     assert f"NODE_VERSION={version}" in code
     for arch, sha in shas.items():
         assert sha in code, f"the {arch} sha256 of node {version}"
-    assert re.search(r"sha256sum -c -[^\n]*\n(?:.*\n)*?.*tar -x", code), "checked, then unpacked"
+    assert re.search(r"sha256sum -c -[^\n]*\n(?:.*\n)*?.*(?:tar -x|tarfile)", code), (
+        "checked, then unpacked")
     assert "nodejs.org/dist/v${NODE_VERSION}" in code
     assert "COPY --from=node" in _stages()[-1]
 
