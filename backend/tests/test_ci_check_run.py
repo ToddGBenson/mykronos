@@ -897,10 +897,17 @@ class TestReportDoesNotBlockTheLoop:
         assert len(self.WORST.encode()) == 4095 <= 4096
         clock = time.perf_counter
 
-        ordinary = min([await self._stall_reporting(client, github, self.ORDINARY, clock)
-                        for _ in range(3)])
-        worst = min([await self._stall_reporting(client, github, self.WORST, clock)
-                     for _ in range(3)])
+        # Interleaved, so a burst of load on a busy runner (TheHub #63042) costs
+        # both sides alike instead of landing on whichever ran during it.
+        ordinary_stalls: list[float] = []
+        worst_stalls: list[float] = []
+        for _ in range(5):
+            ordinary_stalls.append(
+                await self._stall_reporting(client, github, self.ORDINARY, clock)
+            )
+            worst_stalls.append(await self._stall_reporting(client, github, self.WORST, clock))
+        ordinary = min(ordinary_stalls)
+        worst = min(worst_stalls)
 
         assert worst < ordinary * 5 + 0.015, (
             f"worst-case detail stalled the loop {worst * 1000:.1f} ms against "

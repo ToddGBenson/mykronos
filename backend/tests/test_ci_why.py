@@ -9,6 +9,7 @@ degrades to "reason unavailable" instead of failing the page.
 
 from __future__ import annotations
 
+import gc
 import json
 import random
 import re
@@ -159,16 +160,87 @@ class TestACredentialGluedToAWordIsStillMasked:
         assert mask_credentials("id x_ghp_" + "A" * 20 + " end") == "id x_[redacted] end"
 
 
-def _best_of(fn: Callable[[str], str], text: str, *, rounds: int = 5, calls: int = 4) -> float:
-    """The fastest of `rounds` timings of `calls` calls: the one least disturbed
-    by whatever else the machine was doing."""
-    best = float("inf")
-    for _ in range(rounds):
+#: A timing shorter than this is mostly the clock and the scheduler, so every
+#: timed batch is grown until it takes at least this long (TheHub #63042).
+_MIN_TIMING = 0.005
+#: Rounds per size. Each round times every size once, in turn, so a burst of
+#: contention costs each size about the same instead of landing on one side.
+_ROUNDS = 7
+#: One call over this long is a failure, not a slow sample: a quadratic masker
+#: on 16 KB of hostile text must end the test, not stall the lane.
+_CALL_CAP = 2.0
+_MAX_CALLS = 1 << 20
+
+
+def _over_the_cap(per_call: float, size: int) -> str:
+    return f"one call on {size} bytes took {per_call:.1f} s, over the {_CALL_CAP:g} s cap"
+
+
+def _calls_for(fn: Callable[[str], str], text: str) -> int:
+    """How many calls make one timed batch last at least `_MIN_TIMING`."""
+    calls = 1
+    while True:
         start = time.perf_counter()
         for _ in range(calls):
             fn(text)
-        best = min(best, (time.perf_counter() - start) / calls)
-    return best
+        elapsed = time.perf_counter() - start
+        assert elapsed / calls < _CALL_CAP, _over_the_cap(elapsed / calls, len(text))
+        if elapsed >= _MIN_TIMING or calls >= _MAX_CALLS:
+            return calls
+        calls *= 2
+
+
+def _best_of_each(
+    fn: Callable[[str], str], texts: list[str], *, rounds: int = _ROUNDS
+) -> list[float]:
+    """The fastest per-call time for each text: the sample least disturbed by
+    whatever else the machine was doing.
+
+    Each batch is sized to last at least `_MIN_TIMING`, the rounds interleave
+    the texts, and the collector is off while timing, so a pause lands on one
+    sample and not on a whole size."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        calls = [_calls_for(fn, text) for text in texts]
+        best = [float("inf")] * len(texts)
+        for _ in range(rounds):
+            for i, text in enumerate(texts):
+                start = time.perf_counter()
+                for _ in range(calls[i]):
+                    fn(text)
+                per_call = (time.perf_counter() - start) / calls[i]
+                assert per_call < _CALL_CAP, _over_the_cap(per_call, len(text))
+                best[i] = min(best[i], per_call)
+        return best
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+#: The text grows to about 4 and about 16 times its first size, and the cost
+#: may grow by less than 8 and 32 times. Linear work costs about 4 and 16
+#: times as much; quadratic work about 16 and 256. Each bound is twice the
+#: linear figure, so a noisy sample passes and a quadratic one cannot.
+_GROWTH_BOUNDS = (8, 32)
+
+
+def _assert_grows_linearly(
+    fn: Callable[[str], str],
+    build: Callable[[int], str],
+    name: str,
+    *,
+    sizes: tuple[int, int, int],
+    rounds: int = _ROUNDS,
+) -> None:
+    """Fail when `fn` costs more than the bounds on about 4 and 16 times the text."""
+    times = _best_of_each(fn, [build(size) for size in sizes], rounds=rounds)
+    for size, took, bound in zip(sizes[1:], times[1:], _GROWTH_BOUNDS, strict=True):
+        assert took / times[0] < bound, (
+            f"{name}: {size} bytes took {took * 1000:.2f} ms against "
+            f"{times[0] * 1000:.2f} ms for {sizes[0]}, {took / times[0]:.1f} times as long "
+            f"(limit {bound})"
+        )
 
 
 def _repeat(unit: str, size: int) -> str:
@@ -217,25 +289,20 @@ class TestMaskingIsLinear:
     match runs, in a thread or not. The cost has to come out of the pattern.
 
     The test is about growth, not about a speed, so it holds on a slow runner:
-    the same input at a quarter of the size. Linear work takes about 4 times
-    as long on four times the text and quadratic takes about 16, and the bound
-    sits between at 8. Each side is the best of several rounds.
+    the same input at three sizes, 1023, 4095 and 16383 bytes. Linear work
+    takes about 4 and 16 times as long on 4 and 16 times the text, quadratic
+    takes about 16 and 256, and the bounds sit between at 8 and 32. Each size
+    is the best of seven rounds that interleave the sizes, each timing lasts at
+    least 5 ms and the collector is off (TheHub #63042: a loaded runner turned
+    1 ms timings into 8.5 times, build 566), and `TestTheGrowthCheckCatchesTheOldPattern`
+    shows the same check failing on the quadratic patterns it replaced.
     """
 
-    SMALL = 1023
-    LARGE = 4095
+    SIZES = (1023, 4095, 16383)
 
     @pytest.mark.parametrize("name", list(SCALING_INPUTS))
     def test_four_times_the_text_costs_about_four_times_as_long(self, name: str) -> None:
-        build = SCALING_INPUTS[name]
-
-        small = _best_of(mask_credentials, build(self.SMALL))
-        large = _best_of(mask_credentials, build(self.LARGE))
-
-        assert large / small < 8, (
-            f"{name}: {self.LARGE} bytes took {large * 1000:.2f} ms against "
-            f"{small * 1000:.2f} ms for {self.SMALL}, {large / small:.1f} times as long"
-        )
+        _assert_grows_linearly(mask_credentials, SCALING_INPUTS[name], name, sizes=self.SIZES)
 
 
 #: The key-value pattern as it was before #62782, kept here as the reference
@@ -254,6 +321,49 @@ _FRAGMENTS = [
     "TOKEN", "Api-Key", "x", "ab", "9", "_", "-", ".", "=", ":", " ", "  ", "\t", "\n",
     '"', "'", "é", "中", "/", "[", "]", "v", "tokenx", "xtoken",
 ]
+
+
+class TestTheGrowthCheckCatchesTheOldPattern:
+    """TheHub #63042: a check made load-tolerant is only worth having if it
+    still fails on the code it guards against. These run the same assertion as
+    `TestMaskingIsLinear` on the quadratic patterns #62782 and #62924 replaced
+    (`_OLD_KEY_VALUE`, `_OLD_JWT`), which must fail it. Smaller sizes and fewer
+    rounds keep the quadratic run short; the growth is already past the bound
+    there."""
+
+    SIZES = (255, 1023, 4095)
+
+    @staticmethod
+    def _old_key_value(text: str) -> str:
+        return _OLD_KEY_VALUE.sub(ci_why._mask, text)
+
+    @staticmethod
+    def _old_jwt(text: str) -> str:
+        return _OLD_JWT.sub(ci_why._mask, text)
+
+    @pytest.mark.parametrize("name", ["token repeated", "x_token repeated"])
+    def test_the_key_value_pattern_before_62782_fails_it(self, name: str) -> None:
+        with pytest.raises(AssertionError, match=r"times as long"):
+            _assert_grows_linearly(
+                self._old_key_value, SCALING_INPUTS[name], name, sizes=self.SIZES, rounds=3
+            )
+
+    def test_the_jwt_pattern_before_62924_fails_it(self) -> None:
+        with pytest.raises(AssertionError, match=r"times as long|cap"):
+            _assert_grows_linearly(
+                self._old_jwt, SCALING_INPUTS["eyJ repeated"], "eyJ repeated",
+                sizes=self.SIZES, rounds=3,
+            )
+
+    def test_work_that_grows_linearly_passes_it(self) -> None:
+        _assert_grows_linearly(
+            lambda text: text.replace("a", "b"), lambda n: "a" * n, "linear", sizes=self.SIZES
+        )
+
+    def test_the_collector_is_back_on_afterwards(self) -> None:
+        assert gc.isenabled()
+        _best_of_each(str.upper, ["a" * 100], rounds=1)
+        assert gc.isenabled()
 
 
 class TestTheKeyValueMaskIsUnchanged:
@@ -745,7 +855,7 @@ class TestAHostileJwtRunIsMaskedInMilliseconds:
     def test_64_kb_of_it_through_clean(self, unit: str) -> None:
         text = _repeat(unit, 64 * 1024)
 
-        elapsed = _best_of(clean, text, rounds=3, calls=1)
+        elapsed = _best_of_each(clean, [text], rounds=3)[0]
 
         assert elapsed < 0.25, f"{unit!r} x 64 KB took {elapsed * 1000:.0f} ms"
 
