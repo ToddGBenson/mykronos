@@ -9,9 +9,11 @@ degrades to "reason unavailable" instead of failing the page.
 
 from __future__ import annotations
 
+import gc
 import json
 import random
 import re
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -159,16 +161,111 @@ class TestACredentialGluedToAWordIsStillMasked:
         assert mask_credentials("id x_ghp_" + "A" * 20 + " end") == "id x_[redacted] end"
 
 
-def _best_of(fn: Callable[[str], str], text: str, *, rounds: int = 5, calls: int = 4) -> float:
-    """The fastest of `rounds` timings of `calls` calls: the one least disturbed
-    by whatever else the machine was doing."""
-    best = float("inf")
-    for _ in range(rounds):
+#: A timing shorter than this is mostly the clock and the scheduler, so every
+#: timed batch is grown until it takes at least this long (TheHub #63042).
+_MIN_TIMING = 0.005
+#: Rounds per size. Each round times every size once, in turn, so a burst of
+#: contention costs each size about the same instead of landing on one side.
+_ROUNDS = 7
+#: One call over this long is a failure, not a slow sample: a quadratic masker
+#: on 16 KB of hostile text must end the test, not stall the lane.
+_CALL_CAP = 2.0
+_MAX_CALLS = 1 << 20
+
+
+def _over_the_cap(per_call: float, size: int) -> str:
+    return f"one call on {size} bytes took {per_call:.1f} s, over the {_CALL_CAP:g} s cap"
+
+
+def _calls_for(fn: Callable[[str], str], text: str) -> int:
+    """How many calls make one timed batch last at least `_MIN_TIMING`."""
+    calls = 1
+    while True:
         start = time.perf_counter()
         for _ in range(calls):
             fn(text)
-        best = min(best, (time.perf_counter() - start) / calls)
-    return best
+        elapsed = time.perf_counter() - start
+        assert elapsed / calls < _CALL_CAP, _over_the_cap(elapsed / calls, len(text))
+        if elapsed >= _MIN_TIMING or calls >= _MAX_CALLS:
+            return calls
+        calls *= 2
+
+
+def _best_of_each(
+    fn: Callable[[str], str], texts: list[str], *, rounds: int = _ROUNDS
+) -> list[float]:
+    """The fastest per-call time for each text: the sample least disturbed by
+    whatever else the machine was doing.
+
+    Each batch is sized to last at least `_MIN_TIMING`, the rounds interleave
+    the texts, and the collector is off while timing, so a pause lands on one
+    sample and not on a whole size."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        calls = [_calls_for(fn, text) for text in texts]
+        best = [float("inf")] * len(texts)
+        for _ in range(rounds):
+            for i, text in enumerate(texts):
+                start = time.perf_counter()
+                for _ in range(calls[i]):
+                    fn(text)
+                per_call = (time.perf_counter() - start) / calls[i]
+                assert per_call < _CALL_CAP, _over_the_cap(per_call, len(text))
+                best[i] = min(best[i], per_call)
+        return best
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+#: The text grows to about 4 and about 16 times its first size. Linear work
+#: costs about 4 and 15 to 17 times as much, quadratic work about 16 and 256.
+#: Only the 16x reading can fail the check, at 64: four times the linear figure
+#: and still under the quadratic one. The 4x reading is advisory: it is
+#: measured and shown in the failure message, never asserted on. TheHub #63042:
+#: for n^k growth a 4x reading of 12 or more implies a 16x reading of at least
+#: 143, so a 4x bound of 12 caught nothing the 16x bound missed (every old
+#: pattern is caught at 16x in 15 of 15 runs: 230 to 251 for the key-value
+#: pattern, 191 to 213 for the JWT one), and it was a flake risk: CI has read
+#: 10.5 at 4x on a linear masker, and the old JWT pattern reads only 12.2 to
+#: 13.2 there. CI also read 33.0 at 16x on a linear masker, so the old 32 left
+#: no room for a loaded runner.
+_GROWTH_BOUND = 64
+
+
+def _assert_grows_linearly(
+    fn: Callable[[str], str],
+    build: Callable[[int], str],
+    name: str,
+    *,
+    sizes: tuple[int, int, int],
+    rounds: int = _ROUNDS,
+) -> None:
+    """Fail when `fn` costs `_GROWTH_BOUND` times as much or more on about 16
+    times the text.
+
+    The reading at about 4 times the text is measured and put in the failure
+    message for context, but never asserted on (see `_GROWTH_BOUND`). A 16x
+    reading over the bound is measured once more, the first size alongside it,
+    and fails only if the second measurement is over the bound too (TheHub
+    #63042: one loaded run in twenty read 33.7 against 32 on the 16 KB input,
+    a burst that hit the 16 KB rounds and missed the 1 KB ones). Quadratic work
+    is over the bound every time it is measured, so it still fails. Whether a
+    re-measure happens depends on the 16x reading alone."""
+    first = [build(size) for size in sizes]
+    times = _best_of_each(fn, first, rounds=rounds)
+    if times[2] / times[0] < _GROWTH_BOUND:
+        return
+    again = _best_of_each(fn, [first[0], first[2]], rounds=rounds)
+    took, base = again[1], again[0]
+    assert took / base < _GROWTH_BOUND, (
+        f"{name}: {sizes[2]} bytes took {took * 1000:.2f} ms against "
+        f"{base * 1000:.2f} ms for {sizes[0]}, {took / base:.1f} times as long "
+        f"(limit {_GROWTH_BOUND}), and the first measurement was over it as well: "
+        f"{times[2] / times[0]:.1f} times (advisory: {sizes[1]} bytes read "
+        f"{times[1] / times[0]:.1f} times as long as {sizes[0]})"
+    )
 
 
 def _repeat(unit: str, size: int) -> str:
@@ -217,25 +314,21 @@ class TestMaskingIsLinear:
     match runs, in a thread or not. The cost has to come out of the pattern.
 
     The test is about growth, not about a speed, so it holds on a slow runner:
-    the same input at a quarter of the size. Linear work takes about 4 times
-    as long on four times the text and quadratic takes about 16, and the bound
-    sits between at 8. Each side is the best of several rounds.
+    the same input at three sizes, 1023, 4095 and 16383 bytes. Linear work
+    takes about 4 and 16 times as long on 4 and 16 times the text, quadratic
+    takes about 16 and 256, and the bound sits between at 64 on the 16x reading
+    (the 4x reading is advisory, never asserted). Each size
+    is the best of seven rounds that interleave the sizes, each timing lasts at
+    least 5 ms and the collector is off (TheHub #63042: a loaded runner turned
+    1 ms timings into 8.5 times, build 566), and `TestTheGrowthCheckCatchesTheOldPattern`
+    shows the same check failing on the quadratic patterns it replaced.
     """
 
-    SMALL = 1023
-    LARGE = 4095
+    SIZES = (1023, 4095, 16383)
 
     @pytest.mark.parametrize("name", list(SCALING_INPUTS))
     def test_four_times_the_text_costs_about_four_times_as_long(self, name: str) -> None:
-        build = SCALING_INPUTS[name]
-
-        small = _best_of(mask_credentials, build(self.SMALL))
-        large = _best_of(mask_credentials, build(self.LARGE))
-
-        assert large / small < 8, (
-            f"{name}: {self.LARGE} bytes took {large * 1000:.2f} ms against "
-            f"{small * 1000:.2f} ms for {self.SMALL}, {large / small:.1f} times as long"
-        )
+        _assert_grows_linearly(mask_credentials, SCALING_INPUTS[name], name, sizes=self.SIZES)
 
 
 #: The key-value pattern as it was before #62782, kept here as the reference
@@ -254,6 +347,111 @@ _FRAGMENTS = [
     "TOKEN", "Api-Key", "x", "ab", "9", "_", "-", ".", "=", ":", " ", "  ", "\t", "\n",
     '"', "'", "é", "中", "/", "[", "]", "v", "tokenx", "xtoken",
 ]
+
+
+class TestTheGrowthCheckCatchesTheOldPattern:
+    """TheHub #63042: a check made load-tolerant is only worth having if it
+    still fails on the code it guards against. These run the same assertion as
+    `TestMaskingIsLinear` on the quadratic patterns #62782 and #62924 replaced
+    (`_OLD_KEY_VALUE`, `_OLD_JWT`), which must fail it, on the 16x bound alone:
+    the 4x reading is advisory, so each must be caught by "limit 64" (the 16x
+    reading) and by nothing else, not the per-call cap either. Smaller sizes
+    and fewer rounds keep the quadratic run short; the growth is already past
+    the bound there."""
+
+    SIZES = (255, 1023, 4095)
+
+    @staticmethod
+    def _old_key_value(text: str) -> str:
+        return _OLD_KEY_VALUE.sub(ci_why._mask, text)
+
+    @staticmethod
+    def _old_jwt(text: str) -> str:
+        return _OLD_JWT.sub(ci_why._mask, text)
+
+    #: The 16x bound alone: `match` is the bound's own message, and it ends
+    #: with the limit, which the per-call cap's message does not.
+    _CAUGHT_AT_16X = r"4095 bytes took .* \(limit 64\), and the first measurement was over it"
+
+    @pytest.mark.parametrize("name", ["token repeated", "x_token repeated"])
+    def test_the_key_value_pattern_before_62782_fails_the_16x_bound(self, name: str) -> None:
+        with pytest.raises(AssertionError, match=self._CAUGHT_AT_16X):
+            _assert_grows_linearly(
+                self._old_key_value, SCALING_INPUTS[name], name, sizes=self.SIZES, rounds=3
+            )
+
+    def test_the_jwt_pattern_before_62924_fails_the_16x_bound(self) -> None:
+        with pytest.raises(AssertionError, match=self._CAUGHT_AT_16X):
+            _assert_grows_linearly(
+                self._old_jwt, SCALING_INPUTS["eyJ repeated"], "eyJ repeated",
+                sizes=self.SIZES, rounds=3,
+            )
+
+    def test_work_that_grows_linearly_passes_it(self) -> None:
+        _assert_grows_linearly(
+            lambda text: text.replace("a", "b"), lambda n: "a" * n, "linear", sizes=self.SIZES
+        )
+
+    def test_one_slow_first_measurement_is_measured_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TheHub #63042: the first measurement of the 16 KB input is inflated,
+        as a burst of contention would. The old helper fails on it; the second
+        measurement is clean and passes. The count is two whatever the 4x
+        reading was: only the 16x reading decides whether to measure again."""
+        real = _best_of_each
+        measurements: list[list[float]] = []
+
+        def inflated_first(fn: Callable[[str], str], texts: list[str], *, rounds: int = _ROUNDS):
+            times = real(fn, texts, rounds=rounds)
+            if not measurements:
+                times = [times[0], times[1], times[2] * 100]
+            measurements.append(times)
+            return times
+
+        monkeypatch.setattr(sys.modules[__name__], "_best_of_each", inflated_first)
+        _assert_grows_linearly(
+            lambda text: text.replace("a", "b"), lambda n: "a" * n, "linear", sizes=self.SIZES
+        )
+        assert len(measurements) == 2, "the 16 KB input was measured once more"
+        assert len(measurements[1]) == 2
+
+    def test_a_slow_4x_reading_alone_neither_fails_nor_is_measured_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TheHub #63042: the 4x reading is advisory. Inflated a hundredfold, as
+        no linear run reads, it still passes after one measurement."""
+        real = _best_of_each
+        measurements: list[list[float]] = []
+
+        def inflated_4x(fn: Callable[[str], str], texts: list[str], *, rounds: int = _ROUNDS):
+            times = real(fn, texts, rounds=rounds)
+            times = [times[0], times[1] * 100, times[2]]
+            measurements.append(times)
+            return times
+
+        monkeypatch.setattr(sys.modules[__name__], "_best_of_each", inflated_4x)
+        _assert_grows_linearly(
+            lambda text: text.replace("a", "b"), lambda n: "a" * n, "linear", sizes=self.SIZES
+        )
+        assert len(measurements) == 1
+
+    def test_work_over_the_bound_in_both_measurements_still_fails(self) -> None:
+        def quadratic(text: str) -> str:
+            end = time.perf_counter() + len(text) ** 2 * 1e-9
+            while time.perf_counter() < end:
+                pass
+            return text
+
+        with pytest.raises(AssertionError, match=r"first measurement was over it as well"):
+            _assert_grows_linearly(
+                quadratic, lambda n: "a" * n, "quadratic", sizes=self.SIZES, rounds=2
+            )
+
+    def test_the_collector_is_back_on_afterwards(self) -> None:
+        assert gc.isenabled()
+        _best_of_each(str.upper, ["a" * 100], rounds=1)
+        assert gc.isenabled()
 
 
 class TestTheKeyValueMaskIsUnchanged:
@@ -745,7 +943,7 @@ class TestAHostileJwtRunIsMaskedInMilliseconds:
     def test_64_kb_of_it_through_clean(self, unit: str) -> None:
         text = _repeat(unit, 64 * 1024)
 
-        elapsed = _best_of(clean, text, rounds=3, calls=1)
+        elapsed = _best_of_each(clean, [text], rounds=3)[0]
 
         assert elapsed < 0.25, f"{unit!r} x 64 KB took {elapsed * 1000:.0f} ms"
 

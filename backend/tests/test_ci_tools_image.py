@@ -60,9 +60,22 @@ FLOOR_MINUTES = {
 REPOSITORY = "((registry))/mykronos/ci-tools"
 PLACEHOLDER = "sha256:" + "0" * 64
 INSTALL = re.compile(
-    r"apt-get\s+(?:-\S+\s+)*(?:update|install)|\bapk\s+add|\bpip3?\s+install"
+    r"\bapt(?:-get)?\s+(?:(?:-o\s+\S+|-\S+)\s+)*(?:update|install)"
+    r"|\bapk\s+(?:-\S+\s+)*add|\bpip3?\s+install"
     r"|python3?\s+-m\s+pip\s+install|MYKRONOS_INSTALL_UPLOADER"
 )
+
+
+@pytest.mark.parametrize("line", [
+    # TheHub #62700 (the #1249 review): forms the first regex let through.
+    "apt install -y git",
+    "apt-get -o Acquire::Retries=3 update",
+    "apt-get -o Dpkg::Options::=--force-confold install -y curl",
+    "apk --no-cache add git",
+    "apk add --no-cache git",
+])
+def test_the_install_pattern_sees_every_form(line: str) -> None:
+    assert INSTALL.search(line), line
 HOOKS = ("on_success", "on_failure", "on_error", "on_abort", "ensure")
 
 

@@ -36,6 +36,8 @@ MUST_BE_PASSABLE = (
     "MYKRONOS_CONCOURSE_URL",
     "MYKRONOS_HUB_API_URL",
     "MYKRONOS_HUB_API_TOKEN",
+    # TheHub #63037: `hub-lan` in the threat model resolves to this.
+    "MYKRONOS_HUB_LAN_ADDRESS",
     # D-149: the reviewer could not be switched live, or given a key, in the
     # deployed stack - none of the three was listed.
     "MYKRONOS_REVIEWER_MODE",

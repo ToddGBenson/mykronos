@@ -16,6 +16,7 @@ backend and frontend entries are checked too: without them a pin only ages.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from pathlib import Path
 
@@ -122,14 +123,93 @@ def _updates() -> list[dict]:
     return yaml.safe_load(path.read_text(encoding="utf-8"))["updates"]
 
 
-@pytest.mark.parametrize("directory", ["/backend", "/frontend"])
+def _covers(entry: dict, rel_dir: str) -> bool:
+    """Whether a dependabot entry's `directory` or `directories` names `rel_dir`.
+
+    `directories` takes globs (`/deploy/images/*`); `directory` does not."""
+    wanted = "/" + rel_dir.strip("/")
+    if "directory" in entry:
+        return entry["directory"].rstrip("/") == wanted
+    return any(fnmatch.fnmatchcase(wanted, pattern) for pattern in entry.get("directories", []))
+
+
+def _entries(ecosystem: str, rel_dir: str) -> list[dict]:
+    return [u for u in _updates() if u["package-ecosystem"] == ecosystem and _covers(u, rel_dir)]
+
+
+@pytest.mark.parametrize("directory", ["backend", "frontend"])
 def test_dependabot_refreshes_the_image_digests(directory: str) -> None:
-    entries = [
-        u
-        for u in _updates()
-        if u["package-ecosystem"] == "docker" and u["directory"] == directory
-    ]
+    entries = _entries("docker", directory)
     assert len(entries) == 1, f"no docker entry for {directory}"
     entry = entries[0]
     assert entry["schedule"]["interval"] == "weekly"
     assert entry["cooldown"]["default-days"] >= 7
+
+
+def _has_literal_from(text: str) -> bool:
+    """Whether a Dockerfile has a FROM Dependabot can parse: a named image, not
+    `scratch`, an earlier stage or a `${ARG}` (it never reads an ARG default)."""
+    stages: set[str] = set()
+    for _, instruction in logical_instructions(text):
+        word, _, rest = instruction.partition(" ")
+        if word.upper() != "FROM":
+            continue
+        tokens = [t for t in rest.split() if not t.startswith("--")]
+        image = tokens[0]
+        if len(tokens) >= 3 and tokens[1].upper() == "AS":
+            stages.add(tokens[2].lower())
+        if "$" not in image and image.lower() != "scratch" and image.lower() not in stages:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=_rel)
+def test_every_dockerfile_dependabot_can_read_is_in_its_config(dockerfile: Path) -> None:
+    """A Dockerfile with a readable FROM and no docker entry is a pin that only
+    ages (#62981). One with only `FROM ${BASE_IMAGE}` has nothing to offer."""
+    if not _has_literal_from(dockerfile.read_text(encoding="utf-8")):
+        pytest.skip("no FROM Dependabot can parse")
+    rel_dir = _rel(dockerfile.parent)
+    entries = _entries("docker", rel_dir)
+    assert entries, f"{rel_dir}: no docker entry in .github/dependabot.yml"
+
+
+_COMPOSE_NAME = re.compile(r"(docker-)?compose(-[\w]+)?(\.[\w-]+)?\.ya?ml", re.IGNORECASE)
+#: A service image written out in full and pinned by digest: what a compose
+#: entry exists to roll forward. `${REGISTRY}/...` references are not it.
+_LITERAL_DIGEST_IMAGE = re.compile(r"^\s*image:\s*([^\s$]+@sha256:[0-9a-f]{64})\s*$", re.M)
+
+
+def _compose_files() -> list[Path]:
+    skip = {".git", "node_modules"}
+    return sorted(
+        p
+        for p in REPO_ROOT.rglob("*")
+        if p.is_file() and _COMPOSE_NAME.fullmatch(p.name) and not skip & set(p.parts)
+    )
+
+
+def test_the_compose_files_are_found() -> None:
+    assert "deploy/concourse/docker-compose.yml" in {_rel(p) for p in _compose_files()}
+
+
+@pytest.mark.parametrize("compose", _compose_files(), ids=_rel)
+def test_every_compose_pin_dependabot_can_read_is_in_its_config(compose: Path) -> None:
+    if not _LITERAL_DIGEST_IMAGE.search(compose.read_text(encoding="utf-8")):
+        pytest.skip("no literal digest-pinned image")
+    rel_dir = _rel(compose.parent)
+    assert _entries("docker-compose", rel_dir), (
+        f"{rel_dir}: no docker-compose entry in .github/dependabot.yml"
+    )
+
+
+def test_every_docker_entry_keeps_a_cooldown() -> None:
+    """The cooldown is what keeps a freshly pushed tag out for a week; the docker
+    and docker-compose ecosystems support `default-days` only."""
+    entries = [u for u in _updates() if u["package-ecosystem"] in ("docker", "docker-compose")]
+    assert len(entries) >= 5
+    for entry in entries:
+        assert entry["cooldown"]["default-days"] >= 7, entry
+        assert not {"semver-major-days", "semver-minor-days", "semver-patch-days"} & set(
+            entry["cooldown"]
+        ), f"semver-*-days are not supported by {entry['package-ecosystem']}: {entry}"

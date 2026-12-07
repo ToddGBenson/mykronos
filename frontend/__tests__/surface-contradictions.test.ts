@@ -30,10 +30,10 @@ describe("surface contradictions", () => {
   });
 
   it("names the claim it contradicts", () => {
-    const lan = { ...tunnel, assertion: "port_published", vantage: "lan", subject: "192.168.0.14:8002" };
+    const lan = { ...tunnel, assertion: "port_published", vantage: "lan", subject: "192.0.2.14:8002" };
     const title = contradictionTitle("internal", [tunnel, lan]);
     expect(title.startsWith("Declared internal, but observed within 14 days: ")).toBe(true);
-    expect(title).toContain("a port answers at 192.168.0.14:8002 (from the LAN");
+    expect(title).toContain("a port answers at 192.0.2.14:8002 (from the LAN");
   });
 
   it("says nothing when nothing contradicts", () => {

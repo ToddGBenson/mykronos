@@ -100,7 +100,7 @@
 
     SCOPE. D-125 retired the GHCR `:latest`, which is what this script pulls by
     default. A SECOND promote exists in the Concourse `mykronos.yml` pipeline
-    and still retags `:latest` on the LAN registry (192.168.0.14:5000). If you
+    and still retags `:latest` on the LAN registry (the hub host, port 5000). If you
     pass `-Registry localhost:5000` you are on that path, and a `:latest` may
     still exist there. `-Tag` is mandatory either way.
 
@@ -155,6 +155,17 @@
     no token to verify with. The restore is recorded as `event=restore`
     before the pull (`restore_unrecorded` if it cannot be). A restore writes
     no `deploying` line, so it can never make the failed sha restorable.
+
+    RESUME (TheHub #63047). When the backend already runs that recorded sha
+    (a fast deploy's switch-back put it back, and left a container
+    unstarted), -Restore resumes instead of refusing: only if every
+    container is on that sha exactly or absent, it starts the ones created
+    or exited, recreates an absent one with `compose up --no-deps` from a
+    :latest that carries the sha, pulls nothing, and records
+    `event=restore, kind=restore_resume` before and `event=resumed` after.
+    A container on any other sha, a :latest on another sha, or nothing to
+    start refuses (`restore_refused`): a resume never moves forward and
+    never touches a third sha.
     Cannot be combined with -Force.
 
 .PARAMETER ForceReason
@@ -580,7 +591,9 @@ function Get-RestoreTarget {
     <#
         Whether -Tag is the sha the most recent deploy replaced, from the
         ledger alone. Fails closed: any doubt is a refusal with a reason.
-        Returns @{ Ok; Sha; Deploy; Reason }.
+        Returns @{ Ok; Resume; Sha; Deploy; Reason }. Resume (TheHub #63047):
+        the backend already runs the recorded sha, so the caller may only
+        resume what is not running on it.
     #>
     param([string]$Tag, [string]$Key, [string]$Running)
     $no = { param($why) @{ Ok = $false; Sha = $null; Deploy = $null; Reason = $why } }
@@ -639,14 +652,23 @@ function Get-RestoreTarget {
     # container still reports the failed deploy's sha. Unreadable is allowed
     # (the backend container may be gone altogether).
     $lastTag = ([string]$last.tag).ToLowerInvariant()
+    $want = $Tag.ToLowerInvariant()
+    $tagIsPrevious = ($want.Length -ge 7 -and $previous.StartsWith($want))
     if ($Running -and -not $Running.ToLowerInvariant().StartsWith($lastTag)) {
+        # [TheHub #63047] The one exception: the backend already runs the sha
+        # this deploy replaced (a switch-back took it there) and -Tag is that
+        # sha. Not a restore, which would pull and recreate both; a RESUME,
+        # which the caller allows only when every container is on that sha
+        # or absent (Get-RestoreResumePlan, DeployWatch.ps1).
+        if ($tagIsPrevious -and $Running.ToLowerInvariant() -ceq $previous) {
+            return @{ Ok = $true; Resume = $true; Sha = $previous; Deploy = [string]$last.tag; Reason = $null }
+        }
         return (& $no "the running build is $($Running.Substring(0, [Math]::Min(12, $Running.Length))), not $lastTag, the most recent recorded deploy; a restore undoes only that deploy")
     }
-    $want = $Tag.ToLowerInvariant()
-    if ($want.Length -lt 7 -or -not $previous.StartsWith($want)) {
+    if (-not $tagIsPrevious) {
         return (& $no "$Tag is not $($previous.Substring(0, 12)), the sha that ran before the most recent deploy ($([string]$last.tag))")
     }
-    return @{ Ok = $true; Sha = $previous; Deploy = [string]$last.tag; Reason = $null }
+    return @{ Ok = $true; Resume = $false; Sha = $previous; Deploy = [string]$last.tag; Reason = $null }
 }
 
 function Get-RiskVerdict {
@@ -1027,6 +1049,9 @@ if ($Fast) {
     }
     Write-Host "Deploy verdict: green for $Tag from $($fastVerdict.Build): backend $($fastVerdict.Backend), frontend $($fastVerdict.Frontend)." -ForegroundColor DarkGray
     $switchBack = Get-SwitchBackImage
+    # [TheHub #63047, D2] The frontend's own stamp before the swap: the
+    # switch-back confirms the frontend by it, not by the backend's sha.
+    $previousFrontendSha = Get-ContainerStamp -Name "mykronos-frontend"
     if (-not $switchBack -or -not $previousSha) {
         $why = $(if (-not $switchBack) { "the running containers' image ids could not be read" } else { "the running backend reports no build sha to confirm a switch-back by" })
         Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "no_way_back"; path = "fast";
@@ -1052,13 +1077,52 @@ if ($Restore) {
             "A restore ships only the sha the most recent deploy replaced, as its ledger line recorded it. " +
             "Nothing has been pulled.")
     }
-    $recorded = Write-RiskLedger @{ event = "restore"; tag = $Tag; restores = $target.Sha;
+    $restoreEntry = @{ event = "restore"; tag = $Tag; restores = $target.Sha;
         failed_deploy = $target.Deploy; deployed = $previousSha }
+    if ($target.Resume) {
+        # [TheHub #63047] Incident #37835: a switch-back put the backend back
+        # on $target.Sha and left mykronos-frontend created. The backend no
+        # longer runs the failed deploy's sha, so a restore had nothing to
+        # undo and refused, and the UI stayed down. Resume instead, but only
+        # when every container is on $target.Sha or absent: never forward,
+        # never a third sha. Checked here, before anything moves, and again
+        # under the lock.
+        # [TheHub #63047, review F3] -NoStart means "stage it, start nothing".
+        # A resume stages nothing (no pull, no tag): it only starts, so with
+        # -NoStart it would write a restore line, do nothing and exit 0, which
+        # reads as a restore that worked. Refused, before anything is written.
+        if ($NoStart) {
+            Stop-BeforeMove -Kind "usage" -Message ("-Restore -NoStart cannot be a resume: the backend carries $(Format-Short $target.Sha), " +
+                "so there is nothing to pull or stage, and a resume only starts containers. Run it without -NoStart, or leave the containers as they are.")
+        }
+        . (Join-Path $here "DeployWatch.ps1")
+        $resumePlan = Read-RestoreResumePlan -Previous $target.Sha
+        $backendBox = @($resumePlan.Boxes | Where-Object { $_.Name -eq "mykronos-backend" })[0]
+        $backendNow = $(if ($backendBox -and $backendBox.Exists) { "the backend carries it ($($backendBox.State))" } else { "the backend is absent" })
+        Write-Host "Restore of $(Format-Short $target.Sha): $backendNow. Containers: $(Format-ContainerBox -Boxes $resumePlan.Boxes)." -ForegroundColor Yellow
+        if (-not $resumePlan.Ok) {
+            Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "restore"; kind = "restore_refused";
+                reason = $resumePlan.Reason; deployed = $previousSha; resume = $true } | Out-Null
+            Stop-BeforeMove -Kind "restore_refused" -Message ("RESTORE REFUSED - the backend carries $(Format-Short $target.Sha), " +
+                "the sha the deploy of $(Format-Short $target.Deploy) replaced, so this could only resume it, and it cannot: " +
+                "$($resumePlan.Reason). Nothing has been pulled or started.")
+        }
+        $restoreEntry["kind"] = "restore_resume"
+        $restoreEntry["start"] = @($resumePlan.Start)
+        $restoreEntry["recreate"] = @($resumePlan.Recreate)
+    }
+    $recorded = Write-RiskLedger $restoreEntry
     if (-not $recorded) {
         Stop-BeforeMove -Kind "restore_unrecorded" -Message "The restore could not be recorded, so it does not happen. Fix $riskLedger and re-run."
     }
     $riskSummary = ("Risk gate: not asked - RESTORE of $(Format-Short $target.Sha), the sha the deploy of " +
         "$(Format-Short $target.Deploy) replaced (D-183, operator decision 2026-11-15).")
+    if ($target.Resume) {
+        $toStart = $(if (@($resumePlan.Start).Count) { @($resumePlan.Start) -join ', ' } else { 'nothing' })
+        $toRecreate = $(if (@($resumePlan.Recreate).Count) { @($resumePlan.Recreate) -join ', ' } else { 'nothing' })
+        $riskSummary = ("Risk gate: not asked - RESTORE RESUME (kind=restore_resume) of $(Format-Short $target.Sha), " +
+            "which the backend carries: start $toStart, recreate $toRecreate; nothing is pulled (D-183, TheHub #63047).")
+    }
     Write-Host $riskSummary -ForegroundColor Yellow
 } else {
 
@@ -1336,6 +1400,9 @@ if ($Fast) {
         docker tag $ref "$name`:latest"
         docker tag $ref "$Registry/$name`:$Tag"
     }
+} elseif ($Restore -and $target.Resume) {
+    # [TheHub #63047] A resume starts what is already on this host.
+    Write-Host "No pull: a resume starts or recreates only containers on $(Format-Short $target.Sha), from images already here." -ForegroundColor DarkGray
 } else {
 
 Write-Host "Pulling images from $Registry at tag $Tag..." -ForegroundColor Cyan
@@ -1497,6 +1564,29 @@ if ($slackResolved.Count -eq $slackFromVault.Count) {
     Write-Host "  Is Vault sealed? ..\concourse\vault-unseal.ps1" -ForegroundColor DarkGray
 }
 
+# [TheHub #63047] THE RESUME. Its own block, ending in `return`, like the fast
+# swap below. Under the lock, with the Slack names and the GitHub App key in
+# this process's environment, so a container compose recreates gets them.
+if ($Restore -and $target.Resume) {
+Push-Location $here
+try {
+    Write-Host "`nRESTORE RESUME (kind=restore_resume) of $(Format-Short $target.Sha)..." -ForegroundColor Cyan
+    $resumed = Invoke-RestoreResume -Previous $target.Sha -EnvFile $backendEnv -ComposeDir $here
+    Write-RiskLedger @{ event = "resumed"; kind = "restore_resume"; tag = $Tag; restores = $target.Sha;
+        failed_deploy = $target.Deploy; start = @($resumed.Start); recreate = @($resumed.Recreate);
+        ok = $resumed.Ok; result = $resumed.Detail } | Out-Null
+    Write-RiskSummaryLine
+    if (-not $resumed.Ok) {
+        throw "RESTORE RESUME FAILED (kind=restore_resume): $($resumed.Detail)"
+    }
+    Write-Host "RESTORE RESUMED (kind=restore_resume): $($resumed.Detail)" -ForegroundColor Green
+} finally {
+    foreach ($name in $slackResolved) { Remove-Item -Path "env:$name" -ErrorAction SilentlyContinue }
+    Pop-Location
+}
+return
+}  # end of: the resume
+
 # [TheHub #62424] THE FAST SWAP. Its own block, ending in `return`, so the path
 # without -Fast below reads exactly as it did. Everything from compose up on
 # either holds for the 15-minute watch or switches back to the images that ran
@@ -1513,7 +1603,7 @@ try {
         Write-Host "BREACH ($Reason): $Detail" -ForegroundColor Red
         Write-Host "Switching back to $(Format-Short $previousSha), the images that ran before..." -ForegroundColor Yellow
         $back = Invoke-DeploySwitchBack -BackendImage $switchBack.Backend -FrontendImage $switchBack.Frontend `
-            -PreviousSha $previousSha -EnvFile $backendEnv -ComposeDir $here
+            -PreviousSha $previousSha -PreviousFrontendSha $previousFrontendSha -EnvFile $backendEnv -ComposeDir $here
         Write-RiskLedger @{ event = "switch_back"; tag = $Tag; path = "fast"; reason = $Reason; detail = $Detail;
             restored = $previousSha; ok = $back.Ok; result = $back.Detail } | Out-Null
         Write-RiskSummaryLine
@@ -1521,8 +1611,15 @@ try {
             throw ("SWITCHED BACK to $(Format-Short $previousSha) after $Reason ($Detail). $Tag is not running; " +
                 "$($back.Detail). The deploy-risk-log.jsonl line says why.")
         }
-        throw ("SWITCH-BACK FAILED after $Reason ($Detail): $($back.Detail). Restore by hand: " +
-            ".\deploy.ps1 -Tag $previousSha -Registry $Registry -Restore")
+        # [TheHub #63047, D3] What -Restore does next depends on where the
+        # backend is: still on $Tag, it restores $previousSha in full; already
+        # back on $previousSha, it resumes (kind=restore_resume), starting
+        # only what is not running on that sha; anything else it refuses.
+        throw ("SWITCH-BACK FAILED after $Reason ($Detail): $($back.Detail). " +
+            "Run .\deploy.ps1 -Tag $previousSha -Registry $Registry -Restore (the watcher runs it): it restores " +
+            "$(Format-Short $previousSha) if the backend still runs $(Format-Short $Tag), resumes it (kind=restore_resume: " +
+            "starts only the containers left unstarted on $(Format-Short $previousSha), pulls nothing) if the backend is " +
+            "already back on it, and refuses any other mix (restore_refused), which needs a person.")
     }
 
     $swapAt = Get-Date

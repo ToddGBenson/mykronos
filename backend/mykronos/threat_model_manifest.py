@@ -281,21 +281,58 @@ class SyncReport:
         )
 
 
+#: The host name an address selector writes for the hub host's LAN address
+#: (TheHub #63037). A public repository cannot name the address itself, so
+#: `hub-lan:8100` is stored as `<MYKRONOS_HUB_LAN_ADDRESS>:8100`. Unconfigured,
+#: it is stored as written: a host name no network finding carries, which
+#: matches nothing, rather than a guess.
+HUB_LAN_ALIAS = "hub-lan"
+
+
+def configured_host_aliases() -> dict[str, str]:
+    """`{alias: address}` from the platform's settings; empty values omitted."""
+    from mykronos.config import get_settings
+
+    address = get_settings().hub_lan_address
+    return {HUB_LAN_ALIAS: address} if address else {}
+
+
+def expand_host_aliases(selectors: dict[str, Any], aliases: dict[str, str]) -> dict[str, Any]:
+    """`selectors` with each aliased host in `addresses` replaced by its value."""
+    addresses = selectors.get("addresses")
+    if not aliases or not addresses:
+        return selectors
+    expanded = []
+    for selector in addresses:
+        host, sep, port = str(selector).rpartition(":")
+        value = aliases.get(host) if sep else None
+        if value:
+            shown = f"[{value}]" if ":" in value else value
+            expanded.append(f"{shown}:{port}")
+        else:
+            expanded.append(selector)
+    return {**selectors, "addresses": expanded}
+
+
 def apply(
     session: Session,
     repo_full_name: str,
     state: ManifestState,
     *,
     now: datetime | None = None,
+    host_aliases: dict[str, str] | None = None,
 ) -> SyncReport:
     """Make the manifest's rows match the file. Touches only rows with
-    `declared_by == manifest` for this repository."""
+    `declared_by == manifest` for this repository.
+
+    `host_aliases` defaults to `configured_host_aliases()`; see HUB_LAN_ALIAS."""
     report = SyncReport(repo_full_name=repo_full_name, state=state.state, error=state.error)
     if state.state in ("invalid", "unreadable"):
         return report
     report.applied = True
     stamp = now or utcnow()
     manifest = state.manifest if state.state == "valid" else None
+    aliases = configured_host_aliases() if host_aliases is None else host_aliases
 
     existing_surfaces = {
         row.manifest_key: row
@@ -325,7 +362,7 @@ def apply(
             name=item.name,
             exposure=item.exposure,
             sensitivity=getattr(item, "sensitivity", "unknown"),
-            selectors=item.selectors.model_dump(),
+            selectors=expand_host_aliases(item.selectors.model_dump(), aliases),
             cr=getattr(item, "cr", None),
             ir=getattr(item, "ir", None),
             ar=getattr(item, "ar", None),

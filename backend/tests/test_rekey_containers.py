@@ -28,7 +28,7 @@ from tests.conftest import REPO, issue_token
 from tests.test_onboarding import onboard
 from tests.test_reprocess import _set_raw_ref
 
-APP = "192.168.0.14:5000/app:0a1b2c3d"
+APP = "192.0.2.14:5000/app:0a1b2c3d"
 PG = "postgres:15"
 GOSU = "usr/local/bin/gosu"
 
@@ -109,7 +109,7 @@ class TestImageRepository:
             ("postgres:15", "library/postgres"),
             ("library/postgres", "library/postgres"),
             ("ghcr.io/zaproxy/zaproxy:2.17.0", "zaproxy/zaproxy"),
-            ("192.168.0.14:5000/mykronos-backend:e7087e9f", "mykronos-backend"),
+            ("192.0.2.14:5000/mykronos-backend:e7087e9f", "mykronos-backend"),
             ("localhost:5000/mykronos-backend", "mykronos-backend"),
             ("hashicorp/vault:2.1.1", "hashicorp/vault"),
             ("concourse/concourse@sha256:ff7ee75c", "concourse/concourse"),
@@ -139,7 +139,7 @@ class TestIdentity:
     def test_a_new_commit_tag_is_the_same_finding(self) -> None:
         """The application images are tagged with a SHA. Keying on the tag
         would re-key every container finding on every commit."""
-        assert self._id(APP)[0] == self._id("192.168.0.14:5000/app:ffffffff")[0]
+        assert self._id(APP)[0] == self._id("192.0.2.14:5000/app:ffffffff")[0]
 
     def test_a_runner_that_sends_no_image_keeps_the_old_identity(self) -> None:
         """An uploader pinned to an older ref still produces `v2-package`

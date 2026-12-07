@@ -23,8 +23,8 @@ from mykronos.netassess import (
 
 INVENTORY = (
     "address,mac,label\n"
-    "192.168.0.1,AA:BB:CC:00:00:01,router\n"
-    "192.168.0.14,AA:BB:CC:00:00:02,nas\n"
+    "192.0.2.1,AA:BB:CC:00:00:01,router\n"
+    "192.0.2.14,AA:BB:CC:00:00:02,nas\n"
 )
 CLEAN_STATUS = "# Network status\n\nNFS: no exports\nSMB: SMBv2 only\nWi-Fi: WPA2\n"
 
@@ -145,16 +145,16 @@ class TestVerify:
 
 class TestHostDiff:
     def test_a_new_host_is_reported_with_its_address(self) -> None:
-        after = INVENTORY + "192.168.0.99,AA:BB:CC:00:00:03,unknown-laptop\n"
+        after = INVENTORY + "192.0.2.99,AA:BB:CC:00:00:03,unknown-laptop\n"
 
         diff = diff_hosts(INVENTORY, after)
 
         assert [h.mac for h in diff.appeared] == ["AA:BB:CC:00:00:03"]
-        assert "192.168.0.99" in str(diff.appeared[0])
+        assert "192.0.2.99" in str(diff.appeared[0])
         assert diff.disappeared == []
 
     def test_a_departed_host_is_reported(self) -> None:
-        before = INVENTORY + "192.168.0.99,AA:BB:CC:00:00:03,laptop\n"
+        before = INVENTORY + "192.0.2.99,AA:BB:CC:00:00:03,laptop\n"
 
         diff = diff_hosts(before, INVENTORY)
 
@@ -164,7 +164,7 @@ class TestHostDiff:
         """MAC-keyed, so a DHCP lease moving a device does not read as one host
         vanishing and another appearing. That is the reason the inventory is
         keyed the way it is."""
-        moved = INVENTORY.replace("192.168.0.14,", "192.168.0.77,")
+        moved = INVENTORY.replace("192.0.2.14,", "192.0.2.77,")
 
         diff = diff_hosts(INVENTORY, moved)
 

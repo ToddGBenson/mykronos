@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 SHA = "6b250a56878323b6c5f53747a398bc3ae36405e6"
 OTHER = "0123456789abcdef0123456789abcdef01234567"
-IMAGE = f"192.168.1.10:5000/mykronos-frontend:{SHA}"
+IMAGE = f"192.0.2.10:5000/mykronos-frontend:{SHA}"
 
 
 def _config(*env: str) -> dict[str, object]:
@@ -112,7 +112,7 @@ class TestTheVerdict:
         assert image_provenance.assess(IMAGE, "MYKRONOS_BUILD_SHA", None, SHA).verdict == "absent"
 
     def test_a_registry_port_is_not_a_tag(self) -> None:
-        assert image_provenance.tag_of("192.168.1.10:5000/mykronos-backend") == ""
+        assert image_provenance.tag_of("192.0.2.10:5000/mykronos-backend") == ""
         assert image_provenance.tag_of(f"r:5000/x:{SHA}@sha256:abc") == SHA
 
 

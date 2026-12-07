@@ -376,7 +376,7 @@ same keys, so a rotation does not mean registering again.
    - Add the LAN scan with both of the following. With only one, the script
      refuses (spec 14 §3). There is no default range.
 
-         -LanCidr 192.168.0.14/32,192.168.0.20/32 `
+         -LanCidr 192.0.2.14/32,192.0.2.20/32 `
          -LanAuthorizationReference "CHG-nn: Todd authorises a daily scan of his own hosts, 2026-10-20"
 
      It runs at 05:30 and files under `-LanRepo` (default mykronos). Write the
@@ -631,7 +631,69 @@ changed anything (the risk gate, a failed pull), production is untouched and
 there is nothing to roll back; the incident still opens. `-Restore` does not
 ask the risk gate (D-183): it ships only the sha the failed deploy's ledger
 line recorded replacing, and refuses anything else (`restore_refused`, and the
-incident says `rollback_failed`).
+incident says `rollback_failed`). When the backend is already back on that sha
+(a `-Fast` switch-back put it there) `-Restore` resumes instead of refusing
+(`restore_resume`, TheHub #63047): see "Switch-back left a container
+unstarted" below.
+
+The rollback's output is `rollback-<sha12>-to-<prev12>-<stamp>.log` beside
+`decisions.jsonl`, and every rollback leaves `deploy-risk-log.jsonl` lines of
+one of these kinds:
+
+| Kind | Ledger lines | What happened |
+|---|---|---|
+| restore | `event=restore` (no `kind`) | the backend still ran the failed sha: the previous sha was pulled by tag and brought up in full |
+| `restore_resume` | `event=restore, kind=restore_resume` before, `event=resumed, kind=restore_resume` (`ok`, `result`) after | the backend already ran the previous sha: only the containers on that sha that were not running were started (or an absent one recreated); nothing was pulled |
+| `restore_refused` | `event=refused, kind=restore_refused` (`resume: true` when it refused a resume) | nothing moved: another sha, a ledger that does not verify, or a container that a resume may not touch |
+| `restore_unrecorded` | none (it could not write one) | nothing moved: the restore could not be recorded |
+
+### Switch-back left a container unstarted
+
+**Symptom.** A `-Fast` deploy breached (health, stamp, smoke or the watch),
+the switch-back ran and reported `SWITCH-BACK FAILED`, and afterwards
+`mykronos-backend` runs and is healthy on the previous sha while
+`mykronos-frontend` is `created` (never started: `StartedAt` is
+`0001-01-01`) or missing. The dashboard answers nothing. This was incident
+#37835: compose's `up` on the switch-back recreated the backend, gave up on the
+frontend's `depends_on` (the backend's health) and exited non-zero, and the
+switch-back stopped there.
+
+Since TheHub #63047 the switch-back itself starts a container compose left
+`created` on the image id it must run, and names each container's state when
+it still fails. If one is still left unstarted:
+
+1. Let the watcher's rollback run, or run it by hand from the production
+   checkout (it takes the deploy lock):
+
+       .\deploy\mykronos\deploy.ps1 -Tag <previous sha> -Registry localhost:5000 -Restore -GateWaitMinutes 0
+
+   The backend already carries the previous sha, so this RESUMES
+   (`RESTORE RESUME (kind=restore_resume)` in the output and the rollback log):
+   it starts each container on that sha that is `created` or `exited`,
+   recreates a missing one with `compose up -d --no-deps <service>` from a
+   `:latest` that carries that sha, waits for health and confirms both
+   containers run it. It pulls nothing and re-tags nothing.
+
+2. It refuses (`restore_refused`, nothing started) when any container is on
+   another sha (the failed one or a third), when a missing container's
+   `:latest` carries another sha, when a container is `restarting`, `paused`
+   or `dead`, or when both already run the previous sha. A resume never moves
+   a container forward and never touches a third sha. Read the refusal: it
+   names the container, its state and the sha it is on. Then decide by hand:
+   `docker start mykronos-frontend` only after its stamp shows the previous
+   sha, or a deliberate `-Tag <sha> -AllowDowngrade`. Read the stamp, for a
+   container in any state (running, `created` or `exited`), with
+   `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mykronos-frontend | Select-String '^MYKRONOS_BUILD_SHA='`
+   in PowerShell. Do not use `docker exec` on the frontend: its image is
+   distroless, with no `printenv` and no shell. `.Config.Env` is the
+   container's config, which is why the admin and gate tokens are in it; the
+   filter keeps every other line off the screen. Never print a container's
+   whole environment, and never run `docker inspect mykronos-frontend` without
+   the filter.
+
+3. Confirm: both containers `running` and `healthy`, and
+   `docker exec mykronos-backend printenv MYKRONOS_BUILD_SHA` is the previous
+   sha. The ledger's last line is `event=resumed, kind=restore_resume, ok=true`.
 
 **A hand rollback names `-AllowDowngrade` (TheHub #62904).** `deploy.ps1`
 refuses a `-Tag` that production already contains (an ancestor of the running

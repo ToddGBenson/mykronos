@@ -161,12 +161,12 @@ class TestRemove:
 @needs_pwsh
 class TestApply:
     def test_the_plan_warns_about_other_block_rules(self, tmp_path: Path) -> None:
-        output, _ = run(tmp_path, [rule(B054)], "-LanPrefix", "192.168.0.0/24", "-WhatIf")
+        output, _ = run(tmp_path, [rule(B054)], "-LanPrefix", "192.0.2.0/24", "-WhatIf")
 
         assert "1 other enabled inbound Block rule(s) on TCP 5000 also exist" in output
         assert B054 in output
 
     def test_no_warning_when_ours_is_the_only_one(self, tmp_path: Path) -> None:
-        output, _ = run(tmp_path, [rule(OURS)], "-LanPrefix", "192.168.0.0/24", "-WhatIf")
+        output, _ = run(tmp_path, [rule(OURS)], "-LanPrefix", "192.0.2.0/24", "-WhatIf")
 
         assert "also exist" not in output

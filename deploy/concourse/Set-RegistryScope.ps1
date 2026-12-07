@@ -11,7 +11,7 @@
     from any device on the LAN, with no credential involved.
 
     Binding to 127.0.0.1 was the obvious fix and would take the build down.
-    Concourse's kaniko task pushes to $Registry = "192.168.0.14:5000"; garden
+    Concourse's kaniko task pushes to $Registry = "192.0.2.14:5000"; garden
     task containers reach this registry by host IP because they cannot resolve
     Docker service names. The proposed fix and the working pipeline were
     mutually exclusive, which is why this closes the exposure by scope.
@@ -26,8 +26,8 @@
     intent has to be expressed as what is denied.
 
     What is denied is the LAN, because that is what the exposure is. Every
-    write this registry has served arrived from 172.19.0.1 -- the Concourse
-    bridge network's gateway -- or from loopback, and neither is in 192.168.0/24.
+    write this registry has served arrived from the Concourse
+    bridge network's gateway -- or from loopback, and neither is in the LAN prefix.
     Windows does not filter loopback at all, so `localhost:5000` pulls are
     unaffected either way.
 
@@ -57,7 +57,7 @@
 
 .NOTES
     Verify BOTH halves afterwards, because either alone is a false pass:
-      1. From another host on the LAN:  curl http://192.168.0.14:5000/v2/_catalog
+      1. From another host on the LAN:  curl http://192.0.2.14:5000/v2/_catalog
          must fail or time out.
       2. Trigger a `build` job in Concourse. It must still push.
     A registry nobody can reach is not the goal; a registry only the build can
@@ -100,7 +100,7 @@ function Get-LanPrefix {
         ForEach-Object {
             $octets = $_.IPAddress.Split('.')
             # Normalised to the network address so two addresses on one subnet
-            # (this host has a wired and a wireless address on 192.168.0/24)
+            # (a host with a wired and a wireless address on one /24)
             # produce one prefix rather than two overlapping rules.
             switch ($_.PrefixLength) {
                 24 { '{0}.{1}.{2}.0/24' -f $octets[0], $octets[1], $octets[2] }
@@ -233,9 +233,17 @@ elseif ($PSCmdlet.ShouldProcess($RuleName, 'Create block rule')) {
     Write-Host "created: $RuleName"
 }
 
+# The hint names the real address when the operator's config has it
+# (deploy/OperatorEndpoint.ps1, TheHub #63037); this public script does not.
+. (Join-Path $PSScriptRoot '..\OperatorEndpoint.ps1')
+# Only a hint: the rule is already in place, so a bad config is a warning here.
+try { $hubLan = Get-OperatorEndpoint -Name HubLanAddress -Optional }
+catch { Write-Warning $_.Exception.Message; $hubLan = $null }
+if (-not $hubLan) { $hubLan = '<this host''s LAN address>' }
+
 Write-Host ''
 Write-Host 'Now verify both halves -- either one alone is a false pass:'
-Write-Host '  1. From another LAN host: curl http://192.168.0.14:5000/v2/_catalog  (must fail)'
+Write-Host "  1. From another LAN host: curl http://${hubLan}:5000/v2/_catalog  (must fail)"
 Write-Host '  2. Trigger a Concourse `build` job                                   (must still push)'
 Write-Host ''
 Write-Host 'Undo with: .\Set-RegistryScope.ps1 -Remove'

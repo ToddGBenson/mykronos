@@ -23,7 +23,7 @@ class TestTheIngestionVerdict:
     Measured 2026-09-12. `self-check` reported findings being lost; Actions
     runs 34683969779 and 34683887120 had landed at 08:43 and 08:41 that
     morning. Both carry a `github_workflow_run_id`, so both came from a
-    GitHub-hosted runner — which cannot reach 192.168.0.14, so they went
+    GitHub-hosted runner — which cannot reach 192.0.2.14, so they went
     through the public URL. The URL was working for the callers that matter.
 
     The check is still right that the URL is unreachable from here. It was the

@@ -24,8 +24,8 @@
     ]
   },
   "cloudflared": {
-    "path": "C:\\Users\\op\\.cloudflared\\config.yml",
-    "config_text": "tunnel: 0000-tunnel\ncredentials-file: C:\\Users\\op\\.cloudflared\\0000.json\ningress:\n  - hostname: demo.example.net\n    service: http://localhost:8002\n  - hostname: mykronos-app.example.net\n    service: http://127.0.0.1:3100\n  - service: http_status:404\n"
+    "path": "C:\\Users\\example\\.cloudflared\\config.yml",
+    "config_text": "tunnel: 0000-tunnel\ncredentials-file: C:\\Users\\example\\.cloudflared\\0000.json\ningress:\n  - hostname: demo.example.net\n    service: http://localhost:8002\n  - hostname: mykronos-app.example.net\n    service: http://127.0.0.1:3100\n  - service: http_status:404\n"
   },
   "host_controls": {
     "schema": "mykronos.host-controls/1",
@@ -33,7 +33,7 @@
     "host": "LAB-HOST",
     "port": 5000,
     "lan_addresses": [
-      {"prefix": "192.168.0.0/24", "address": "192.168.0.14", "interface": "Ethernet", "profile": "Private"}
+      {"prefix": "192.0.2.0/24", "address": "192.0.2.14", "interface": "Ethernet", "profile": "Private"}
     ],
     "firewall_rules": [
       {
@@ -43,7 +43,7 @@
         "action": "Block",
         "protocol": "TCP",
         "local_ports": ["5000"],
-        "remote_addresses": ["192.168.0.0/24"],
+        "remote_addresses": ["192.0.2.0/24"],
         "profiles": ["Any"]
       }
     ],

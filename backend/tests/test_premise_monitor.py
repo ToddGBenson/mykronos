@@ -107,7 +107,7 @@ class TestPortNotPublished:
         assert check.observation_ids == [row.id]
 
     def test_a_lan_port_published_pass_fails_it(self) -> None:
-        row = _row("192.168.0.14:5432", "port_published", "pass", "lan")
+        row = _row("192.0.2.14:5432", "port_published", "pass", "lan")
         assert _check(self.PREMISE, _facts([row])).status == "failed"
 
     def test_an_ingress_routing_to_the_port_fails_it(self) -> None:
@@ -149,7 +149,7 @@ class TestPortNotPublished:
         assert check.status == "unverified"
 
     def test_a_fresh_closed_port_or_loopback_binding_holds(self) -> None:
-        closed = _row("192.168.0.14:5432", "port_published", "fail", "lan")
+        closed = _row("192.0.2.14:5432", "port_published", "fail", "lan")
         assert _check(self.PREMISE, _facts([closed])).status == "holds"
         loopback = _row("tgb-desktop:5432", "bound_loopback", "pass", "host")
         check = _check(self.PREMISE, _facts([loopback]))
@@ -162,7 +162,7 @@ class TestPortNotPublished:
         assert _check(self.PREMISE, _facts([row])).status != "failed"
 
     def test_failing_evidence_wins_over_holding_evidence(self) -> None:
-        closed = _row("192.168.0.14:5432", "port_published", "fail", "lan")
+        closed = _row("192.0.2.14:5432", "port_published", "fail", "lan")
         open_ = _row("db.example.net:5432", "port_published", "pass", "internet")
         check = _check(self.PREMISE, _facts([closed, open_]))
         assert check.status == "failed"

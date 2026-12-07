@@ -157,8 +157,8 @@ class TestNetworkByAddress:
         return nmap_normalize(NMAP.encode(), ctx("network", "nmap")).findings
 
     def test_an_nmap_port_lands_by_address_and_port(self) -> None:
-        ssh = S("lab ssh", {"addresses": ["192.168.0.14:22"]}, kind="entry_point")
-        https = S("lab https", {"addresses": ["192.168.0.14:443"]}, kind="entry_point")
+        ssh = S("lab ssh", {"addresses": ["192.0.2.14:22"]}, kind="entry_point")
+        https = S("lab https", {"addresses": ["192.0.2.14:443"]}, kind="entry_point")
 
         by_port = {
             f.port: surface_for(f, [ssh, https], capability="network") for f in self._findings()
@@ -168,7 +168,7 @@ class TestNetworkByAddress:
 
     def test_a_wildcard_host_is_weaker_than_the_exact_one(self) -> None:
         any_ssh = S("any ssh", {"addresses": ["*:22"]})
-        this_ssh = S("this ssh", {"addresses": ["192.168.0.14:22"]})
+        this_ssh = S("this ssh", {"addresses": ["192.0.2.14:22"]})
         finding = next(f for f in self._findings() if f.port == 22)
 
         assert surface_for(finding, [any_ssh, this_ssh], capability="network") is this_ssh
@@ -183,7 +183,7 @@ class TestNetworkByAddress:
         assert surface_for(self._findings()[0], [lab], capability="network") is lab
 
     def test_another_port_on_the_same_host_is_not_this_surface(self) -> None:
-        db = S("db", {"addresses": ["192.168.0.14:5432"]})
+        db = S("db", {"addresses": ["192.0.2.14:5432"]})
 
         assert all(surface_for(f, [db], capability="network") is None for f in self._findings())
 
@@ -263,7 +263,7 @@ class TestSelectors:
         out = normalize_selectors(
             {
                 "paths": ["./backend/**", "/frontend/app/"],
-                "images": ["postgres:15", "192.168.0.10:5000/toddgbenson/mykronos-backend:abc"],
+                "images": ["postgres:15", "192.0.2.10:5000/toddgbenson/mykronos-backend:abc"],
                 "addresses": ["DB.Internal:05432", "[::1]:8080", "*:22"],
                 "hostnames": ["MyKronos-App.ToddBenson.net."],
             }

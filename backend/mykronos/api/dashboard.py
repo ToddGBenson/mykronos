@@ -494,7 +494,7 @@ class TriageItem(BaseModel):
     asset: str | None = Field(
         default=None,
         description=(
-            "`address` and `port` as one string (`192.168.0.5:445`), the host a "
+            "`address` and `port` as one string (`192.0.2.5:445`), the host a "
             "network finding is about. Network lanes file against the repository "
             "that scanned (TheHub #60813, option A), so this - not the repository - "
             "says which machine. Null for findings with a file or package."
@@ -788,7 +788,7 @@ class FindingOut(BaseModel):
     asset: str | None = Field(
         default=None,
         description=(
-            "`address` and `port` as one string (`192.168.0.5:445`), the host a "
+            "`address` and `port` as one string (`192.0.2.5:445`), the host a "
             "network finding is about. Network lanes file against the repository "
             "that scanned (TheHub #60813, option A), so this - not the repository - "
             "says which machine. Null for findings with a file or package."
@@ -4115,7 +4115,7 @@ class SelectorsModel(BaseModel):
     )
     addresses: list[str] = Field(
         default_factory=list,
-        description="`host:port` (`10.0.0.5:5433`, `*:22`), for network and DAST.",
+        description="`host:port` (`192.0.2.5:5433`, `*:22`), for network and DAST.",
     )
     hostnames: list[str] = Field(
         default_factory=list,

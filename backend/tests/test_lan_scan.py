@@ -19,7 +19,7 @@ from mykronos.upload import IngestionClient
 
 DATA = Path(__file__).parent / "data" / "control_observations"
 XML = (DATA / "nmap_lan.xml").read_text(encoding="utf-8")
-TARGETS = ["192.168.0.14/32", "192.168.0.20/32"]
+TARGETS = ["10.0.2.14/32", "10.0.2.20/32"]
 
 
 class RecordingClient(IngestionClient):
@@ -149,8 +149,8 @@ class TestTheScan:
         assert scan_run["tool_name"] == "nmap"
         findings = [f for b in client.bodies_for("/api/ingest/findings") for f in b["findings"]]
         assert {(f["address"], f["port"]) for f in findings} == {
-            ("192.168.0.14", 8002),
-            ("192.168.0.14", 3389),
+            ("10.0.2.14", 8002),
+            ("10.0.2.14", 3389),
         }
 
     def test_one_observation_per_open_port_from_the_lan(self, tmp_path: Path) -> None:
@@ -158,7 +158,7 @@ class TestTheScan:
         (batch,) = client.bodies_for("/api/ingest/control-observations")
 
         published = [o for o in batch["observations"] if o["state"] == "pass"]
-        assert {o["subject"] for o in published} == {"192.168.0.14:8002", "192.168.0.14:3389"}
+        assert {o["subject"] for o in published} == {"10.0.2.14:8002", "10.0.2.14:3389"}
         assert {o["assertion"] for o in published} == {"port_published"}
         assert {o["vantage"] for o in batch["observations"]} == {"lan"}
         assert {o["raw_ref"] for o in published} == {"raw/o/lab/run/nmap.xml"}
@@ -172,7 +172,7 @@ class TestTheScan:
         _, _, client = _run(tmp_path, "--authorization-reference", "CHG-1")
         (batch,) = client.bodies_for("/api/ingest/control-observations")
         unknown = [o for o in batch["observations"] if o["state"] != "pass"]
-        assert [(o["subject"], o["state"]) for o in unknown] == [("192.168.0.20/32", "unknown")]
+        assert [(o["subject"], o["state"]) for o in unknown] == [("10.0.2.20/32", "unknown")]
 
 
 @pytest.mark.parametrize(
@@ -188,7 +188,7 @@ def test_a_port_this_host_found_on_itself_is_host_vantage() -> None:
     """Windows does not filter host-to-self traffic: scanning loopback or this
     machine's own address shows what listens, not what the LAN reaches."""
     observed = lan_scan.observations_from_xml(
-        XML, TARGETS, raw_ref="", collected_at="x", self_addresses=frozenset({"192.168.0.14"})
+        XML, TARGETS, raw_ref="", collected_at="x", self_addresses=frozenset({"10.0.2.14"})
     )
     published = [o for o in observed if o["state"] == "pass"]
     assert {o["vantage"] for o in published} == {"host"}

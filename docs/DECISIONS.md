@@ -3799,7 +3799,7 @@ Spec 14 §4 and spec 15 §8 still say otherwise and need amending.
 decision, and the alternative is what makes it one. A self-hosted Actions
 runner would have kept every endpoint where it is and cost almost nothing to
 migrate — and a public repository with a self-hosted runner means a fork's pull
-request executes at `192.168.0.14`, beside the registry, MinIO, TheHub's
+request executes at `192.0.2.14`, beside the registry, MinIO, TheHub's
 Postgres and the Vault. That is precisely what spec 14 §4 and spec 15 §7
 refused when the question was Concourse's worker, and the answer does not
 change because the runner has a different logo. A third option — a private ops
@@ -4651,7 +4651,7 @@ elsewhere.
 
 **Binding to loopback was the obvious fix and it would have taken the build
 down.** Concourse's kaniko task pushes to `${REGISTRY}/thehub:${SHA}` where
-`set-thehub-pipeline.ps1:115` sets `$Registry = "192.168.0.14:5000"` — garden
+`set-thehub-pipeline.ps1:115` sets `$Registry = "192.0.2.14:5000"` — garden
 task containers reach this registry by host IP because they cannot resolve
 Docker service names, and the compose file says so at the service. The proposed
 fix and the working pipeline were mutually exclusive, which was worth more than
@@ -4683,7 +4683,7 @@ and kills kaniko's push along with the LAN access. The rule
 `Set-RegistryScope.ps1` installs is therefore a single inbound block scoped to
 this host's LAN prefix, computed from its own non-Docker addresses. The intent
 is unchanged and the evidence supports it: every write in the registry's log
-came from `172.19.0.1`, the Concourse bridge gateway, and Windows does not
+came from the Concourse bridge gateway (a `172.16.0.0/12` address), and Windows does not
 filter loopback at all. This is the second time this finding's obvious fix and
 the working pipeline were mutually exclusive — the first was binding to
 loopback — which is worth more than the finding itself.
@@ -5652,7 +5652,7 @@ one:
 | mechanism | registry | moves | status |
 | --- | --- | --- | --- |
 | GitHub Actions `promote.yml` | `ghcr.io/toddgbenson` | `:latest` | **retired here** — never once ran |
-| Concourse `mykronos.yml` job `promote` | `192.168.0.14:5000` (LAN) | `:latest` via `crane tag` | **untouched** |
+| Concourse `mykronos.yml` job `promote` | `192.0.2.14:5000` (LAN) | `:latest` via `crane tag` | **untouched** |
 
 `deploy.ps1` defaults to GHCR, so the GHCR tag is the one a deploy actually
 reads and the one that was eleven days stale. The LAN registry is the

@@ -179,6 +179,32 @@ jobs:
           python -m pip install --quiet pytest
           python -m pytest -q -p no:cacheprovider -c /dev/null --rootdir . --noconftest tests/test_no_secret_on_a_command_line.py
 
+      # [TheHub #63037] This repository is public: no private (RFC 1918)
+      # address and no Windows profile path in the tree, outside the reasons in
+      # scripts/private-address-allowlist.toml. A hit is printed masked, never
+      # as found, because this log is public too.
+      - name: No private address or profile path in the tree
+        working-directory: backend
+        run: |
+          python -m pytest -q -p no:cacheprovider -c /dev/null --rootdir . --noconftest tests/test_private_address_check.py
+          python ../scripts/check_private_addresses.py
+
+      # ...nor in what this pull request adds to history: its commit messages,
+      # and its title and body, which a squash merge turns into one. All of it
+      # comes in through `env`, never interpolated into the script. Not for
+      # Dependabot: its text is upstream release notes, which this repository
+      # did not write and which quote example addresses freely.
+      - name: No private address or profile path in this pull request's text
+        if: github.event.pull_request.user.login != 'dependabot[bot]'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          { git log --format=%B "${BASE_SHA}..${HEAD_SHA}"; printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY"; } \
+            | python scripts/check_private_addresses.py --stdin
+
       # The version and bytes the Concourse `secrets` lane pins (PS-8).
       - name: Install gitleaks
         run: |

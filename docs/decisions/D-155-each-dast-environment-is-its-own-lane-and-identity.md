@@ -33,7 +33,7 @@ two separate problems, and only the tool fixes both.
   have to learn it. The tool name is already in every one of them, so
   separate tools give separate lanes. This is #781's reasoning for `zap-edge`.
 - **The identity.** It is keyed on the environment, not the host.
-  `http://192.168.0.14:8081` is an address the application happens to have.
+  `http://192.0.2.14:8081` is an address the application happens to have.
   WinNAT reservations have moved these ports before, and the LAN address is a
   DHCP lease. #274 is the rule: do not key on something the target changes
   for reasons unrelated to the finding. The edge lane (D-154) keeps the host

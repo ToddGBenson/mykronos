@@ -56,7 +56,7 @@ sha: it refuses one whose decision has `introduced_blocking` true and proceeds
 with a banner on a backlog `no_go` (D-126, narrowed by
 [D-159](decisions/D-159-the-deploy-refuses-only-what-the-gate-refuses.md)). The
 `mykronos` Concourse pipeline still runs its `promote` job behind `oracle-gate`,
-which retags `:latest` on the LAN registry (`192.168.0.14:5000`); only a deploy
+which retags `:latest` on the LAN registry (`192.0.2.14:5000`); only a deploy
 passed `-Registry localhost:5000` is on that path.
 
 Two orderings differ between pipelines and both are deliberate, both are

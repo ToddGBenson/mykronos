@@ -28,7 +28,7 @@ SIDE = "e" * 40
 FAKE_TOKEN = "gh" + "p_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123"
 
 HOSTILE_BODY = f"""## Summary
-The gate refused deploys; see http://10.1.2.3:8080/x and build01.corp.internal for the log.
+The gate refused deploys; see http://10.0.2.3:8080/x and build01.corp.internal for the log.
 Token {FAKE_TOKEN} leaked here.
 
 <script>alert(1)</script><img src=x onerror=alert(2)>
@@ -79,7 +79,7 @@ class TestTheGenerator:
             release_notes.SecurityDelta(),
         )
         page = release_notes.render(release)
-        for leaked in ("10.1.2.3", "172.16.20.30", "build01.corp.internal", "host.lan",
+        for leaked in ("10.0.2.3", "172.16.20.30", "build01.corp.internal", "host.lan",
                        FAKE_TOKEN[:9], "http://", "<script", "<img", "onerror"):
             assert leaked not in page, leaked
         assert "The gate refused deploys; see [url] and [host] for the log." in page
