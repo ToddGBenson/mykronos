@@ -1,0 +1,35 @@
+# TheHub #63035: disconnect a jammed USB Ethernet dock (cdc_ncm) so the LAN
+# falls back to the Wi-Fi. See ../README.md, "The dock watchdog".
+[Unit]
+Description=Dock watchdog: disconnect a jammed cdc_ncm adapter (TheHub #63035)
+After=NetworkManager.service systemd-journald.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/dock-watchdog/dock_watchdog.py
+Restart=always
+RestartSec=5
+# A missing ip, ping or nmcli exits 78 (EX_CONFIG): said once, not restarted in a loop.
+RestartPreventExitStatus=78
+SyslogIdentifier=dock-watchdog
+# The once-only state. Kept when the service restarts, so a restart does not
+# re-arm it; /run is emptied at boot, so a reboot does.
+RuntimeDirectory=dock-watchdog
+RuntimeDirectoryPreserve=yes
+# It reads the kernel log, asks NetworkManager over D-Bus (as root, which
+# polkit allows with no capability) and pings through one interface
+# (`ping -I` binds to a device: CAP_NET_RAW). Nothing else.
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
