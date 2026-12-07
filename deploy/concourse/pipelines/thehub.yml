@@ -7807,22 +7807,28 @@ jobs:
   - name: api-inventory
     public: true
     serial_groups: [dast]
+    # TheHub #62700 item 4: a report never fails the job it reports on. Measured, its
+    # reports hit the 300 s cap in 4 of 55 builds (p95 301 s), turning the lane red.
     on_success:
       do:
-        - <<: *hub_report
-          params: { <<: *hub_params, STAGE: api_inventory, STATUS: success, TARGET_ENV: demo }
+        - try:
+            <<: *hub_report
+            params: { <<: *hub_params, STAGE: api_inventory, STATUS: success, TARGET_ENV: demo }
     on_failure:
       do:
-        - <<: *hub_report
-          params: { <<: *hub_params, JOB: api-inventory, STAGE: api_inventory, STATUS: failed, TARGET_ENV: demo }
+        - try:
+            <<: *hub_report
+            params: { <<: *hub_params, JOB: api-inventory, STAGE: api_inventory, STATUS: failed, TARGET_ENV: demo }
     on_error:
       do:
-        - <<: *hub_report
-          params: { <<: *hub_params, JOB: api-inventory, STAGE: api_inventory, STATUS: errored, TARGET_ENV: demo }
+        - try:
+            <<: *hub_report
+            params: { <<: *hub_params, JOB: api-inventory, STAGE: api_inventory, STATUS: errored, TARGET_ENV: demo }
     on_abort:
       do:
-        - <<: *hub_report
-          params: { <<: *hub_params, STAGE: api_inventory, STATUS: aborted, TARGET_ENV: demo }
+        - try:
+            <<: *hub_report
+            params: { <<: *hub_params, STAGE: api_inventory, STATUS: aborted, TARGET_ENV: demo }
     # [TheHub #62487] Behind `build`, in the commit's own image, against a
     # backend of its own. It read the demo through ((thehub-demo-url)) behind
     # `deploy-demo`; the demo has been off since 11-18, so the job never
