@@ -78,10 +78,15 @@ merge base with it, the request becomes `superseded` (a `base_moved` event with
 `carried: false` and the reason, then `superseded`) and a new request for the
 same head opens at once, its tier computed from the new diff, so the check goes
 back to in progress. For a draft, or if no request can be opened, the check is
-failed with the reason instead. If GitHub doesn't accept that failure, the job
-posts it again on each pass until it does, so the check never stays at the old
-success (TheHub #62713). A head left with no request this way is asked about on
-the next pass, without the ten-minute wait described below. A base that only
+failed with the reason instead. If GitHub doesn't accept that failure, or the
+process stops before posting it, the job posts it again so the check doesn't
+stay at the old success (TheHub #62713, #62714). The first retry is at once;
+each later one waits twice as long as the one before, from two minutes. After
+ten failed posts, about eight and a half hours, the job stops, records a
+`stamp_abandoned` event on the request and one `approval.stamp_abandoned`
+audit, and leaves the check to an operator. A head left with no request this
+way is asked about on the next pass, without the ten-minute wait described
+below. A base that only
 moves forward, which is what every merge to `main` does to the others, leaves
 the merge base and the diff as they were: the request keeps its state and gets
 a `base_moved` event with `carried: true`.
@@ -91,6 +96,10 @@ request is voided too, but nothing is opened in its place: a request opened
 then would name no merge base either and be voided on the next pass. The check
 fails once with "Merge base unknown", and the job asks about the head again an
 hour later, so a head gets at most one request an hour while GitHub can't say.
+The check isn't green during that hour (TheHub #62714): the failure is posted
+at once and retried as above, and an approval of a request whose diff was read
+with no merge base, filed by hand in the meantime, is posted as that failure,
+never as success, until the next pass voids it.
 
 A retarget is read from the pull request as listed, so it voids without asking
 GitHub anything more. The other checks need GitHub, for the base's tip and the
@@ -127,10 +136,16 @@ requires no check but whose merge waits on the approval at the head. The compose
 not pass that setting, so the deployed stack reads its default. A
 non-draft head that nobody has asked about for ten minutes gets a request,
 filed as the job, which only asks: it never decides. When a pull request moves
-to a new head, any pending request for an earlier head becomes `superseded`,
-whoever filed it, and leaves the pending list; an approved one keeps its
-decision. Nothing is posted on the old commit, which may be another pull
-request's head.
+to a new head, every live request for an earlier head, pending or approved,
+becomes `superseded` with reason `head_moved`, whoever filed it, and leaves
+the pending list (TheHub #62714). An approved one keeps its decisions on the
+record and is audited as `approval.retired`. Nothing is posted on the old
+commit for a pending one, since that commit may be another pull request's
+head. An approval whose success may still be the check there takes it off:
+the check goes back to in progress, titled "No longer approved here", so no
+pull request opened at that commit later reads the old approval as its own.
+That is skipped when another approval covers the commit, and a post GitHub
+doesn't take is retried like a base void's.
 
 ## Libraries
 

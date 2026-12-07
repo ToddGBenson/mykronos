@@ -12,7 +12,9 @@ carries, and the carry is recorded on its chain.
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+import contextlib
+from datetime import datetime, timedelta
+from itertools import pairwise
 from typing import Any
 
 import pytest
@@ -21,7 +23,7 @@ from sqlalchemy import select
 from mykronos.approvals import pull_requests
 from mykronos.approvals.engine import canonical_digest
 from mykronos.approvals.policy import cached_policy
-from mykronos.db.models import ApprovalEvent, ApprovalRequest, AuditLogEntry
+from mykronos.db.models import ApprovalEvent, ApprovalRequest, ApprovalStamp, AuditLogEntry
 from mykronos.github.client import (
     Comparison,
     GitHubError,
@@ -515,6 +517,343 @@ class TestAVoidThatSettles:
         event, carry = _events(client, old["id"])[-1]
         assert event == "base_moved" and carry["carried"] is True
         assert (carry["previous_base_sha"], carry["base_sha"]) == (TIP, NEXT_TIP)
+
+
+def _window(client) -> timedelta:
+    """How far back `publish_due` looks: the request TTL and a day."""
+    policy = cached_policy(client.app.state.settings.approval_policy_path)
+    return timedelta(hours=policy.request_ttl_hours + 24)
+
+
+def _failing(monkeypatch, owner: Any, name: str, exc: Exception) -> list[int]:
+    """`owner.name` raises `exc` on every call; the calls are counted."""
+    calls: list[int] = []
+
+    async def down(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        raise exc
+
+    monkeypatch.setattr(owner, name, down)
+    return calls
+
+
+class TestTheRetryKeepsItsBounds:
+    """TheHub #62714 (AC7): guards for #1289's retry of an unheard void and
+    its wait on an unknown merge base. Each holds a bound no test above
+    pins, so a mutant of it would have passed them all."""
+
+    def _void_at(self, client, request_id: str) -> datetime:
+        with client.app.state.db.session() as session:
+            at: datetime = session.execute(
+                select(ApprovalEvent.created_at).where(
+                    ApprovalEvent.request_id == request_id, ApprovalEvent.event == "base_moved"
+                )
+            ).scalar_one()
+        return at
+
+    def _unheard_draft_void(self, client, admin_auth, github, monkeypatch) -> dict[str, Any]:
+        """An approval voided by a retarget to a draft; the failure post errors."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _fails_once(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 502", status=502)
+        )
+        assert _poll(client, utcnow()) == []
+        assert _state(client, old["id"]) == "superseded"
+        assert _checks(github)[-1]["conclusion"] == "success", "GitHub did not hear the void"
+        return old
+
+    def test_asked_again_the_moment_the_wait_is_up(self, client, admin_auth, github) -> None:
+        """`MERGE_BASE_RETRY` after the void the head is asked about again,
+        not a moment later."""
+        github.repos[REPO].branch_heads = {MAIN: TIP}
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        github.repos[REPO].branch_heads = {MAIN: NEXT_TIP}
+        _diff(github, MAIN, DOCS, "")
+        assert _poll(client, utcnow()) == []
+        due = self._void_at(client, old["id"]) + pull_requests.MERGE_BASE_RETRY
+
+        assert _poll(client, due - timedelta(microseconds=1)) == []
+        assert len(_poll(client, due)) == 1
+
+    def test_an_unheard_void_past_the_window_is_left(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """The retry reads errored stamps from the request window only, so a
+        pass never reads every errored stamp ever recorded."""
+        self._unheard_draft_void(client, admin_auth, github, monkeypatch)
+        later = utcnow() + _window(client) + timedelta(minutes=1)
+        monkeypatch.setattr(pull_requests, "utcnow", lambda: later)
+        posted = len(_checks(github))
+
+        _publish_due(client)
+
+        assert len(_checks(github)) == posted
+
+    def test_the_window_includes_its_first_moment(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """A void that errored exactly one window ago is still retried."""
+        old = self._unheard_draft_void(client, admin_auth, github, monkeypatch)
+        with client.app.state.db.session() as session:
+            failed_at: datetime = session.execute(
+                select(ApprovalStamp.created_at)
+                .where(ApprovalStamp.request_id == old["id"], ApprovalStamp.error.is_not(None))
+            ).scalar_one()
+        edge = failed_at + _window(client)
+        monkeypatch.setattr(pull_requests, "utcnow", lambda: edge)
+
+        _publish_due(client)
+
+        assert _checks(github)[-1]["conclusion"] == "failure"
+
+    def test_an_old_approval_voided_today_is_retried(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """Requested before the window, voided today: found through its
+        errored stamp, as a request inside the window is."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        with client.app.state.db.session() as session:
+            row = session.get(ApprovalRequest, old["id"])
+            row.created_at = row.created_at - _window(client) - timedelta(days=1)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _fails_once(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 502", status=502)
+        )
+        assert _poll(client, utcnow()) == []
+        assert _checks(github)[-1]["conclusion"] == "success"
+
+        _publish_due(client)
+
+        assert _checks(github)[-1]["conclusion"] == "failure"
+
+    def test_one_attempt_per_run(self, client, admin_auth, github, monkeypatch) -> None:
+        """A request found both inside the window and by its errored stamp is
+        posted once a run, not once for each way it was found."""
+        _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        calls = _failing(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 502", status=502)
+        )
+        assert _poll(client, utcnow()) == []
+        assert len(calls) == 1
+
+        _publish_due(client)
+
+        assert len(calls) == 2
+
+
+#: Where pull request #7 is pushed to after `SHA` (TheHub #62714).
+PUSHED = "e" * 40
+
+
+def _push(github, number: int = 7, sha: str = PUSHED) -> None:
+    """Pull request `number` moves to a new head, same base."""
+    for pr in github.repos[REPO].pull_requests:
+        if pr.number == number:
+            pr.head_sha = sha
+
+
+def _at_head(github, number: int, base: str = MAIN) -> None:
+    """Pull request `number`, open at `SHA` into `base`."""
+    repo = github.repos[REPO]
+    repo.pull_requests = [p for p in repo.pull_requests if p.number != number]
+    repo.pull_requests.append(
+        PullRequest(
+            number=number,
+            url=f"https://github.test/{REPO}/pull/{number}",
+            head_branch=f"feat/{number}",
+            title="Another pull request at the same commit",
+            head_sha=SHA,
+            base_branch=base,
+        )
+    )
+
+
+class TestAHeadMoveRetiresAnApproval:
+    """TheHub #62714, AC5 (the operator ruled yes): on a head move every
+    live request for an earlier head of the pull request is superseded,
+    approved ones too, with reason `head_moved`. An approval taken off a
+    commit takes its green with it, unless another approval covers that
+    commit, so no pull request opened there later reads it (#62711)."""
+
+    def test_a_head_move_supersedes_an_approved_old_head_request(
+        self, client, admin_auth, github
+    ) -> None:
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _push(github)
+        current = _request(client, _agent(client, admin_auth)).json()
+        assert current["subject_ref"] == f"{REPO}#7@{PUSHED}"
+
+        assert _poll(client, utcnow()) == []
+
+        assert _state(client, old["id"]) == "superseded"
+        assert _events(client, old["id"])[-1] == (
+            "superseded",
+            {"head_sha": PUSHED, "reason": "head_moved", "clears_check": True},
+        )
+        assert ("approval.retired", {"reason": "head_moved"}) in _audit(client, old["id"])
+        assert _state(client, current["id"]) == "pending", "the current head is not touched"
+        left = _checks(github, SHA)[-1]
+        assert left["conclusion"] is None, "the commit #7 left is no longer green"
+        assert "#7" in left["title"]
+
+    def test_a_pull_request_opened_at_a_left_head_does_not_read_its_approval(
+        self, client, admin_auth, github
+    ) -> None:
+        """#7 moves on from an approved commit; #8 is opened at that commit
+        later. #7's approval must not be the green #8 merges on."""
+        _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _push(github)
+        _poll(client, utcnow())
+
+        _at_head(github, 8)
+        _poll(client, utcnow())
+
+        assert _checks(github, SHA)[-1]["conclusion"] is None
+
+    def test_an_old_head_another_approval_covers_stays_green(
+        self, client, admin_auth, github
+    ) -> None:
+        """#7 and #8 were both approved at one commit. #7 moving on leaves
+        #8's approval, and the commit's green, as they were."""
+        _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _at_head(github, 8)
+        eight = _request(client, _agent(client, admin_auth), number=8).json()
+        assert _decide(client, admin_auth, eight).json()["state"] == "approved"
+        assert _checks(github, SHA)[-1]["conclusion"] == "success"
+        posted = len(_checks(github, SHA))
+
+        _push(github)
+        _poll(client, utcnow())
+
+        assert _state(client, eight["id"]) == "approved"
+        assert len(_checks(github, SHA)) == posted, "nothing posted over #8's approval"
+        assert _checks(github, SHA)[-1]["conclusion"] == "success"
+
+
+#: The most failed posts the job makes for one void (TheHub #62714, AC8).
+VOID_POSTS = 10
+
+
+def _void_stamps(client, request_id: str) -> list[tuple[datetime, str | None]]:
+    """(when, error) of each post made for a request's void."""
+    with client.app.state.db.session() as session:
+        return [
+            (at, error)
+            for at, error in session.execute(
+                select(ApprovalStamp.created_at, ApprovalStamp.error)
+                .where(
+                    ApprovalStamp.request_id == request_id,
+                    ApprovalStamp.state == "superseded",
+                )
+                .order_by(ApprovalStamp.created_at)
+            ).all()
+        ]
+
+
+class TestAVoidGitHubDoesNotHear:
+    """TheHub #62714, F2 and F3: the retry of a void's check backs off and
+    stops, a void whose post never ran is still posted, and the check is
+    never green while the job waits out an unknown merge base."""
+
+    def test_a_stuck_void_stamp_retries_at_most_N(  # noqa: N802 - the story's name
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC8: GitHub refuses the void's failure for good. A day of passes
+        every two minutes: each retry waits longer than the one before, they
+        stop at `VOID_POSTS` failed posts, and that is audited once."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        calls = _failing(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 422", status=422)
+        )
+        start = utcnow()
+        clock = [start]
+        monkeypatch.setattr(pull_requests, "utcnow", lambda: clock[0])
+        assert _poll(client, start) == []
+
+        for minutes in range(0, 24 * 60, 2):
+            clock[0] = start + timedelta(minutes=minutes)
+            _publish_due(client)
+
+        stamps = _void_stamps(client, old["id"])
+        assert len(calls) == len(stamps) == VOID_POSTS, f"{len(calls)} posts"
+        assert all(error for _, error in stamps)
+        gaps = [later - earlier for (earlier, _), (later, _) in pairwise(stamps)]
+        assert gaps == sorted(gaps) and gaps[-1] > 4 * gaps[1], gaps
+        abandoned = [d for a, d in _audit(client, old["id"]) if a == "approval.stamp_abandoned"]
+        assert len(abandoned) == 1, abandoned
+        assert _events(client, old["id"])[-1][0] == "stamp_abandoned"
+
+    def test_a_void_with_no_stamp_is_retried(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC9(a): the void is committed and the process dies before its
+        failure is posted, so there is no stamp, errored or not. The job's
+        publish step finds it (superseded, base_changed, no void heard)."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _fails_once(monkeypatch, pull_requests, "_post", RuntimeError("process died"))
+        assert _poll(client, utcnow()) == []
+        assert _state(client, old["id"]) == "superseded"
+        assert _void_stamps(client, old["id"]) == []
+
+        _publish_due(client)
+
+        assert _checks(github)[-1]["conclusion"] == "failure"
+        assert "base changed" in _checks(github)[-1]["title"]
+        assert [error for _, error in _void_stamps(client, old["id"])] == [None]
+        _publish_due(client)
+        assert len(_void_stamps(client, old["id"])) == 1, "heard, so not posted again"
+
+    def test_a_cleared_check_with_no_stamp_is_retried(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC9(a) for a retired approval: its cleared check never ran."""
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _push(github)
+        _fails_once(monkeypatch, pull_requests, "_post", RuntimeError("process died"))
+        with contextlib.suppress(RuntimeError):
+            _poll(client, utcnow())
+        assert _state(client, old["id"]) == "superseded"
+        assert _checks(github, SHA)[-1]["conclusion"] == "success"
+
+        _publish_due(client)
+
+        assert _checks(github, SHA)[-1]["conclusion"] is None
+        assert "No longer approved here" in _checks(github, SHA)[-1]["title"]
+
+    def test_no_green_check_during_merge_base_retry(
+        self, client, admin_auth, github
+    ) -> None:
+        """AC9(b): GitHub names no merge base. The void's failure is posted
+        at once; a request filed by hand during the wait, with no merge base
+        either, and approved, is not posted green; nor is anything until the
+        wait is over."""
+        github.repos[REPO].branch_heads = {MAIN: TIP}
+        _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        github.repos[REPO].branch_heads = {MAIN: NEXT_TIP}
+        _diff(github, MAIN, DOCS, "")
+        now = utcnow()
+        assert _poll(client, now) == []
+        assert _checks(github)[-1]["conclusion"] == "failure"
+
+        body = _request(client, _agent(client, admin_auth)).json()
+        evidence = client.get(f"/api/approvals/{body['id']}/evidence", headers=admin_auth)
+        assert evidence.json()["evidence"]["merge_base_sha"] == ""
+        assert _decide(client, admin_auth, body).json()["state"] == "approved"
+        assert _checks(github)[-1]["conclusion"] != "success", "no merge base, no green"
+
+        for minutes in (2, 4, 30, 58):
+            _poll(client, now + timedelta(minutes=minutes))
+            _publish_due(client)
+            assert _checks(github)[-1]["conclusion"] != "success", minutes
 
 
 class TestTheClientReadsTheBase:
