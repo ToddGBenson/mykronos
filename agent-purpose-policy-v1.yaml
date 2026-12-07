@@ -1,0 +1,81 @@
+# Agent-credential purposes: an allow-list, each purpose with its route scope
+# (D-187, TheHub #63020). A governance-class file (`*-policy-v1.yaml` in
+# approval-policy-v1.yaml): a person approves every edit, so an agent cannot
+# widen its own scope. The backend validates it at startup (D-187 §1.3) and
+# refuses to start on any error. Part 1 (63020) mints and reports from it;
+# Part 2 (63018) holds requests to it.
+version: "agent-purposes-v1.0"
+
+# Named sets of routes. Each entry is "METHOD /path", exactly as the route
+# table declares it (FastAPI's path template). The backend refuses to start
+# if an entry names a route it does not serve.
+route_groups:
+  agent-read:                    # what gate.AGENT_READ admits today, as route keys
+    - "GET /api/agents/whoami"
+    - "GET /api/approvals"
+    - "GET /api/approvals/delegations"
+    - "GET /api/approvals/delegations/{delegation_id}/stats"
+    - "GET /api/approvals/samples"
+    - "GET /api/approvals/shadow-reviews"
+    - "GET /api/approvals/{request_id}"
+    - "GET /api/approvals/{request_id}/chain"
+    - "GET /api/approvals/{request_id}/evidence"
+    - "GET /api/briefing/daily"
+    - "GET /api/briefing/weekly"
+    - "GET /api/dashboard/briefing"
+    - "GET /api/dashboard/findings/{finding_id}"
+    - "GET /api/dashboard/repos/{repo_id}/findings"
+    - "GET /api/dashboard/repos/{repo_id}/open-findings"
+    - "GET /api/dashboard/repos/{repo_id}/risk-acceptances"
+    - "GET /api/dashboard/repos/{repo_id}/risk-acceptances/{acceptance_id}"
+    - "GET /api/dashboard/repos/{repo_id}/scan-health"
+    - "GET /api/dashboard/triage"
+    - "GET /api/risk-acceptances"
+    - "GET /api/risk-acceptances/{record_id}"
+  review-requests:
+    - "POST /api/approvals/pull-requests"
+  sub-agents:
+    - "POST /api/agents/credentials"
+  finding-dispositions:          # low/medium only: finding_disposition.governed still refuses high/critical
+    - "PATCH /api/dashboard/findings/{finding_id}/status"
+    - "POST /api/dashboard/findings/{finding_id}/disposition-requests"
+    - "POST /api/dashboard/triage/clusters/{cluster_id}/disposition"
+  delegated-decisions:           # the engine still checks the delegation and its approver_purposes
+    - "POST /api/approvals/{request_id}/decisions"
+  risk-acceptance-proposals:
+    - "POST /api/risk-acceptances"
+    - "POST /api/risk-acceptances/{record_id}/renew"
+
+purposes:
+  author:
+    role: agent                  # agent: may write its `writes`. viewer: reads only, everywhere
+    reads: all                   # `all`: every GET its role may make. Or a list of route groups
+    writes: [review-requests, sub-agents]
+    alone_at_gate: false         # true: may pass the perimeter gate on its own, for agent-read GETs
+    minted_by: [human, agent]    # who may mint it: human | agent | platform
+    may_mint: [author]           # purposes a credential of this purpose may mint for a sub-agent
+    owner: Story builders and the PO   # the roster role; documentation only
+  security-champion:
+    role: agent
+    reads: all
+    writes: [finding-dispositions, delegated-decisions, risk-acceptance-proposals]
+    alone_at_gate: true
+    minted_by: [human]
+    may_mint: []
+    owner: Security champion
+  delivery:        {role: viewer, reads: all, writes: [], alone_at_gate: true,  minted_by: [human], may_mint: [], owner: Delivery}
+  verifier:        {role: viewer, reads: [agent-read], writes: [], alone_at_gate: true, minted_by: [human], may_mint: [], owner: Verifier}
+  hubops-reviewer: {role: viewer, reads: all, writes: [], alone_at_gate: false, minted_by: [human], may_mint: [], owner: HubOps}
+  secrets:         {role: viewer, reads: all, writes: [], alone_at_gate: false, minted_by: [human], may_mint: [], owner: Secrets}
+  ux:              {role: viewer, reads: all, writes: [], alone_at_gate: false, minted_by: [human], may_mint: [], owner: UX}
+  ci-triage:       {role: viewer, reads: all, writes: [], alone_at_gate: false, minted_by: [human], may_mint: [], owner: CI triage}
+  docs:            {role: viewer, reads: all, writes: [], alone_at_gate: false, minted_by: [human], may_mint: [], owner: Docs}
+  triage:          {role: viewer, reads: all, writes: [], alone_at_gate: false, minted_by: [human], may_mint: [], owner: Triage}
+  platform-reviewer:
+    role: agent                  # decides in-process through the approvals engine, never over HTTP
+    reads: []
+    writes: []
+    alone_at_gate: false
+    minted_by: [platform]        # the mint API refuses it to everyone
+    may_mint: []
+    owner: the platform's independent reviewer (spec 34 §4.3)
