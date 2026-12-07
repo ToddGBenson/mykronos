@@ -622,10 +622,13 @@ async def publish(
             sha = str(request.evidence.get("head_sha", ""))
     if unheard is not None:
         void_conclusion, void_title, void_summary = unheard
-        return await _post(
+        stamp = await _post(
             db, github_factory, request_id, repo, sha, "superseded", void_conclusion,
             void_title, void_summary,
         )
+        if stamp.error is not None:
+            _abandon_if_spent(db, request_id)
+        return stamp
     with db.session() as session:
         request = session.get(ApprovalRequest, request_id)
         if request is None or request.duty != DUTY or request.state not in CONCLUSIONS:
@@ -643,8 +646,19 @@ async def publish(
         repo = str(request.evidence.get("repo", ""))
         sha = str(request.evidence.get("head_sha", ""))
         number = int(request.evidence.get("number") or 0)
+        no_merge_base = _names_no_merge_base(dict(request.evidence or {}))
         title, summary = _summary(session, policy, request)
 
+    if state == "approved" and no_merge_base:
+        # GitHub named no merge base when the diff was read, so no approval
+        # can say which diff it covers: never green, while the next pass
+        # voids it and the job waits to ask again (TheHub #62714, AC9(b)).
+        if held_before:
+            return None
+        return await _post(
+            db, github_factory, request_id, repo, sha, HELD, "failure",
+            MERGE_BASE_UNKNOWN_TITLE, _no_merge_base_summary(request_id, summary),
+        )
     if state == "approved":
         found = await _unapproved_sharers(
             db, github_factory, repo, sha, number, known=sharer, listing=listing
@@ -765,9 +779,11 @@ async def publish_due(
 ) -> int:
     """The job: every recent request whose check does not show its state yet.
 
-    With them, any request, however old, whose base void GitHub did not
-    hear recently: an approval granted days ago is voided today, and its
-    failure must reach the check as a new request's would (TheHub #62713).
+    With them, any request, however old, whose void GitHub did not hear
+    recently: an approval granted days ago is voided today, and its check
+    must reach GitHub as a new request's would (TheHub #62713). That one is
+    found by its errored post, or, when its post never ran, by the void on
+    its chain (TheHub #62714).
     """
     _expire_overdue(db)
     since = utcnow() - timedelta(hours=policy.request_ttl_hours + 24)
@@ -793,6 +809,23 @@ async def publish_due(
             ).scalars()
             if request_id not in recent
         ]
+        found = set(ids)
+        for request_id, payload in session.execute(
+            select(ApprovalEvent.request_id, ApprovalEvent.payload)
+            .join(ApprovalRequest, ApprovalRequest.id == ApprovalEvent.request_id)
+            .where(
+                ApprovalRequest.duty == DUTY,
+                ApprovalRequest.state == "superseded",
+                ApprovalEvent.event == "superseded",
+                ApprovalEvent.created_at >= since,
+            )
+        ).all():
+            owes = (payload or {}).get("reason") == "base_changed" or (payload or {}).get(
+                CLEARS_CHECK
+            )
+            if owes and request_id not in found:
+                ids.append(request_id)
+                found.add(request_id)
     posted = 0
     for request_id in ids:
         stamp = await publish(db, policy, github_factory, request_id)
@@ -873,6 +906,79 @@ MERGE_BASE_UNKNOWN_TITLE = (
 #: How long the job waits after such a void before asking about the head
 #: again: at most one request per head per this long.
 MERGE_BASE_RETRY = timedelta(hours=1)
+
+#: The most posts made of one void's check, the first included (TheHub
+#: #62714). The first retry is at once; each after it waits
+#: `VOID_RETRY_BACKOFF`, doubled for each failure before the last, from the
+#: last failure: about eight and a half hours of retries, then one
+#: `approval.stamp_abandoned` audit and no more posts.
+VOID_POST_ATTEMPTS = 10
+VOID_RETRY_BACKOFF = timedelta(minutes=2)
+
+
+def _void_retry_due(failed: list[datetime], now: datetime) -> bool:
+    """Whether a void whose posts failed at `failed` (oldest first) may be
+    posted again at `now`."""
+    if len(failed) >= VOID_POST_ATTEMPTS:
+        return False
+    if len(failed) < 2:
+        return True
+    return now >= failed[-1] + VOID_RETRY_BACKOFF * (1 << (len(failed) - 2))
+
+
+def _abandon_if_spent(db: Any, request_id: str) -> None:
+    """After a failed post of a void's check: once that makes
+    `VOID_POST_ATTEMPTS`, say so, on the request's chain and in the audit
+    log, once. Nothing is posted after it (TheHub #62714)."""
+    with db.session() as session:
+        failed = session.execute(
+            select(ApprovalStamp.target, ApprovalStamp.error)
+            .where(
+                ApprovalStamp.request_id == request_id,
+                ApprovalStamp.state == "superseded",
+                ApprovalStamp.error.is_not(None),
+            )
+            .order_by(ApprovalStamp.created_at)
+        ).all()
+        if len(failed) != VOID_POST_ATTEMPTS:
+            return
+        target, error = failed[-1]
+        _append_event(
+            session, request_id, "stamp_abandoned", "platform",
+            {"attempts": len(failed), "target": target},
+        )
+        db.audit(
+            session,
+            actor="platform",
+            action="approval.stamp_abandoned",
+            entity_type="approval_request",
+            entity_id=request_id,
+            target=target,
+            attempts=len(failed),
+            error=error,
+        )
+    logger.error(
+        "Gave up posting the void of %s after %d attempts: %s", request_id, len(failed), error
+    )
+
+
+def _names_no_merge_base(evidence: dict[str, Any]) -> bool:
+    """Evidence read when GitHub's comparison named no merge base."""
+    branch = str(evidence.get("base_branch") or "")
+    return base_change(evidence, branch) == MERGE_BASE_UNKNOWN
+
+
+def _no_merge_base_summary(request_id: str, body: str) -> str:
+    return "\n".join(
+        [
+            f"**Approval record** `{request_id}` approved this commit, but GitHub named no "
+            "merge base when its diff was read, so no approval can say which diff it "
+            "covers. This check is not shown as green on it: the job voids it on its next "
+            "pass and asks about the commit again once GitHub names one.",
+            "",
+            body,
+        ]
+    )
 
 
 def base_change(
@@ -1040,28 +1146,29 @@ def _base_voids(session: Any, since: datetime) -> dict[str, tuple[str, datetime]
 
 
 def _unheard_void(
-    session: Any, request: ApprovalRequest
+    session: Any, request: ApprovalRequest, now: datetime | None = None
 ) -> tuple[str | None, str, str] | None:
     """The check to post again, (conclusion, title, summary), for a void
-    GitHub never heard: the newest post about it is the void's and it
-    errored, and no request for the same head has been opened since, whose
-    own check speaks for it now.
+    GitHub never heard: no post of it was taken, whether its posts errored
+    or none was ever made (the process died between the void and its post),
+    and no request for the same head has been opened since, whose own check
+    speaks for it now.
 
     Two voids are re-posted (TheHub #62713, #62714): a base void, whose
     check fails, and a retired approval that owes its commit a cleared
     check (`CLEARS_CHECK`), unless another approval covers that commit
-    since. Nothing else superseded is ever re-posted.
+    since. Nothing else superseded is ever re-posted. The retries back off
+    from the last failure and stop at `VOID_POST_ATTEMPTS` posts
+    (`_void_retry_due`).
     """
-    newest = (
-        session.execute(
-            select(ApprovalStamp)
-            .where(ApprovalStamp.request_id == request.id)
-            .order_by(ApprovalStamp.created_at.desc())
-        )
-        .scalars()
-        .first()
-    )
-    if newest is None or newest.state != "superseded" or newest.error is None:
+    posts = session.execute(
+        select(ApprovalStamp.created_at, ApprovalStamp.error)
+        .where(ApprovalStamp.request_id == request.id, ApprovalStamp.state == "superseded")
+        .order_by(ApprovalStamp.created_at)
+    ).all()
+    if any(error is None for _, error in posts):
+        return None
+    if not _void_retry_due([at for at, _ in posts], now or utcnow()):
         return None
     events = {
         event: payload
@@ -1254,8 +1361,9 @@ async def rebind(
     the diff as it is now, which puts the check back in progress. For a
     draft, or when no request can be opened, the check is failed with the
     reason instead: it never stays green on a diff nobody approved. If
-    GitHub does not hear that failure, `publish_due` posts it again until it
-    does (TheHub #62713). A void because GitHub names no merge base is not
+    GitHub does not hear that failure, or the post never runs, `publish_due`
+    posts it again until it does, backing off, up to `VOID_POST_ATTEMPTS`
+    (TheHub #62713, #62714). A void because GitHub names no merge base is not
     replaced at once either: a request opened now would name none and be
     voided on the next pass, so its check is failed and `request_missing`
     asks again after `MERGE_BASE_RETRY`.
@@ -1270,11 +1378,16 @@ async def rebind(
         live = [
             (r.id, dict(r.evidence or {}), _seen_tip(session, r))
             for r in session.execute(
-                select(ApprovalRequest).where(
+                select(ApprovalRequest)
+                .where(
                     ApprovalRequest.duty == DUTY,
                     ApprovalRequest.subject_ref == ref,
                     ApprovalRequest.state.in_(LIVE),
                 )
+                # Oldest first, so the void posted for is the newest, and
+                # each other one has a newer request at the head and is
+                # not posted for again (`_unheard_void`).
+                .order_by(ApprovalRequest.created_at)
             ).scalars()
         ]
     if not live:
