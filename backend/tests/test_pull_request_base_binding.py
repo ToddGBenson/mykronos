@@ -51,6 +51,7 @@ def required(client, admin_auth, github) -> None:
         "required_status_checks": {"checks": [{"context": pull_requests.CHECK_NAME}]}
     }
     pull_requests._first_seen.clear()
+    pull_requests._last_read.clear()
 
 
 def _open(github, base: str, *, draft: bool = False) -> None:

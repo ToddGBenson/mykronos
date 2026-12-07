@@ -406,6 +406,14 @@ def _unavailable_shown(stamp: ApprovalStamp | None) -> bool:
 #: (TheHub #62711). Posted in progress: that one is waiting for a decision.
 HELD = "held"
 
+#: The stamp state of an approval the check does not show as green because
+#: the pass could not check it (TheHub #62714): GitHub did not list the open
+#: pull requests, or did not answer the read of its pull request, or the
+#: pass had read as many as it may. Posted in progress. Only a pass that
+#: has checked it again puts it back (`publish(checked=True)`); the publish
+#: step, a webhook and a decision leave it as it is.
+UNCHECKED = "unchecked"
+
 
 def _parse_ref(ref: str) -> tuple[str, int, str] | None:
     """`repo#number@sha` -> (repo casefolded, number, sha), or None."""
@@ -584,6 +592,7 @@ async def publish(
     recheck: bool = False,
     sharer: int | None = None,
     listing: OpenPullRequests | None = None,
+    checked: bool = False,
 ) -> ApprovalStamp | None:
     """Post the check run for a request's current state, if it is not posted yet.
 
@@ -605,6 +614,9 @@ async def publish(
     `OPEN_PULL_REQUEST_PAGES` full pages is no answer, and holds the check
     too. `listing` is the pass's, read once for the repository and used
     for each approval it rechecks instead of a listing per approval.
+
+    An approval held `UNCHECKED` stays held until the pass has checked it
+    again and says so with `checked` (TheHub #62714).
 
     A superseded request posts nothing, with one exception: a void GitHub
     did not hear is posted again (`_unheard_void`, TheHub #62713, #62714),
@@ -632,6 +644,8 @@ async def publish(
             return None
         last = _last_stamp(session, request_id)
         state = request.state
+        if last is not None and last.state == UNCHECKED and not checked:
+            return None
         unchanged = last is not None and last.state == state
         if (
             unchanged
@@ -1415,6 +1429,13 @@ async def request_missing(
     already, so it does not wait out `REQUEST_GRACE` (TheHub #62713): until
     it is asked again its check shows only the void. One voided because
     GitHub names no merge base is asked again `MERGE_BASE_RETRY` after it.
+
+    Every live request is checked each pass, its pull request listed or not
+    (TheHub #62714). One whose pull request the listing does not show (past
+    the listing's cap, or the listing failed) has that pull request read on
+    its own, at most `UNLISTED_READS` a repository a pass (`_check_unlisted`).
+    A failed listing never leaves an approval green: each is held
+    `UNCHECKED`, and a pass that lists and checks it again puts it back.
     """
     now = now or utcnow()
     with db.session() as session:
@@ -1441,6 +1462,7 @@ async def request_missing(
         if installation is None:
             continue
         github = github_factory.for_installation(installation)
+        every: OpenPullRequests | None = None
         try:
             # A listed repository is not asked about its protection: there is
             # no check to find, and reading it needs administration access.
@@ -1453,11 +1475,12 @@ async def request_missing(
             every = await github.list_all_open_pull_requests(
                 repo, max_pages=OPEN_PULL_REQUEST_PAGES
             )
-            pulls = every.pulls
         except Exception as exc:  # noqa: BLE001 - one repository never stops the rest
+            # Not answered is not "nothing open": the live requests are still
+            # checked, one by one, below (TheHub #62714).
             logger.warning("Could not list pull requests for %s: %s", repo, exc)
-            continue
-        if not every.complete:
+        pulls = every.pulls if every is not None else []
+        if every is not None and not every.complete:
             # What was listed is still asked about. Past the cap nobody is
             # ruled out at any head: `_hold_shared_heads` holds every
             # approval of the repository whose check shows green.
@@ -1467,6 +1490,8 @@ async def request_missing(
                 repo, _listing_cap(), len(pulls),
             )
         tips: dict[str, str] = {}
+        #: Heads whose live requests this pass held to their base.
+        checked: set[str] = set()
         for pr in pulls:
             if not pr.head_sha:
                 continue
@@ -1485,6 +1510,8 @@ async def request_missing(
                     # What GitHub did not answer voided nothing; a retarget
                     # needs no answer and may have voided already (`rebind`).
                     logger.warning("Could not check the base of %s: %s", ref, exc)
+                else:
+                    checked.add(ref)
                 continue
             if pr.draft:
                 continue
@@ -1516,14 +1543,204 @@ async def request_missing(
                     number=pr.number,
                     statement=statement,
                 )
-            except ApprovalError as exc:
+            except (ApprovalError, GitHubError) as exc:
+                # Asked again next pass; the job's publish step still runs.
                 logger.info("Not requesting %s: %s", ref, exc)
                 continue
             _first_seen.pop(ref, None)
             await publish(db, policy, github_factory, request.id)
             opened.append(request.id)
+        found, read = await _check_unlisted(
+            db, policy, github_factory, github, repo, every, tips, now
+        )
+        opened += found
+        checked |= read
+        if every is None:
+            await _hold_unchecked(
+                db, policy, github_factory, _approvals_of(db, repo),
+                "GitHub did not list this repository's open pull requests, so whether "
+                "another one shares this commit is not known. The next pass lists them "
+                "again.",
+            )
+            continue
+        await _recheck(db, policy, github_factory, repo, checked, every)
         await _hold_shared_heads(db, policy, github_factory, repo, every)
     return opened
+
+
+#: How many pull requests a pass reads one by one, per repository, for the
+#: live requests whose pull request its listing does not show (TheHub #62714).
+UNLISTED_READS = 30
+
+#: (repository casefolded, number) -> when a pass last read that pull
+#: request on its own. In memory, as `_first_seen` is: a restart only
+#: changes which is read first.
+_last_read: dict[tuple[str, int], datetime] = {}
+
+
+def _live_of(db: Any, repo: str) -> list[tuple[str, int, str, str]]:
+    """(id, number, head, state) of every live request of `repo`."""
+    with db.session() as session:
+        rows = session.execute(
+            select(ApprovalRequest.id, ApprovalRequest.subject_ref, ApprovalRequest.state)
+            .where(ApprovalRequest.duty == DUTY, ApprovalRequest.state.in_(LIVE))
+            .order_by(ApprovalRequest.created_at)
+        ).all()
+    out: list[tuple[str, int, str, str]] = []
+    for request_id, ref, state in rows:
+        parsed = _parse_ref(str(ref))
+        if parsed is not None and parsed[0] == repo.casefold():
+            out.append((str(request_id), parsed[1], parsed[2], str(state)))
+    return out
+
+
+def _approvals_of(db: Any, repo: str) -> list[str]:
+    return [rid for rid, _, _, state in _live_of(db, repo) if state == "approved"]
+
+
+async def _check_unlisted(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    github: GitHubClient,
+    repo: str,
+    listing: OpenPullRequests | None,
+    tips: dict[str, str],
+    now: datetime,
+) -> tuple[list[str], set[str]]:
+    """Check every live request of `repo` whose pull request the listing
+    does not show (TheHub #62714): the ids of requests opened, and the
+    heads held to their base. One for a pull request the listing shows is
+    the listed pass's (`request_missing`).
+
+    Each pull request is read on its own, those read longest ago first, at
+    most `UNLISTED_READS` a pass. Closed or merged, its requests are
+    retired without a base check; moved on, those for earlier heads are;
+    at the head, they are held to their base (`rebind`). One GitHub did
+    not answer for is held `UNCHECKED` and read again next pass. One past
+    the limit is read on a later pass; until then, unless the listing was
+    complete (its pull request is then not open, and `_hold_shared_heads`
+    still holds its commit for any that is), it is held `UNCHECKED` too.
+    """
+    shown = {p.number for p in (listing.pulls if listing else [])}
+    unlisted: dict[int, list[tuple[str, str]]] = {}
+    for request_id, number, sha, _ in _live_of(db, repo):
+        if number not in shown:
+            unlisted.setdefault(number, []).append((request_id, sha))
+
+    key = repo.casefold()
+    order = sorted(unlisted, key=lambda n: (_last_read.get((key, n), datetime.min), n))
+    opened: list[str] = []
+    checked: set[str] = set()
+    for number in order[:UNLISTED_READS]:
+        _last_read[(key, number)] = now
+        requests = unlisted[number]
+        try:
+            pr = await github.get_pull_request(repo, number)
+        except Exception as exc:  # noqa: BLE001 - held, and read again next pass
+            logger.warning("Could not read %s#%d: %s", repo, number, exc)
+            pr = None
+            answered = False
+        else:
+            answered = pr is None or pr.merged or pr.state != "open" or bool(pr.head_sha)
+        if not answered:
+            await _hold_unchecked(
+                db, policy, github_factory, [rid for rid, _ in requests],
+                f"GitHub did not answer when MyKronos read pull request #{number}, so "
+                "whether it still merges the diff that was approved is not known. The "
+                "next pass reads it again.",
+            )
+            continue
+        if pr is None or pr.merged or pr.state != "open":
+            _, clear = _retire(
+                db, [rid for rid, _ in requests], MERGED if pr is not None and pr.merged else CLOSED
+            )
+            await _clear(db, github_factory, clear)
+            continue
+        earlier = [rid for rid, sha in requests if sha != pr.head_sha]
+        if earlier:
+            _, clear = _retire(db, earlier, HEAD_MOVED, head_sha=pr.head_sha)
+            await _clear(db, github_factory, clear)
+        if len(earlier) == len(requests):
+            continue
+        ref = subject_ref(repo, number, pr.head_sha)
+        try:
+            opened += await rebind(db, policy, github_factory, github, repo, pr, tips)
+        except Exception as exc:  # noqa: BLE001 - retried next pass
+            logger.warning("Could not check the base of %s: %s", ref, exc)
+        else:
+            checked.add(ref)
+    if listing is None or not listing.complete:
+        for number in order[UNLISTED_READS:]:
+            await _hold_unchecked(
+                db, policy, github_factory, [rid for rid, _ in unlisted[number]],
+                f"The pass reads at most {UNLISTED_READS} pull requests the listing does "
+                "not show, one by one, and this one is read on a later pass.",
+            )
+    for stale in [k for k in _last_read if k[0] == key and k[1] not in unlisted]:
+        del _last_read[stale]
+    return opened, checked
+
+
+async def _hold_unchecked(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    request_ids: Collection[str],
+    why: str,
+) -> list[str]:
+    """Hold each approval in `request_ids` whose check may show green as
+    `UNCHECKED`, saying `why`: the ids held (TheHub #62714). One held
+    already, or never posted green, is left as it is."""
+    held: list[str] = []
+    for request_id in request_ids:
+        with db.session() as session:
+            request = session.get(ApprovalRequest, request_id)
+            if request is None or request.duty != DUTY or request.state != "approved":
+                continue
+            last = _last_stamp(session, request_id)
+            if last is None or last.state != "approved":
+                continue
+            evidence = dict(request.evidence or {})
+            _, body = _summary(session, policy, request)
+        number = int(evidence.get("number") or 0)
+        await _post(
+            db, github_factory, request_id, str(evidence.get("repo", "")),
+            str(evidence.get("head_sha", "")), UNCHECKED, None,
+            "Held: MyKronos could not check this approval on this pass",
+            "\n".join(
+                [
+                    f"**Approval record** `{request_id}` approved pull request #{number} at "
+                    f"this commit. {why}",
+                    "",
+                    body,
+                ]
+            ),
+        )
+        held.append(request_id)
+    return held
+
+
+async def _recheck(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    repo: str,
+    checked: set[str],
+    listing: OpenPullRequests,
+) -> None:
+    """Post again each approval held `UNCHECKED` whose head this pass held to
+    its base, against the pass's listing: green, or held for a sharer."""
+    for request_id, number, sha, state in _live_of(db, repo):
+        if state != "approved" or subject_ref(repo, number, sha) not in checked:
+            continue
+        with db.session() as session:
+            last = _last_stamp(session, request_id)
+        if last is not None and last.state == UNCHECKED:
+            await publish(
+                db, policy, github_factory, request_id, recheck=True, listing=listing,
+                checked=True,
+            )
 
 
 async def _hold_shared_heads(
@@ -1537,9 +1754,10 @@ async def _hold_shared_heads(
     pull request with no approval of its own (TheHub #62711).
 
     Drafts count: the check is the commit's, and a green that waited for a
-    draft to leave draft would last until the pass after it did. So does an
-    approval whose own pull request has closed: its check is still the
-    newest on the commit.
+    draft to leave draft would last until the pass after it did. An
+    approval whose own pull request has closed counts until the pass reads
+    that pull request and retires it (`_check_unlisted`), which takes its
+    green off the commit (`_retire`).
 
     A listing that stopped at the cap rules nobody out (TheHub #62869): a
     pull request past it, the newest, can be at any approved head, and its
