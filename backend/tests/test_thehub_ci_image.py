@@ -606,7 +606,9 @@ def test_node_is_the_lanes_pinned_official_binary() -> None:
 def test_pip_installs_offline_from_the_built_wheels() -> None:
     final = _stages()[-1]
     assert re.search(r"pip install [^\n]*--no-index[^\n]*--find-links[ =]/wheels", final)
-    assert "COPY --from=wheels /wheels /wheels" in final
+    # Mounted for the install, never COPYed: a COPY keeps the wheels in a layer.
+    assert "--mount=type=bind,from=wheels,source=/wheels,target=/wheels" in final
+    assert "COPY --from=wheels" not in final
     assert any(re.search(r"pip wheel [^\n]*-c test-constraints\.txt", st) for st in _stages()[:-1])
 
 

@@ -120,10 +120,11 @@ RUN PWSH_VERSION=7.5.13 \
     && mkdir -p /opt/thehub-ci && echo "$GOT" > /opt/thehub-ci/pwsh-version.txt
 WORKDIR /opt/thehub-ci
 COPY requirements.txt test-constraints.txt ./
-COPY --from=wheels /wheels /wheels
-RUN if grep -q $'\r' requirements.txt; then echo "requirements.txt has CR line endings: build from git's blob (build.sh), not a Windows working tree" >&2; exit 1; fi \
+# The wheels are mounted for this one RUN, not copied: a COPY would keep every
+# wheel in a layer of its own that a later rm cannot shrink.
+RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
+    if grep -q $'\r' requirements.txt; then echo "requirements.txt has CR line endings: build from git's blob (build.sh), not a Windows working tree" >&2; exit 1; fi \
     && pip install --no-cache-dir --no-index --find-links /wheels -c test-constraints.txt -r requirements.txt \
-    && rm -rf /wheels \
     && pip check \
     && sha256sum requirements.txt | cut -d' ' -f1 > /opt/thehub-ci/requirements.sha256 \
     && pip freeze --all > /opt/thehub-ci/pip-freeze.txt \
