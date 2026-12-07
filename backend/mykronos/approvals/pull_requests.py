@@ -43,7 +43,7 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from mykronos.adminauth import ActorKind, Principal, Role
 from mykronos.approvals.engine import (
@@ -605,7 +605,27 @@ async def publish(
     `OPEN_PULL_REQUEST_PAGES` full pages is no answer, and holds the check
     too. `listing` is the pass's, read once for the repository and used
     for each approval it rechecks instead of a listing per approval.
+
+    A superseded request posts nothing, with one exception: a base void
+    whose failure check GitHub did not hear is posted again
+    (`_unheard_base_void`, TheHub #62713), or the check would stay at the
+    success of an approval that no longer covers the diff.
     """
+    unheard: tuple[str, str] | None = None
+    with db.session() as session:
+        request = session.get(ApprovalRequest, request_id)
+        if request is None or request.duty != DUTY:
+            return None
+        if request.state == "superseded":
+            unheard = _unheard_base_void(session, request)
+            repo = str(request.evidence.get("repo", ""))
+            sha = str(request.evidence.get("head_sha", ""))
+    if unheard is not None:
+        void_title, void_summary = unheard
+        return await _post(
+            db, github_factory, request_id, repo, sha, "superseded", "failure",
+            void_title, void_summary,
+        )
     with db.session() as session:
         request = session.get(ApprovalRequest, request_id)
         if request is None or request.duty != DUTY or request.state not in CONCLUSIONS:
@@ -743,7 +763,12 @@ async def _post(
 async def publish_due(
     db: Any, policy: ApprovalPolicy, github_factory: GitHubClientFactory
 ) -> int:
-    """The job: every recent request whose check does not show its state yet."""
+    """The job: every recent request whose check does not show its state yet.
+
+    With them, any request, however old, whose base void GitHub did not
+    hear recently: an approval granted days ago is voided today, and its
+    failure must reach the check as a new request's would (TheHub #62713).
+    """
     _expire_overdue(db)
     since = utcnow() - timedelta(hours=policy.request_ttl_hours + 24)
     with db.session() as session:
@@ -754,6 +779,20 @@ async def publish_due(
                 )
             ).scalars()
         )
+        recent = set(ids)
+        ids += [
+            request_id
+            for request_id in session.execute(
+                select(ApprovalStamp.request_id)
+                .where(
+                    ApprovalStamp.state == "superseded",
+                    ApprovalStamp.error.is_not(None),
+                    ApprovalStamp.created_at >= since,
+                )
+                .distinct()
+            ).scalars()
+            if request_id not in recent
+        ]
     posted = 0
     for request_id in ids:
         stamp = await publish(db, policy, github_factory, request_id)
@@ -819,6 +858,17 @@ def _supersede(db: Any, refs: Collection[str], head_sha: str) -> list[str]:
 BASE_EVENT = "base_moved"
 BASE_CHANGED_TITLE = "The base changed: the approval no longer covers this pull request"
 
+#: GitHub's comparison named no merge base, so no approval can say which diff
+#: it covers. Such a void is not re-requested at once: a request opened now
+#: would have none either and be voided on the next pass (TheHub #62713).
+MERGE_BASE_UNKNOWN = "merge_base_unknown"
+MERGE_BASE_UNKNOWN_TITLE = (
+    "Merge base unknown: GitHub did not say which diff this pull request merges"
+)
+#: How long the job waits after such a void before asking about the head
+#: again: at most one request per head per this long.
+MERGE_BASE_RETRY = timedelta(hours=1)
+
 
 def base_change(
     evidence: dict[str, Any], base_branch: str, merge_base_sha: str | None = None
@@ -832,17 +882,25 @@ def base_change(
     neither predates D-152: nothing says which diff it approved, so it fails
     closed. `merge_base_sha` None means it was not looked up, and only the
     branch is compared.
+
+    Evidence that names the branch but an empty merge base was read when
+    GitHub gave none: it is `merge_base_unknown` as a comparison with none
+    is, not `unbound`, so the job does not re-request it on every pass
+    (TheHub #62713).
     """
     bound_branch = str(evidence.get("base_branch") or "")
     bound_merge_base = str(evidence.get("merge_base_sha") or "")
-    if not bound_branch or not bound_merge_base:
+    read_without_one = bool(bound_branch) and "merge_base_sha" in evidence
+    if not bound_branch or not (bound_merge_base or read_without_one):
         return "unbound"
     if base_branch != bound_branch:
         return "retargeted"
+    if not bound_merge_base:
+        return MERGE_BASE_UNKNOWN
     if merge_base_sha is None:
         return None
     if not merge_base_sha:
-        return "merge_base_unknown"
+        return MERGE_BASE_UNKNOWN
     return None if merge_base_sha == bound_merge_base else "merge_base_moved"
 
 
@@ -892,23 +950,134 @@ def _seen_tip(session: Any, request: ApprovalRequest) -> str:
     return str(source.get("base_sha") or "")
 
 
-def _base_changed_summary(request_id: str, found: dict[str, Any], draft: bool) -> str:
+def _base_void_check(
+    request_id: str, found: dict[str, Any], draft: bool | None
+) -> tuple[str, str]:
+    """The failure check posted for a void no request replaced. `draft` None
+    is a re-post by the job, which does not read the pull request again."""
     was = found.get("previous_base_branch", found["base_branch"])
     was_from = str(found.get("previous_merge_base_sha") or "")[:12] or "unknown"
     now_from = str(found.get("merge_base_sha") or "")[:12]
-    return "\n".join(
+    covered = (
+        f"**Approval record** `{request_id}` covered the diff against `{was}` from "
+        f"merge base `{was_from}`. "
+    )
+    if found["reason"] == MERGE_BASE_UNKNOWN:
+        return MERGE_BASE_UNKNOWN_TITLE, "\n".join(
+            [
+                covered + f"GitHub's comparison of this commit with `{found['base_branch']}` "
+                f"names no merge base ({found['reason']}), so no approval can say which "
+                "diff it covers.",
+                "",
+                "This check does not stay green on it. The platform asks about this commit "
+                f"again in {int(MERGE_BASE_RETRY.total_seconds() // 60)} minutes; until "
+                "GitHub names a merge base, a request it opens is voided the same way.",
+            ]
+        )
+    out_of_draft = {
+        True: " once it is out of draft",
+        False: "",
+        None: " (a draft once it is out of draft)",
+    }[draft]
+    return BASE_CHANGED_TITLE, "\n".join(
         [
-            f"**Approval record** `{request_id}` covered the diff against `{was}` from "
-            f"merge base `{was_from}`. The pull request now merges into `{found['base_branch']}`"
+            covered + f"The pull request now merges into `{found['base_branch']}`"
             + (f" from merge base `{now_from}`" if now_from else "")
             + f" ({found['reason']}).",
             "",
             "An approval covers one diff, so this check does not stay green on it. Ask for "
             "an approval of the pull request as it stands"
-            + (" once it is out of draft" if draft else "")
+            + out_of_draft
             + f": `POST {ROUTE}`.",
         ]
     )
+
+
+def _base_voids(session: Any, since: datetime) -> dict[str, tuple[str, datetime]]:
+    """subject_ref -> (reason, when) for each head whose newest request was
+    voided for its base since `since` (TheHub #62713). A head asked about
+    again since, whatever became of that request, is not in it."""
+    voided: dict[str, tuple[str, datetime, datetime]] = {}
+    for ref, created, payload, at in session.execute(
+        select(
+            ApprovalRequest.subject_ref,
+            ApprovalRequest.created_at,
+            ApprovalEvent.payload,
+            ApprovalEvent.created_at,
+        )
+        .join(ApprovalEvent, ApprovalEvent.request_id == ApprovalRequest.id)
+        .where(
+            ApprovalRequest.duty == DUTY,
+            ApprovalRequest.state == "superseded",
+            ApprovalEvent.event == BASE_EVENT,
+            ApprovalEvent.created_at >= since,
+        )
+        .order_by(ApprovalEvent.created_at)
+    ).all():
+        if not (payload or {}).get("carried", True):
+            voided[ref] = (str(payload.get("reason") or ""), at, created)
+    if not voided:
+        return {}
+    newest = dict(
+        session.execute(
+            select(ApprovalRequest.subject_ref, func.max(ApprovalRequest.created_at))
+            .where(
+                ApprovalRequest.duty == DUTY, ApprovalRequest.subject_ref.in_(list(voided))
+            )
+            .group_by(ApprovalRequest.subject_ref)
+        ).all()
+    )
+    return {
+        ref: (reason, at)
+        for ref, (reason, at, created) in voided.items()
+        if newest.get(ref) == created
+    }
+
+
+def _unheard_base_void(session: Any, request: ApprovalRequest) -> tuple[str, str] | None:
+    """The failure check to post again for a base void GitHub never heard:
+    the request was superseded because its base changed, the newest post
+    about it is that failure and it errored, and no request for the same
+    head has been opened since, whose own check speaks for it now.
+    Nothing else superseded is ever re-posted (TheHub #62713)."""
+    newest = (
+        session.execute(
+            select(ApprovalStamp)
+            .where(ApprovalStamp.request_id == request.id)
+            .order_by(ApprovalStamp.created_at.desc())
+        )
+        .scalars()
+        .first()
+    )
+    if newest is None or newest.state != "superseded" or newest.error is None:
+        return None
+    events = {
+        event: payload
+        for event, payload in session.execute(
+            select(ApprovalEvent.event, ApprovalEvent.payload)
+            .where(
+                ApprovalEvent.request_id == request.id,
+                ApprovalEvent.event.in_((BASE_EVENT, "superseded")),
+            )
+            .order_by(ApprovalEvent.seq)
+        ).all()
+    }
+    found = dict(events.get(BASE_EVENT) or {})
+    if (events.get("superseded") or {}).get("reason") != "base_changed" or found.get(
+        "carried", True
+    ):
+        return None
+    newer = session.execute(
+        select(ApprovalRequest.id).where(
+            ApprovalRequest.duty == DUTY,
+            ApprovalRequest.subject_ref == request.subject_ref,
+            ApprovalRequest.created_at > request.created_at,
+        )
+    ).first()
+    if newer is not None:
+        return None
+    found.pop("carried", None)
+    return _base_void_check(request.id, found, None)
 
 
 async def rebind(
@@ -930,10 +1099,17 @@ async def rebind(
     replaced at once by a request for the same head, its tier computed from
     the diff as it is now, which puts the check back in progress. For a
     draft, or when no request can be opened, the check is failed with the
-    reason instead: it never stays green on a diff nobody approved.
+    reason instead: it never stays green on a diff nobody approved. If
+    GitHub does not hear that failure, `publish_due` posts it again until it
+    does (TheHub #62713). A void because GitHub names no merge base is not
+    replaced at once either: a request opened now would name none and be
+    voided on the next pass, so its check is failed and `request_missing`
+    asks again after `MERGE_BASE_RETRY`.
 
-    GitHub errors propagate to the job, which retries next pass: a question
-    nobody answered is not a change, and voids nothing.
+    A retarget is read from `pr` as listed, so it voids without asking
+    GitHub anything more. The other base checks need GitHub (the base's tip,
+    the comparison); their errors propagate to the job, which retries next
+    pass: a question nobody answered is not a change, and voids nothing.
     """
     ref = subject_ref(repo, pr.number, pr.head_sha)
     with db.session() as session:
@@ -965,7 +1141,11 @@ async def rebind(
             comparison = comparison or await github.compare(repo, base, pr.head_sha)
             current = {
                 "base_branch": base,
-                "base_sha": comparison.base_sha or tips[base],
+                # The tip the gate above compared, not the comparison's own
+                # (read later, possibly newer): the next pass's gate then
+                # compares like with like, and a tip that moved in between
+                # costs one more comparison, never a skipped one (#62713).
+                "base_sha": tips[base],
                 "previous_base_sha": seen,
                 "merge_base_sha": comparison.merge_base_sha,
             }
@@ -984,7 +1164,7 @@ async def rebind(
         return []
 
     last_id, found = voided[-1]
-    if not pr.draft:
+    if not pr.draft and found["reason"] != MERGE_BASE_UNKNOWN:
         try:
             request = await propose(
                 db,
@@ -1004,9 +1184,9 @@ async def rebind(
         else:
             await publish(db, policy, github_factory, request.id)
             return [request.id]
+    title, summary = _base_void_check(last_id, found, pr.draft)
     await _post(
-        db, github_factory, last_id, repo, pr.head_sha, "superseded", "failure",
-        BASE_CHANGED_TITLE, _base_changed_summary(last_id, found, pr.draft),
+        db, github_factory, last_id, repo, pr.head_sha, "superseded", "failure", title, summary
     )
     return []
 
@@ -1027,7 +1207,9 @@ async def on_retarget(
     out-of-order delivery acts on the pull request as it is now, and the
     pass after it finds nothing left to do. Nothing is opened for a head
     nobody asked about: that is the pass's, after its grace period. GitHub
-    errors propagate, voiding nothing, and the pass retries.
+    errors propagate and the pass retries: one reading the pull request
+    voids nothing, while a retarget, once read, voids without asking GitHub
+    anything more (`rebind`).
     """
     github = client_for(db, github_factory, repo)
     if github is None:
@@ -1079,6 +1261,11 @@ async def request_missing(
     A pending request for a head the pull request has moved past is
     superseded on sight, whoever filed it. A live request for the head it
     is still at is held to its base (`rebind`, TheHub #62675).
+
+    A head whose request was voided for its base has been asked about
+    already, so it does not wait out `REQUEST_GRACE` (TheHub #62713): until
+    it is asked again its check shows only the void. One voided because
+    GitHub names no merge base is asked again `MERGE_BASE_RETRY` after it.
     """
     now = now or utcnow()
     with db.session() as session:
@@ -1096,6 +1283,7 @@ async def request_missing(
                 ApprovalRequest.state.in_(("pending", "approved")),
             )
         ).all()
+        voids = _base_voids(session, now - timedelta(hours=policy.request_ttl_hours + 24))
     asked = {ref for ref, _ in held}
     pending = {ref for ref, state in held if state == "pending"}
     listed = {r.casefold() for r in request_repos}
@@ -1144,14 +1332,31 @@ async def request_missing(
                 # be green when the pull request comes out of it.
                 try:
                     opened += await rebind(db, policy, github_factory, github, repo, pr, tips)
-                except Exception as exc:  # noqa: BLE001 - retried next pass, voids nothing
+                except Exception as exc:  # noqa: BLE001 - retried next pass
+                    # What GitHub did not answer voided nothing; a retarget
+                    # needs no answer and may have voided already (`rebind`).
                     logger.warning("Could not check the base of %s: %s", ref, exc)
                 continue
             if pr.draft:
                 continue
-            first = _first_seen.setdefault(ref, now)
-            if now - first < REQUEST_GRACE:
+            void = voids.get(ref)
+            if void is None:
+                first = _first_seen.setdefault(ref, now)
+                if now - first < REQUEST_GRACE:
+                    continue
+                statement = (
+                    "Opened by the platform: nobody asked for an approval of this "
+                    f"commit within {int(REQUEST_GRACE.total_seconds() // 60)} minutes "
+                    "of it being seen. The author is not known to the platform."
+                )
+            elif void[0] == MERGE_BASE_UNKNOWN and now - void[1] < MERGE_BASE_RETRY:
                 continue
+            else:
+                statement = (
+                    "Opened by the platform: the last request for this commit was voided "
+                    f"because its base changed ({void[0]}), and an approval covers one diff. "
+                    "The tier is computed from the diff against the base as it is now."
+                )
             try:
                 request = await propose(
                     db,
@@ -1160,11 +1365,7 @@ async def request_missing(
                     requested_by=AUTO_REQUESTER,
                     repo=repo,
                     number=pr.number,
-                    statement=(
-                        "Opened by the platform: nobody asked for an approval of this "
-                        f"commit within {int(REQUEST_GRACE.total_seconds() // 60)} minutes "
-                        "of it being seen. The author is not known to the platform."
-                    ),
+                    statement=statement,
                 )
             except ApprovalError as exc:
                 logger.info("Not requesting %s: %s", ref, exc)
