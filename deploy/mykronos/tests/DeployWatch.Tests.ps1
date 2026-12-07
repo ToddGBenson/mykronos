@@ -381,3 +381,143 @@ Describe 'Invoke-DeploySwitchBack: the way back is the images that ran before' {
         $r.Detail | Should -Match 'sha256:gone'
     }
 }
+
+Describe 'Invoke-DeploySwitchBack: a container compose left created is started, or named (TheHub #63047)' {
+
+    BeforeEach {
+        # Incident #37835: the switch-back's compose up recreated the backend on
+        # the previous image and only CREATED mykronos-frontend (its depends_on
+        # waits for the backend's health, and compose gave up with a non-zero
+        # exit). Nothing started it; the UI was down until a hand `docker start`.
+        # This host keeps, per container: docker's state, health, image id; per
+        # image id: its stamp. compose up runs each :latest; a container named
+        # in $script:LeftCreated is only created, and compose exits 1 for it.
+        $script:PrevBack = 'sha256:' + ('1' * 64)
+        $script:PrevFront = 'sha256:' + ('2' * 64)
+        $script:NewBack = 'sha256:' + ('b' * 64)
+        $script:NewFront = 'sha256:' + ('f' * 64)
+        $script:Calls = New-Object System.Collections.Generic.List[string]
+        $script:Latest = @{ 'mykronos-backend' = $script:NewBack; 'mykronos-frontend' = $script:NewFront }
+        $script:Box = @{
+            'mykronos-backend'  = @{ State = 'running'; Health = 'unhealthy'; Image = $script:NewBack }
+            'mykronos-frontend' = @{ State = 'running'; Health = 'healthy'; Image = $script:NewFront }
+        }
+        $script:StampOf = @{ $script:PrevBack = $script:Prev; $script:PrevFront = $script:Prev
+            $script:NewBack = $script:Sha; $script:NewFront = $script:Sha }
+        $script:LeftCreated = @('mykronos-frontend')
+        $script:StartFails = $false
+        Mock Start-Sleep { }
+        Mock Write-Host { }
+        Mock docker {
+            $a = $args -join ' '
+            $script:Calls.Add($a)
+            $global:LASTEXITCODE = 0
+            if ($a -match '^tag (\S+) (mykronos-(backend|frontend)):latest$') { $script:Latest[$Matches[2]] = $Matches[1]; return }
+            if ($a -like 'compose *up -d*') {
+                $code = 0
+                foreach ($n in @('mykronos-backend', 'mykronos-frontend')) {
+                    if ($script:LeftCreated -contains $n) {
+                        $script:Box[$n] = @{ State = 'created'; Health = $null; Image = $script:Latest[$n] }
+                        $code = 1
+                    } else {
+                        $script:Box[$n] = @{ State = 'running'; Health = 'healthy'; Image = $script:Latest[$n] }
+                    }
+                }
+                $global:LASTEXITCODE = $code
+                return
+            }
+            if ($a -match '^start (mykronos-\w+)$') {
+                if ($script:StartFails) { $global:LASTEXITCODE = 1; return }
+                $script:Box[$Matches[1]].State = 'running'
+                $script:Box[$Matches[1]].Health = 'healthy'
+                return $Matches[1]
+            }
+            if ($a -match '^inspect -f (.+) (mykronos-\w+)$') {
+                $fmt = $Matches[1]
+                $b = $script:Box[$Matches[2]]
+                if (-not $b) { $global:LASTEXITCODE = 1; return }
+                # A container never started has no health: the template errors.
+                $health = $(if ($b.Health) { $b.Health } else { $null })
+                if ($fmt -like '*State.Status*Image*') {
+                    return "$($b.State)|$(if ($health) { $health } else { 'none' })|$($b.Image)"
+                }
+                if ($fmt -like '*Health.Status*') {
+                    if (-not $health) { $global:LASTEXITCODE = 1; return }
+                    return $health
+                }
+                if ($fmt -like '*State.Status*') { return $b.State }
+                if ($fmt -eq '{{.Image}}') { return $b.Image }
+                if ($fmt -like '*Config.Env*') { return "MYKRONOS_BUILD_SHA=$($script:StampOf[$b.Image])" }
+            }
+            $global:LASTEXITCODE = 1
+        }
+    }
+
+    It 'AC1: starts the frontend compose left created on the previous image, and both run the previous images' {
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $script:Calls | Should -Contain 'start mykronos-frontend'
+        $r.Ok | Should -BeTrue -Because $r.Detail
+        $script:Box['mykronos-frontend'].State | Should -Be 'running'
+        $script:Box['mykronos-frontend'].Image | Should -Be $script:PrevFront
+        $script:Box['mykronos-backend'].Image | Should -Be $script:PrevBack
+        $r.Detail | Should -Match 'mykronos-frontend'
+    }
+
+    It 'AC1: when the start fails, names the container and the state it was left in' {
+        $script:StartFails = $true
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match 'mykronos-frontend created'
+        $r.Detail | Should -Match 'mykronos-backend running'
+    }
+
+    It 'never starts a created container that is not on the previous image' {
+        # compose created the frontend from an image that is neither: it is
+        # named, not started.
+        $script:Other = 'sha256:' + ('3' * 64)
+        $script:StampOf[$script:Other] = '5' * 40
+        Mock docker -ParameterFilter { ($args -join ' ') -like 'tag * mykronos-frontend:latest' } {
+            $script:Calls.Add(($args -join ' ')); $script:Latest['mykronos-frontend'] = $script:Other; $global:LASTEXITCODE = 0
+        }
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $script:Calls | Should -Not -Contain 'start mykronos-frontend'
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match 'mykronos-frontend created'
+    }
+
+    It 'a compose up that left nothing created is judged by the containers, as before' {
+        $script:LeftCreated = @()
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeTrue -Because $r.Detail
+        $script:Calls | Should -Not -Contain 'start mykronos-frontend'
+    }
+
+    It 'D2: confirms the frontend by its own pre-swap stamp, not the backend''s sha' {
+        # The frontend that ran before carried a stamp of its own (another
+        # commit than the backend's); the switch-back put exactly that image
+        # back, so it is a whole switch-back.
+        $frontPrev = '22c9b4a4' + ('c' * 32)
+        $script:StampOf[$script:PrevFront] = $frontPrev
+        $script:LeftCreated = @()
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -PreviousFrontendSha $frontPrev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeTrue -Because $r.Detail
+    }
+
+    It 'D2: still fails a frontend left on the new sha when its own pre-swap stamp is given' {
+        $frontPrev = '22c9b4a4' + ('c' * 32)
+        $script:StampOf[$script:PrevFront] = $frontPrev
+        $script:LeftCreated = @()
+        Mock docker -ParameterFilter { ($args -join ' ') -like 'tag * mykronos-frontend:latest' } {
+            $script:Calls.Add(($args -join ' ')); $global:LASTEXITCODE = 0
+        }
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -PreviousFrontendSha $frontPrev -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match 'mykronos-frontend'
+    }
+}
