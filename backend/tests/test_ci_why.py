@@ -13,6 +13,7 @@ import gc
 import json
 import random
 import re
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -218,11 +219,13 @@ def _best_of_each(
             gc.enable()
 
 
-#: The text grows to about 4 and about 16 times its first size, and the cost
-#: may grow by less than 8 and 32 times. Linear work costs about 4 and 16
-#: times as much; quadratic work about 16 and 256. Each bound is twice the
-#: linear figure, so a noisy sample passes and a quadratic one cannot.
-_GROWTH_BOUNDS = (8, 32)
+#: The text grows to about 4 and about 16 times its first size. Linear work
+#: costs about 4 and 15 to 17 times as much, quadratic work about 16 and 256.
+#: The bounds are 12 and 64: three times the linear figure at 4x and four times
+#: it at 16x, and still under the quadratic one (16 and 256). TheHub #63042:
+#: CI read 8.5, 8.8 and 10.5 at 4x and 33.0 at 16x on a linear masker, so the
+#: old 8 and 32 left no room for a loaded runner.
+_GROWTH_BOUNDS = (12, 64)
 
 
 def _assert_grows_linearly(
@@ -233,13 +236,25 @@ def _assert_grows_linearly(
     sizes: tuple[int, int, int],
     rounds: int = _ROUNDS,
 ) -> None:
-    """Fail when `fn` costs more than the bounds on about 4 and 16 times the text."""
-    times = _best_of_each(fn, [build(size) for size in sizes], rounds=rounds)
-    for size, took, bound in zip(sizes[1:], times[1:], _GROWTH_BOUNDS, strict=True):
-        assert took / times[0] < bound, (
-            f"{name}: {size} bytes took {took * 1000:.2f} ms against "
-            f"{times[0] * 1000:.2f} ms for {sizes[0]}, {took / times[0]:.1f} times as long "
-            f"(limit {bound})"
+    """Fail when `fn` costs more than the bounds on about 4 and 16 times the text.
+
+    A size over its bound is measured once more, the first size alongside it,
+    and fails only if the second measurement is over the bound too (TheHub
+    #63042: one loaded run in twenty read 33.7 against 32 on the 16 KB input,
+    a burst that hit the 16 KB rounds and missed the 1 KB ones). Quadratic work
+    is over the bound every time it is measured, so it still fails."""
+    first = [build(size) for size in sizes]
+    times = _best_of_each(fn, first, rounds=rounds)
+    for index, bound in enumerate(_GROWTH_BOUNDS, start=1):
+        if times[index] / times[0] < bound:
+            continue
+        again = _best_of_each(fn, [first[0], first[index]], rounds=rounds)
+        took, base = again[1], again[0]
+        assert took / base < bound, (
+            f"{name}: {sizes[index]} bytes took {took * 1000:.2f} ms against "
+            f"{base * 1000:.2f} ms for {sizes[0]}, {took / base:.1f} times as long "
+            f"(limit {bound}), and the first measurement was over it as well: "
+            f"{times[index] / times[0]:.1f} times"
         )
 
 
@@ -291,7 +306,7 @@ class TestMaskingIsLinear:
     The test is about growth, not about a speed, so it holds on a slow runner:
     the same input at three sizes, 1023, 4095 and 16383 bytes. Linear work
     takes about 4 and 16 times as long on 4 and 16 times the text, quadratic
-    takes about 16 and 256, and the bounds sit between at 8 and 32. Each size
+    takes about 16 and 256, and the bounds sit between at 12 and 64. Each size
     is the best of seven rounds that interleave the sizes, each timing lasts at
     least 5 ms and the collector is off (TheHub #63042: a loaded runner turned
     1 ms timings into 8.5 times, build 566), and `TestTheGrowthCheckCatchesTheOldPattern`
@@ -359,6 +374,41 @@ class TestTheGrowthCheckCatchesTheOldPattern:
         _assert_grows_linearly(
             lambda text: text.replace("a", "b"), lambda n: "a" * n, "linear", sizes=self.SIZES
         )
+
+    def test_one_slow_first_measurement_is_measured_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TheHub #63042: the first measurement of the 16 KB input is inflated,
+        as a burst of contention would. The old helper fails on it; the second
+        measurement is clean and passes."""
+        real = _best_of_each
+        measurements: list[list[float]] = []
+
+        def inflated_first(fn: Callable[[str], str], texts: list[str], *, rounds: int = _ROUNDS):
+            times = real(fn, texts, rounds=rounds)
+            if not measurements:
+                times = [times[0], times[1], times[2] * 100]
+            measurements.append(times)
+            return times
+
+        monkeypatch.setattr(sys.modules[__name__], "_best_of_each", inflated_first)
+        _assert_grows_linearly(
+            lambda text: text.replace("a", "b"), lambda n: "a" * n, "linear", sizes=self.SIZES
+        )
+        assert len(measurements) == 2, "the 16 KB input was measured once more, and only it"
+        assert len(measurements[1]) == 2
+
+    def test_work_over_the_bound_in_both_measurements_still_fails(self) -> None:
+        def quadratic(text: str) -> str:
+            end = time.perf_counter() + len(text) ** 2 * 1e-9
+            while time.perf_counter() < end:
+                pass
+            return text
+
+        with pytest.raises(AssertionError, match=r"first measurement was over it as well"):
+            _assert_grows_linearly(
+                quadratic, lambda n: "a" * n, "quadratic", sizes=self.SIZES, rounds=2
+            )
 
     def test_the_collector_is_back_on_afterwards(self) -> None:
         assert gc.isenabled()
