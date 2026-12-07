@@ -135,7 +135,7 @@ RUN git --version && node -e 'import("node:fs").then(() => console.log("node ok"
     && python -c "import pytest, sqlalchemy" \
     && PGBIN="/usr/lib/postgresql/$(ls /usr/lib/postgresql | head -1)/bin" \
     && D="$(mktemp -d)" && chown postgres "$D" \
-    && su postgres -s /bin/bash -c "$PGBIN/initdb -q -D $D/data && $PGBIN/pg_ctl -s -D $D/data -o '-k $D -h \"\"' -w start \
+    && su postgres -s /bin/bash -c "$PGBIN/initdb -D $D/data >/dev/null && $PGBIN/pg_ctl -s -D $D/data -o '-k $D -h \"\"' -w start \
        && psql -q -h $D -d postgres -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION \"uuid-ossp\"' -c 'CREATE EXTENSION pgcrypto' -c 'CREATE EXTENSION vector' \
        && $PGBIN/pg_ctl -s -D $D/data -w stop" \
     && rm -rf "$D"
