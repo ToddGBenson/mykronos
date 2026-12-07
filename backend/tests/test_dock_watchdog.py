@@ -96,7 +96,7 @@ class FakeHost:
                  wifi_lan_route: bool = True, dock_gateway: bool = True,
                  ping_missing: bool = False, answers_on_ping: int = 0,
                  nmcli_rc: int = 0, wifi_driver: str = "iwlwifi",
-                 wifi_marker: str = "wireless", wifi_dst: str = "10.9.9.0/24",
+                 wifi_marker: str = "wireless", wifi_dst: str = "192.0.2.0/24",
                  ping_rc: int = 1) -> None:
         self.sys = tmp / "sys"
         self.state = tmp / "run"
@@ -128,15 +128,15 @@ class FakeHost:
         argv = [Path(argv[0]).name, *argv[1:]]
         self.calls.append(list(argv))
         if argv[:3] == ["ip", "-j", "addr"]:
-            addrs = [{"ifname": DOCK, "addr_info": [{"family": "inet", "local": "10.9.9.4"}]},
-                     {"ifname": WIFI, "addr_info": ([{"family": "inet", "local": "10.9.9.5"}]
+            addrs = [{"ifname": DOCK, "addr_info": [{"family": "inet", "local": "192.0.2.4"}]},
+                     {"ifname": WIFI, "addr_info": ([{"family": "inet", "local": "192.0.2.5"}]
                                                    if self.wifi_addr else [])}]
             return 0, json.dumps(addrs)
         if argv[:3] == ["ip", "-j", "route"]:
-            routes = [{"dst": "default", "gateway": "10.9.9.1", "dev": WIFI, "metric": 600},
-                      {"dst": "10.9.9.0/24", "dev": DOCK, "scope": "link", "metric": 100}]
+            routes = [{"dst": "default", "gateway": "192.0.2.1", "dev": WIFI, "metric": 600},
+                      {"dst": "192.0.2.0/24", "dev": DOCK, "scope": "link", "metric": 100}]
             if self.dock_gateway:
-                routes.append({"dst": "default", "gateway": "10.9.9.1", "dev": DOCK,
+                routes.append({"dst": "default", "gateway": "192.0.2.1", "dev": DOCK,
                                "metric": 20100})
             if self.wifi_lan_route:
                 routes.append({"dst": self.wifi_dst, "dev": WIFI, "scope": "link",
@@ -179,7 +179,7 @@ def test_its_own_gateway_is_pinged_through_it_first(wd, tmp_path) -> None:
     _watchdog(wd, host, logs).handle(JAM)
     pings = [c for c in host.calls if c[0] == "ping"]
     assert pings and all("-I" in c and c[c.index("-I") + 1] == DOCK for c in pings)
-    assert all(c[-1] == "10.9.9.1" for c in pings)
+    assert all(c[-1] == "192.0.2.1" for c in pings)
 
 
 def test_a_dock_whose_gateway_still_answers_is_left_alone(wd, tmp_path) -> None:
@@ -364,11 +364,11 @@ def test_phy80211_marks_an_interface_wireless_too(wd, tmp_path) -> None:
 
 def test_the_wifi_route_must_cover_the_docks_subnet(wd, tmp_path) -> None:
     """A Wi-Fi route to some other network is no fallback for the dock's LAN."""
-    host, logs = FakeHost(tmp_path, wifi_dst="10.8.0.0/24"), []
+    host, logs = FakeHost(tmp_path, wifi_dst="198.51.100.0/24"), []
     _watchdog(wd, host, logs).handle(JAM)
     assert host.actions() == []
     assert any("no Wi-Fi fallback" in line for line in logs), logs
-    host2, logs2 = FakeHost(tmp_path / "b", wifi_dst="10.9.0.0/16"), []
+    host2, logs2 = FakeHost(tmp_path / "b", wifi_dst="192.0.0.0/22"), []
     _watchdog(wd, host2, logs2).handle(JAM)
     assert host2.actions() == [["nmcli", "device", "disconnect", DOCK]], "a wider route covers it"
 
