@@ -1087,13 +1087,23 @@ if ($Restore) {
         # when every container is on $target.Sha or absent: never forward,
         # never a third sha. Checked here, before anything moves, and again
         # under the lock.
+        # [TheHub #63047, review F3] -NoStart means "stage it, start nothing".
+        # A resume stages nothing (no pull, no tag): it only starts, so with
+        # -NoStart it would write a restore line, do nothing and exit 0, which
+        # reads as a restore that worked. Refused, before anything is written.
+        if ($NoStart) {
+            Stop-BeforeMove -Kind "usage" -Message ("-Restore -NoStart cannot be a resume: the backend carries $(Format-Short $target.Sha), " +
+                "so there is nothing to pull or stage, and a resume only starts containers. Run it without -NoStart, or leave the containers as they are.")
+        }
         . (Join-Path $here "DeployWatch.ps1")
         $resumePlan = Read-RestoreResumePlan -Previous $target.Sha
-        Write-Host "Restore of $(Format-Short $target.Sha): the backend already runs it. Containers: $(Format-ContainerBox -Boxes $resumePlan.Boxes)." -ForegroundColor Yellow
+        $backendBox = @($resumePlan.Boxes | Where-Object { $_.Name -eq "mykronos-backend" })[0]
+        $backendNow = $(if ($backendBox -and $backendBox.Exists) { "the backend carries it ($($backendBox.State))" } else { "the backend is absent" })
+        Write-Host "Restore of $(Format-Short $target.Sha): $backendNow. Containers: $(Format-ContainerBox -Boxes $resumePlan.Boxes)." -ForegroundColor Yellow
         if (-not $resumePlan.Ok) {
             Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "restore"; kind = "restore_refused";
                 reason = $resumePlan.Reason; deployed = $previousSha; resume = $true } | Out-Null
-            Stop-BeforeMove -Kind "restore_refused" -Message ("RESTORE REFUSED - the backend already runs $(Format-Short $target.Sha), " +
+            Stop-BeforeMove -Kind "restore_refused" -Message ("RESTORE REFUSED - the backend carries $(Format-Short $target.Sha), " +
                 "the sha the deploy of $(Format-Short $target.Deploy) replaced, so this could only resume it, and it cannot: " +
                 "$($resumePlan.Reason). Nothing has been pulled or started.")
         }
@@ -1111,7 +1121,7 @@ if ($Restore) {
         $toStart = $(if (@($resumePlan.Start).Count) { @($resumePlan.Start) -join ', ' } else { 'nothing' })
         $toRecreate = $(if (@($resumePlan.Recreate).Count) { @($resumePlan.Recreate) -join ', ' } else { 'nothing' })
         $riskSummary = ("Risk gate: not asked - RESTORE RESUME (kind=restore_resume) of $(Format-Short $target.Sha), " +
-            "which the backend already runs: start $toStart, recreate $toRecreate; nothing is pulled (D-183, TheHub #63047).")
+            "which the backend carries: start $toStart, recreate $toRecreate; nothing is pulled (D-183, TheHub #63047).")
     }
     Write-Host $riskSummary -ForegroundColor Yellow
 } else {
