@@ -734,7 +734,7 @@ services:
   # commit (gate-smoke's thehub-ci-drift says when). The tag and digest are
   # thehub.yml's `thehub_ci`; a test holds the two to one value.
   thehub-ci:
-    image: ${REGISTRY:-localhost:5000}/mykronos/thehub-ci:1-p20261203@sha256:1d411d3bd947e044ca0ead2ebfb9358d4955ff943bcc29d53befb1b43f0f51ce
+    image: ${REGISTRY:-localhost:5000}/mykronos/thehub-ci:1-p20261207@sha256:1d411d3bd947e044ca0ead2ebfb9358d4955ff943bcc29d53befb1b43f0f51ce
     x-mykronos-role: tool
     profiles: [thehub-ci]
 
