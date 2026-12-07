@@ -230,7 +230,12 @@ def test_a_fork_a_closed_pr_and_a_develop_commit_are_never_judged(tmp_path, mykr
 
 
 def test_a_judged_head_is_remembered_and_not_asked_again(tmp_path, mykronos) -> None:
+    """[TheHub #63033] Judged by a run pick handed it to: a failure on a head
+    pick never handed over is a not-judged report, and is judged
+    (test_thehub_pr_gates_not_judged.py)."""
     url, server = mykronos
+    pick, _ = _pick(tmp_path, url)
+    assert pick == f"12 {OPEN_HEAD}\n"
     server.answers = {OPEN_HEAD: _unchanged("completed", "failure")}
     pick, _ = _pick(tmp_path, url)
     assert pick == f"10 {OLDER_HEAD}\n"

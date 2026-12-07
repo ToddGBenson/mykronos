@@ -719,7 +719,9 @@ anchors:
   # tick, and the 10- and 30-minute clocks would queue builds faster than
   # they could time out. With it a tick fails in 5m, before `pick` posts a
   # `start` on any pull request, and `linux_absent` (with no `ran` to find)
-  # names the cause. Each call site sets `image:` to one of its own gets.
+  # names the cause. In `pr-gates` the probe's hooks also put that cause on
+  # the pull requests (TheHub #63033). Each call site sets `image:` to one
+  # of its own gets.
   linux_probe: &linux_probe
     task: linux-worker-probe
     tags: [linux]
@@ -1453,6 +1455,482 @@ anchors:
             fi
             echo
             echo "Reported ${PHASE} ${CONCLUSION:-} for ${JOB} on ${SHA}."
+
+  # -- `pr-gates`' pick: the pull request head a run judges (TheHub #61102) --
+  #
+  # An anchor since TheHub #63033, so that it can run in two places:
+  #
+  #   pr-gates' plan, after the linux-worker probe: it picks the head, posts
+  #       its `start`, and hands the head to the gates (see `pr-gates`).
+  #   the probe's on_failure and on_error, with NOT_JUDGED set: no linux
+  #       worker took the build, so it lists the same open heads (by pull
+  #       request number: no commit times are fetched) and posts a `failure` saying "not judged: no Linux worker" on each
+  #       one that shows no result yet, the head a run with a worker would
+  #       judge among them. It fetches no head (nor, skipping the head-times
+  #       block, any commit object) and hands nothing on.
+  #
+  # Both are named `pick`. Concourse keys a task cache by job, step name,
+  # worker and path, so the two read and write one memo. `memo/picked`
+  # holds the heads the plan's pick handed to the gates: a failure on any
+  # other head is not a verdict this job reached (it is a not-judged report,
+  # or a memo the cache lost), so the plan's pick judges that head, once,
+  # instead of remembering it. The not-judged copy drops a head it reports
+  # from `memo/picked`, for a head whose run died in progress.
+  pr_gates_pick: &pr_gates_pick
+    task: pick
+    tags: [thehub]
+    container_limits: {cpu: 512}
+    # PS-7: 2m13s healthy, but container creation alone took 7m35s on a
+    # starved worker (build 1343, 2026-11-15) and 10m was hit twice. It
+    # runs no pull-request code.
+    timeout: 15m
+    params: &pr_gates_pick_params
+      <<: *check_params
+      SOURCE_DEPLOY_KEY: ((source-deploy-key))
+      THEHUB_BRANCH: ((thehub-branch))
+      REPO_URI: git@github.com:ToddGBenson/TheHub.git
+    config: &pr_gates_pick_config
+      platform: linux
+      # [TheHub #62655] git, ssh and python baked in: no runtime apt.
+      image_resource: *ci_tools
+      outputs: [{ name: pr }]
+      caches: [{ path: memo }]
+      run:
+        path: bash
+        args:
+          - -ec
+          - |
+            set -euo pipefail
+            # The `secrets` lane's pattern: the read-only deploy key,
+            # checked against GitHub's published host key rather than
+            # trusted on first use, and BatchMode so a prompt is an exit
+            # code rather than a hang.
+            install -d -m 700 /tmp/ssh
+            ( umask 077; printf '%s\n' "$SOURCE_DEPLOY_KEY" > /tmp/ssh/id )
+            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > /tmp/ssh/known_hosts
+            ssh_cmd="ssh -i /tmp/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=/tmp/ssh/known_hosts -o StrictHostKeyChecking=yes"
+            trap 'rm -rf /tmp/ssh' EXIT
+
+            GIT_SSH_COMMAND="$ssh_cmd" git ls-remote "$REPO_URI" 'refs/heads/*' 'refs/pull/*/head' 'refs/pull/*/merge' > /tmp/refs
+
+            # -- head times, begin
+            # [TheHub #62599] The head that has waited longest is judged
+            # first, as keel's and binnacle's pr-pick do since TheHub
+            # #62064. Newest pull request first let every push to a higher
+            # number jump an older unjudged head (#830 and #835 waited
+            # while #836-#839 were judged, 2026-11-30). Each open head on a
+            # branch here is fetched for its committer time: commits only
+            # (depth 1, no trees), into a scratch repository nothing else
+            # reads, with the same deploy key. Best effort: a failed fetch
+            # leaves no time, and the pick then orders by pull request
+            # number, oldest first. "<sha> <committer time>" per line.
+            : > /tmp/times
+            awk '$2 ~ /^refs\/heads\// { tip[$1] = 1 }
+                 $2 ~ /^refs\/pull\/[0-9]+\/head$/ { head[$2] = $1 }
+                 $2 ~ /^refs\/pull\/[0-9]+\/merge$/ { merge[$2] = 1 }
+                 END { for (r in head) { m = r; sub(/head$/, "merge", m)
+                       if ((m in merge) && (head[r] in tip)) print r, head[r] } }' /tmp/refs > /tmp/open-heads
+            # [TheHub #63033] Not in the not-judged mode: it fetches no head,
+            # not even a commit object, and reports every head with no result
+            # whatever the order (by pull request number, oldest first).
+            if [ -z "${NOT_JUDGED:-}" ] && [ -s /tmp/open-heads ]; then
+              rm -rf /tmp/dates
+              git init -q --bare /tmp/dates
+              if timeout 120 env GIT_SSH_COMMAND="$ssh_cmd" git -C /tmp/dates fetch -q --no-tags \
+                  --depth 1 --filter=tree:0 "$REPO_URI" $(awk '{ print $1 }' /tmp/open-heads); then
+                while read -r ref sha; do
+                  if ct=$(git -C /tmp/dates log -1 --format=%ct "$sha" 2>/dev/null); then
+                    printf '%s %s\n' "$sha" "$ct" >> /tmp/times
+                  fi
+                done < /tmp/open-heads
+              fi
+            fi
+            # -- head times, end
+
+            python3 - <<'PICK'
+            import json, os, re, time, urllib.error, urllib.request
+
+            refs = {}
+            for line in open(os.environ.get("PR_REFS", "/tmp/refs"), encoding="utf-8"):
+                sha, ref = line.split()
+                refs[ref] = sha
+            branch = os.environ["THEHUB_BRANCH"]
+            tips = {}
+            for ref, sha in refs.items():
+                if ref.startswith("refs/heads/"):
+                    tips.setdefault(sha, ref[len("refs/heads/"):])
+
+            heads = []
+            for ref, sha in refs.items():
+                m = re.fullmatch(r"refs/pull/(\d+)/head", ref)
+                if not m:
+                    continue
+                n = int(m.group(1))
+                if f"refs/pull/{n}/merge" not in refs:
+                    continue  # closed, merged, or conflicting
+                if sha not in tips:
+                    print(f"#{n}: head {sha[:12]} is not a branch in TheHub (a fork?) -- not judged")
+                    continue
+                if tips[sha] == branch or sha == refs.get(f"refs/heads/{branch}"):
+                    continue  # the develop lanes own this commit's check
+                heads.append((n, sha, tips[sha]))
+            # [TheHub #62599] Oldest head first, by its committer time (see
+            # "head times" above), then by pull request number. A head with
+            # no time goes after every dated one; with none, by number.
+            times = {}
+            times_file = os.environ.get("PR_TIMES", "/tmp/times")
+            if os.path.exists(times_file):
+                for line in open(times_file, encoding="utf-8"):
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].isdigit():
+                        times[parts[0]] = int(parts[1])
+            heads.sort(key=lambda h: (times.get(h[1], float("inf")), h[0]))
+            if heads and not any(sha in times for _, sha, _ in heads):
+                print("No head's commit time could be read; judging by pull request number, oldest first.")
+            print(f"{len(heads)} open same-repository pull request head(s), the longest-waiting first")
+
+            memo = "memo/judged"
+            judged = set()
+            if os.path.exists(memo):
+                judged = set(open(memo, encoding="utf-8").read().split())
+            # [TheHub #61636] A head whose run keeps ending `cancelled` (a
+            # NO VERDICT that recurs: an unsatisfiable environment) is asked
+            # again once, then remembered like any other judged head, so it
+            # cannot occupy the memory group every tick. Pushing a new head
+            # re-judges it. Counts: "<sha> <times seen cancelled>".
+            cancelled_memo = "memo/cancelled"
+            cancelled = {}
+            if os.path.exists(cancelled_memo):
+                for line in open(cancelled_memo, encoding="utf-8").read().splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].isdigit():
+                        cancelled[parts[0]] = int(parts[1])
+            # [TheHub #63033] The heads this pick handed to the gates. A failure on
+            # any other head is not a verdict this job reached: it is a not-judged
+            # report (the probe's hooks, below), or a memo the cache lost. Such a
+            # head is judged, once, rather than remembered.
+            picked_memo = "memo/picked"
+            picked = set()
+            if os.path.exists(picked_memo):
+                picked = set(open(picked_memo, encoding="utf-8").read().split())
+
+            def post(sha, phase="start", conclusion=None, detail=None):
+                report = {
+                    "repo_full_name": os.environ["REPO_FULL_NAME"], "commit_sha": sha,
+                    "job": "pr-gates", "phase": phase, "conclusion": conclusion,
+                }
+                if detail is not None:
+                    report["detail"] = detail
+                req = urllib.request.Request(
+                    os.environ["MYKRONOS_URL"] + "/api/ingest/check-runs", data=json.dumps(report).encode(),
+                    method="POST", headers={
+                        "Authorization": "Bearer " + os.environ["MYKRONOS_TOKEN"],
+                        "Content-Type": "application/json"})
+                for attempt in range(3):
+                    try:
+                        with urllib.request.urlopen(req, timeout=45) as resp:
+                            return json.load(resp)
+                    except urllib.error.HTTPError as exc:
+                        # A refusal is an answer: say why and stop. Only a
+                        # 5xx is worth asking again, as curl --retry does.
+                        if exc.code < 500 or attempt == 2:
+                            raise SystemExit(f"Mykronos refused the {phase} for {sha}: "
+                                             f"HTTP {exc.code} {exc.read()[:300]!r}")
+                    except urllib.error.URLError as exc:
+                        if attempt == 2:
+                            raise SystemExit(f"Mykronos is unreachable: {exc.reason}")
+                    time.sleep(5)
+
+            def start(sha):
+                return post(sha)
+
+            open_shas = {sha for _, sha, _ in heads}
+
+            # [TheHub #63033] NOT JUDGED: set only in the linux-worker probe's
+            # hooks. No linux worker took this build, so nothing will judge a head
+            # on it. Each open head that shows no result (no check yet, or one left
+            # in progress by a run that died) gets a FAILURE that says so, the head
+            # a run with a worker would judge among them: a required check nobody posts
+            # sits pending with no explanation. A head with a result keeps it: a
+            # verdict stands, and a cancelled already says nothing was judged. Each
+            # is ASKED with a start first, as below, because an end would replace a
+            # verdict and a start never reopens one. Nothing is fetched or written
+            # for a later step; only `memo/picked` loses the heads reported here.
+            if os.environ.get("NOT_JUDGED"):
+                tick = "an unknown time"
+                try:
+                    with open("ten-minutes/input", encoding="utf-8") as fh:
+                        when = json.load(fh)["version"]["time"]
+                    if isinstance(when, str) and re.fullmatch(r"[0-9TZ:.+-]{10,40}", when):
+                        tick = when
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                detail = (
+                    "not judged: no Linux worker\n"
+                    "No running worker tagged linux took the pr-gates build that ten-minutes "
+                    f"triggered at {tick} (pipeline thehub, job pr-gates), so nothing on this "
+                    "head was judged and none of its code ran. This is not a verdict on the "
+                    "pull request.\n"
+                    "This clears when a linux worker is back and the next pr-gates run "
+                    "judges this head (its result replaces this one), or when a push to "
+                    "the branch gives the pull request a new head.\n"
+                )
+                reported = 0
+                for n, sha, br in heads:
+                    if sha in judged:
+                        continue
+                    answer = start(sha)
+                    if answer.get("status") == "completed":
+                        print(f"#{n} ({br}) {sha[:12]}: {answer.get('conclusion')} stands")
+                        continue
+                    try:
+                        post(sha, "end", "failure", detail)
+                    except SystemExit as exc:
+                        # A MyKronos older than #62721 refuses `detail` with a 422.
+                        # A red check without the reason beats a pending one.
+                        if "HTTP 422" not in str(exc):
+                            raise
+                        print(f"{exc}; posting the failure without its detail")
+                        post(sha, "end", "failure")
+                    picked.discard(sha)
+                    reported += 1
+                    print(f"#{n} ({br}) {sha[:12]}: failure, not judged: no Linux worker")
+                if os.path.isdir("memo"):
+                    with open(picked_memo, "w", encoding="utf-8") as fh:
+                        fh.write("".join(f"{s}\n" for s in sorted(picked & open_shas)))
+                open(os.environ.get("PR_PICK", "/tmp/pick"), "w", encoding="utf-8").close()
+                print(f"No linux worker took this build: {reported} head(s) reported not judged. "
+                      "No head was fetched and nothing ran.")
+                raise SystemExit(0)
+
+            pick = None
+            for n, sha, br in heads:
+                if sha in judged:
+                    continue
+                answer = start(sha)
+                if answer.get("status") == "completed" and answer.get("conclusion") == "cancelled":
+                    cancelled[sha] = cancelled.get(sha, 0) + 1
+                    if cancelled[sha] >= 2:
+                        print(f"#{n} ({br}) {sha[:12]}: cancelled {cancelled[sha]} times, not asked again")
+                        judged.add(sha)
+                        continue
+                if (answer.get("outcome") == "unchanged" and answer.get("status") == "completed"
+                        and answer.get("conclusion") != "cancelled"):
+                    if answer.get("conclusion") == "failure" and sha not in picked:
+                        print(f"#{n} ({br}) {sha[:12]}: failure, but not from a run this pick handed "
+                              "it to (not judged: TheHub #63033); judging it")
+                    else:
+                        print(f"#{n} ({br}) {sha[:12]}: already judged, {answer.get('conclusion')}")
+                        judged.add(sha)
+                        continue
+                pick = (n, sha, br)
+                break
+
+            if pick:
+                picked.add(pick[1])
+            with open(cancelled_memo, "w", encoding="utf-8") as fh:
+                fh.write("".join(f"{k} {v}\n" for k, v in sorted(cancelled.items()) if k in open_shas))
+            with open(memo, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(sorted(judged & open_shas)) + "\n")
+            with open(picked_memo, "w", encoding="utf-8") as fh:
+                fh.write("".join(f"{s}\n" for s in sorted(picked & open_shas)))
+            with open(os.environ.get("PR_PICK", "/tmp/pick"), "w", encoding="utf-8") as fh:
+                if pick:
+                    print(f"Judging #{pick[0]} ({pick[2]}) at {pick[1]}")
+                    fh.write(f"{pick[0]} {pick[1]}\n")
+                else:
+                    print("Every open head already has a verdict; nothing to judge.")
+            PICK
+
+            # [TheHub #63033] Never in the not-judged mode, whatever /tmp/pick holds.
+            if [ -z "${NOT_JUDGED:-}" ] && [ -s /tmp/pick ]; then
+              read -r NUM SHA < /tmp/pick
+              # By sha, not by ref: the head may move between ls-remote and
+              # here, and the check was started on THIS sha. A head pushed
+              # away since is fetched anyway (GitHub serves reachable
+              # commits) or fails here, red, on the sha it named.
+              git init -q pr
+              GIT_SSH_COMMAND="$ssh_cmd" git -C pr fetch -q --depth 1 "$REPO_URI" "$SHA"
+              git -C pr checkout -q --detach "$SHA"
+              test "$(git -C pr rev-parse HEAD)" = "$SHA"
+              echo "$NUM" > pr/.git/pr-number
+
+              # [TheHub #61159] deploy.sh's process gates (DEV-B, DEV-D)
+              # grade the pull request the way its squash lands on the base
+              # branch. That needs the base branch's tip beside the head.
+              BASE_SHA=$(awk -v r="refs/heads/$THEHUB_BRANCH" '$2 == r { print $1 }' /tmp/refs)
+              test -n "$BASE_SHA"
+              GIT_SSH_COMMAND="$ssh_cmd" git -C pr fetch -q --depth 1 "$REPO_URI" "$BASE_SHA"
+
+              # The gates task runs the branch's code and holds no
+              # credential; this one holds the deploy key and runs nothing
+              # from the branch. So the process gates' inputs are made here,
+              # as data, and the gate logic is read out of the BASE commit's
+              # tree: a pull request that edits scripts/lib/devb_gate.py or
+              # deploy.sh is still judged by develop's copies.
+              # -- process-gate inputs, begin
+              #
+              # [TheHub #578, #586, #595; review of mykronos #1202] The
+              # pull request's commits are every commit reachable from the
+              # head and not from the base's tip, `"$SHA" --not "$BASE_SHA"`:
+              # what GitHub lists, and what the squash's body is made of.
+              # That is exact only on the WHOLE commit graph. The pick used
+              # to deepen a shallow clone to a merge base and grade
+              # merge-base..head, which took in develop's own commits three
+              # ways: a branch from an old develop that later merged a newer
+              # one (89 commits for #578's 13, 189 KB of bodies, past the
+              # kernel's 128 KiB cap on one environment string, so DEV-B
+              # could not start: `[Errno 7] Argument list too long`); a
+              # branch cut from inside a develop merge's side branch longer
+              # than the fetch depth; and a criss-cross history, where
+              # `git merge-base` returns one base of two. Each handed DEV-B
+              # develop's Threat-Model-MD: trailers as the branch's (19 for
+              # #595, which has none). So the graph is fetched whole, with
+              # no blobs (all of TheHub's commits and trees: ~6 MB, ~4 s),
+              # into a repository of its own that `export-pr` never copies.
+              graph=pr/.git/range-graph
+              rm -rf "$graph"
+              git init -q --bare "$graph"
+              if ! GIT_SSH_COMMAND="$ssh_cmd" git -C "$graph" fetch -q --filter=blob:none \
+                  "$REPO_URI" "$SHA" "$BASE_SHA"; then
+                echo "::error::#$NUM: the commit graph for $SHA and $THEHUB_BRANCH at $BASE_SHA"
+                echo "          could not be fetched, so its range cannot be graded; failing closed."
+                exit 1
+              fi
+              if [ -f "$graph/shallow" ] || ! git -C "$graph" cat-file -e "$SHA^{commit}" \
+                  || ! git -C "$graph" cat-file -e "$BASE_SHA^{commit}"; then
+                echo "::error::#$NUM: the fetched commit graph is incomplete; failing closed."
+                exit 1
+              fi
+              pg=pr/.git/process-gates
+              mkdir -p "$pg"
+              git -C pr show "$BASE_SHA:scripts/lib/devb_gate.py" > "$pg/devb_gate.py"
+              git -C pr show "$BASE_SHA:scripts/deploy.sh" > "$pg/deploy.sh"
+              # The paths come from the trees, not from per-commit
+              # listings: every path where the head differs from a merge
+              # base (all of them, for a criss-cross history), kept where
+              # the head still differs from the base's tip. That is what
+              # the squash commit changes, path for path. A per-commit
+              # listing misses a merge that keeps the branch's old copy of
+              # a file develop changed (or `-s ours`), and the squash then
+              # reverts develop's change to it [review of mykronos #1202].
+              # A path the branch touched and put back, or that develop
+              # changed the same way, is not in the squash, and a file only
+              # develop changed is not the branch's. --no-renames lists
+              # both names of a move. No merge base, no range: fail closed.
+              if ! MERGE_BASES=$(git -C "$graph" merge-base --all "$SHA" "$BASE_SHA") \
+                  || [ -z "$MERGE_BASES" ]; then
+                echo "::error::#$NUM shares no commit with $THEHUB_BRANCH at $BASE_SHA, so the"
+                echo "          paths its squash changes cannot be graded; failing closed."
+                exit 1
+              fi
+              # [TheHub #62156] Path handling: every list is NUL-separated
+              # (`-z`) from git to the last filter, so each name is the
+              # exact, unquoted path. Without -z git C-quotes a name with
+              # non-ASCII or special characters ("dir/caf\303\251.py"),
+              # and devb_gate's anchored patterns grade the quoted text.
+              # The gates read one name per line, as UTF-8, through Python's
+              # splitlines() and strip(), so `changed` and `added` are written
+              # newline-separated, and only a name that survives that read
+              # unchanged can be: valid UTF-8, no character splitlines()
+              # breaks on, nothing strip() removes. Any other name: fail closed.
+              : > "$pg/candidates.z"
+              for mb in $MERGE_BASES; do
+                git -C "$graph" diff -z --name-only --no-renames "$mb" "$SHA" >> "$pg/candidates.z"
+              done
+              LC_ALL=C sort -z -u -o "$pg/candidates.z" "$pg/candidates.z"
+              git -C "$graph" diff -z --name-only --no-renames "$BASE_SHA" "$SHA" \
+                | LC_ALL=C sort -z -u | LC_ALL=C comm -z -12 "$pg/candidates.z" - > "$pg/changed.z"
+              git -C "$graph" diff -z --name-only --no-renames --diff-filter=A "$BASE_SHA" "$SHA" \
+                | LC_ALL=C sort -z -u | LC_ALL=C comm -z -12 "$pg/candidates.z" - > "$pg/added.z"
+              rm -f "$pg/candidates.z"
+              if ! python3 -I - "$pg/changed.z" <<'NAMES'; then
+            import sys
+
+            with open(sys.argv[1], "rb") as fh:
+                names = [n for n in fh.read().split(b"\0") if n]
+            refused = 0
+            for raw in names:
+                try:
+                    name = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    refused += 1
+                    continue
+                if name.splitlines() != [name] or name.strip() != name:
+                    refused += 1
+            print(f"{len(names)} changed path name(s), {refused} not representable one per line")
+            sys.exit(1 if refused else 0)
+            NAMES
+                rm -f "$pg/changed.z" "$pg/added.z"
+                echo "::error::#$NUM changes a path whose name the one-per-line path list cannot"
+                echo "          carry exactly (not UTF-8, a line break, or leading or trailing"
+                echo "          whitespace), so it cannot be graded; failing closed."
+                exit 1
+              fi
+              tr '\0' '\n' < "$pg/changed.z" > "$pg/changed"
+              tr '\0' '\n' < "$pg/added.z" > "$pg/added"
+              rm -f "$pg/changed.z" "$pg/added.z"
+              # The commits, exactly: bodies and trailers.
+              git -C "$graph" log --format=%B "$SHA" --not "$BASE_SHA" > "$pg/bodies"
+              # The (first) merge base is only named in the gates' log line.
+              MERGE_BASE=${MERGE_BASES%%$'\n'*}
+              printf '%s %s %s\n' "$BASE_SHA" "$MERGE_BASE" "$SHA" > "$pg/range"
+              rm -rf "$graph"
+              # [TheHub #61113] The deploy gates' judge: the BASE commit's
+              # whole tree. `gates` runs develop's pr_deploy_gates.sh,
+              # harden_findings_report.py, shape tests and tool lock from
+              # it, with only the branch's requirements and mirror laid
+              # over, so a branch cannot edit its own check green.
+              mkdir -p pr/.git/judge
+              git -C pr archive "$BASE_SHA" | tar -x -C pr/.git/judge
+              # -- process-gate inputs, end
+
+              # -- api-inventory tree, begin
+              # [TheHub #62988] The API inventory check (#893 changed an
+              # existing route's security and nothing caught it before the
+              # merge) runs on the head MERGED with develop, in develop's
+              # built image. The merge is made here, where git and the deploy
+              # key already are; the task that runs the pull request's code
+              # holds no credential. Only the trees of the two tips and their
+              # merge base are needed, each fetched at depth 1. A change to
+              # the dependencies or the Dockerfile cannot be judged in
+              # develop's image: NOT JUDGED here, said so, and judged by the
+              # post-merge api-inventory job in the commit's own image. Not
+              # "cancelled": the check is required on develop (63016), and a
+              # cancelled check would leave a dependency PR unmergeable.
+              inv=pr/.git/inventory
+              mkdir -p "$inv"
+              printf '%s %s\n' "$BASE_SHA" "$MERGE_BASE" > "$inv/range"
+              deps=$(grep -E '^backend/(requirements[^/]*\.txt|Dockerfile)$' "$pg/changed" | paste -sd ' ' -) || deps=""
+              if [ -n "$deps" ]; then
+                echo "api-inventory not judged: #$NUM changes $deps, so develop's built image does not hold what it would run with; the post-merge api-inventory job judges this in the commit's own image." > "$inv/not-judged"
+              elif ! GIT_SSH_COMMAND="$ssh_cmd" git -C pr fetch -q --depth 1 "$REPO_URI" "$MERGE_BASE"; then
+                echo "NO VERDICT: #$NUM's merge base $MERGE_BASE could not be fetched, so no merged tree was made and its API inventory was not checked." > "$inv/no-verdict"
+              else
+                mrc=0
+                # Not piped into head: a conflict prints more than one line,
+                # and an early close would turn exit 1 into a SIGPIPE.
+                merged=$(git -C pr merge-tree --write-tree --merge-base="$MERGE_BASE" "$BASE_SHA" "$SHA") || mrc=$?
+                TREE=${merged%%$'\n'*}
+                if [ "$mrc" -eq 0 ] && [ -n "$TREE" ]; then
+                  # Not `git archive`: it honours the tree's own .gitattributes,
+                  # so a PR could mark a route file export-ignore and hide it
+                  # from the check. A private index and checkout-index write
+                  # every file of the tree.
+                  mkdir -p "$inv/tree"
+                  idx="$(mktemp -d)/index"
+                  GIT_INDEX_FILE="$idx" git -C pr read-tree "$TREE"
+                  GIT_INDEX_FILE="$idx" git -C pr checkout-index -a -f --prefix="$(cd "$inv/tree" && pwd)/"
+                  rm -rf "$(dirname "$idx")"
+                  echo "#$NUM merged with $THEHUB_BRANCH at ${BASE_SHA:0:12}: tree ${TREE:0:12} for the API inventory check"
+                elif [ "$mrc" -eq 1 ]; then
+                  echo "NO VERDICT: #$NUM does not merge cleanly with $THEHUB_BRANCH at $BASE_SHA, so there is no merged tree whose API could be checked. Update the branch." > "$inv/no-verdict"
+                else
+                  echo "NO VERDICT: git merge-tree exited $mrc for #$NUM against $THEHUB_BRANCH at $BASE_SHA, so no merged tree was made and its API inventory was not checked." > "$inv/no-verdict"
+                fi
+              fi
+              # -- api-inventory tree, end
+            fi
 
   # -- Reporting back into TheHub (spec 16 section 13) --------------------
   #
@@ -3042,6 +3520,13 @@ jobs:
   # `cancelled` verdict (the run could not reach one) is asked again. To
   # re-judge a failed head, push to the branch.
   #
+  # [TheHub #63033] **No linux worker.** The probe before `pick` fails, and
+  # its hooks run pick in a not-judged mode that posts FAILURE, "not judged:
+  # no Linux worker", on each open head with no result yet (see the probe).
+  # That failure is not one this job reached, so the next run with a worker
+  # judges the head (`memo/picked`, `pr_gates_pick`) and its own end report
+  # replaces it.
+  #
   # **Credentials.** The pick holds the deploy key and the ingestion token and
   # runs no pull-request code. The gates task is given no params and no
   # cache: no key, no token. The reports run as hooks with the anchors every
@@ -3177,389 +3662,48 @@ jobs:
         tags: [thehub]
       # Before `pick`, so a tick with no remote worker fails in 5m and posts
       # no `start` on any pull request (see `linux_probe`).
+      #
+      # [TheHub #63033] And says so on the pull requests. With no linux worker
+      # nothing chose a head, so the job's on_error (or, on the 5m timeout,
+      # on_failure) found no checkout and posted nothing: every open head sat
+      # on a required check that never came. Now each hook runs pick in its
+      # not-judged mode after `linux_absent`: the open heads are listed as the
+      # plan's pick lists them (by number: no commit times are fetched), and
+      # each that shows no result gets FAILURE, "not judged: no Linux
+      # worker", naming this build by the `ten-minutes` tick that triggered
+      # it (Concourse gives a task no build number). FAILURE, not neutral or
+      # skipped: GitHub counts those as passing a required check. It selects
+      # and reports only: no head or commit object is fetched, and it has no
+      # output a later step could read. The hooks do not change how
+      # the build ends: ERRORED when the probe found no worker, FAILED when
+      # its wrapper timed out (Concourse's own outcome, not a verdict).
       - do:
           - <<: *linux_probe
             image: python313
         timeout: 5m
         on_failure:
-          <<: *linux_absent
-          input_mapping: { ran: probed }
-          params: { LINUX_STEP: the linux-worker probe }
+          do:
+            - <<: *linux_absent
+              input_mapping: { ran: probed }
+              params: { LINUX_STEP: the linux-worker probe }
+            - &pr_gates_not_judged
+              <<: *pr_gates_pick
+              params: { <<: *pr_gates_pick_params, NOT_JUDGED: "1" }
+              config:
+                <<: *pr_gates_pick_config
+                # The tick, to name the build. No `pr`: nothing it makes
+                # reaches a later step.
+                inputs: [{ name: ten-minutes, optional: true }]
+                outputs: []
         on_error:
-          <<: *linux_absent
-          input_mapping: { ran: probed }
-          params: { LINUX_STEP: the linux-worker probe }
-      - task: pick
-        tags: [thehub]
-        container_limits: {cpu: 512}
-        # PS-7: 2m13s healthy, but container creation alone took 7m35s on a
-        # starved worker (build 1343, 2026-11-15) and 10m was hit twice. It
-        # runs no pull-request code.
-        timeout: 15m
-        params:
-          <<: *check_params
-          SOURCE_DEPLOY_KEY: ((source-deploy-key))
-          THEHUB_BRANCH: ((thehub-branch))
-          REPO_URI: git@github.com:ToddGBenson/TheHub.git
-        config:
-          platform: linux
-          # [TheHub #62655] git, ssh and python baked in: no runtime apt.
-          image_resource: *ci_tools
-          outputs: [{ name: pr }]
-          caches: [{ path: memo }]
-          run:
-            path: bash
-            args:
-              - -ec
-              - |
-                set -euo pipefail
-                # The `secrets` lane's pattern: the read-only deploy key,
-                # checked against GitHub's published host key rather than
-                # trusted on first use, and BatchMode so a prompt is an exit
-                # code rather than a hang.
-                install -d -m 700 /tmp/ssh
-                ( umask 077; printf '%s\n' "$SOURCE_DEPLOY_KEY" > /tmp/ssh/id )
-                echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > /tmp/ssh/known_hosts
-                ssh_cmd="ssh -i /tmp/ssh/id -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=/tmp/ssh/known_hosts -o StrictHostKeyChecking=yes"
-                trap 'rm -rf /tmp/ssh' EXIT
-
-                GIT_SSH_COMMAND="$ssh_cmd" git ls-remote "$REPO_URI" 'refs/heads/*' 'refs/pull/*/head' 'refs/pull/*/merge' > /tmp/refs
-
-                # -- head times, begin
-                # [TheHub #62599] The head that has waited longest is judged
-                # first, as keel's and binnacle's pr-pick do since TheHub
-                # #62064. Newest pull request first let every push to a higher
-                # number jump an older unjudged head (#830 and #835 waited
-                # while #836-#839 were judged, 2026-11-30). Each open head on a
-                # branch here is fetched for its committer time: commits only
-                # (depth 1, no trees), into a scratch repository nothing else
-                # reads, with the same deploy key. Best effort: a failed fetch
-                # leaves no time, and the pick then orders by pull request
-                # number, oldest first. "<sha> <committer time>" per line.
-                : > /tmp/times
-                awk '$2 ~ /^refs\/heads\// { tip[$1] = 1 }
-                     $2 ~ /^refs\/pull\/[0-9]+\/head$/ { head[$2] = $1 }
-                     $2 ~ /^refs\/pull\/[0-9]+\/merge$/ { merge[$2] = 1 }
-                     END { for (r in head) { m = r; sub(/head$/, "merge", m)
-                           if ((m in merge) && (head[r] in tip)) print r, head[r] } }' /tmp/refs > /tmp/open-heads
-                if [ -s /tmp/open-heads ]; then
-                  rm -rf /tmp/dates
-                  git init -q --bare /tmp/dates
-                  if timeout 120 env GIT_SSH_COMMAND="$ssh_cmd" git -C /tmp/dates fetch -q --no-tags \
-                      --depth 1 --filter=tree:0 "$REPO_URI" $(awk '{ print $1 }' /tmp/open-heads); then
-                    while read -r ref sha; do
-                      if ct=$(git -C /tmp/dates log -1 --format=%ct "$sha" 2>/dev/null); then
-                        printf '%s %s\n' "$sha" "$ct" >> /tmp/times
-                      fi
-                    done < /tmp/open-heads
-                  fi
-                fi
-                # -- head times, end
-
-                python3 - <<'PICK'
-                import json, os, re, time, urllib.error, urllib.request
-
-                refs = {}
-                for line in open(os.environ.get("PR_REFS", "/tmp/refs"), encoding="utf-8"):
-                    sha, ref = line.split()
-                    refs[ref] = sha
-                branch = os.environ["THEHUB_BRANCH"]
-                tips = {}
-                for ref, sha in refs.items():
-                    if ref.startswith("refs/heads/"):
-                        tips.setdefault(sha, ref[len("refs/heads/"):])
-
-                heads = []
-                for ref, sha in refs.items():
-                    m = re.fullmatch(r"refs/pull/(\d+)/head", ref)
-                    if not m:
-                        continue
-                    n = int(m.group(1))
-                    if f"refs/pull/{n}/merge" not in refs:
-                        continue  # closed, merged, or conflicting
-                    if sha not in tips:
-                        print(f"#{n}: head {sha[:12]} is not a branch in TheHub (a fork?) -- not judged")
-                        continue
-                    if tips[sha] == branch or sha == refs.get(f"refs/heads/{branch}"):
-                        continue  # the develop lanes own this commit's check
-                    heads.append((n, sha, tips[sha]))
-                # [TheHub #62599] Oldest head first, by its committer time (see
-                # "head times" above), then by pull request number. A head with
-                # no time goes after every dated one; with none, by number.
-                times = {}
-                times_file = os.environ.get("PR_TIMES", "/tmp/times")
-                if os.path.exists(times_file):
-                    for line in open(times_file, encoding="utf-8"):
-                        parts = line.split()
-                        if len(parts) == 2 and parts[1].isdigit():
-                            times[parts[0]] = int(parts[1])
-                heads.sort(key=lambda h: (times.get(h[1], float("inf")), h[0]))
-                if heads and not any(sha in times for _, sha, _ in heads):
-                    print("No head's commit time could be read; judging by pull request number, oldest first.")
-                print(f"{len(heads)} open same-repository pull request head(s), the longest-waiting first")
-
-                memo = "memo/judged"
-                judged = set()
-                if os.path.exists(memo):
-                    judged = set(open(memo, encoding="utf-8").read().split())
-                # [TheHub #61636] A head whose run keeps ending `cancelled` (a
-                # NO VERDICT that recurs: an unsatisfiable environment) is asked
-                # again once, then remembered like any other judged head, so it
-                # cannot occupy the memory group every tick. Pushing a new head
-                # re-judges it. Counts: "<sha> <times seen cancelled>".
-                cancelled_memo = "memo/cancelled"
-                cancelled = {}
-                if os.path.exists(cancelled_memo):
-                    for line in open(cancelled_memo, encoding="utf-8").read().splitlines():
-                        parts = line.split()
-                        if len(parts) == 2 and parts[1].isdigit():
-                            cancelled[parts[0]] = int(parts[1])
-
-                def start(sha):
-                    body = json.dumps({
-                        "repo_full_name": os.environ["REPO_FULL_NAME"], "commit_sha": sha,
-                        "job": "pr-gates", "phase": "start", "conclusion": None,
-                    }).encode()
-                    req = urllib.request.Request(
-                        os.environ["MYKRONOS_URL"] + "/api/ingest/check-runs", data=body,
-                        method="POST", headers={
-                            "Authorization": "Bearer " + os.environ["MYKRONOS_TOKEN"],
-                            "Content-Type": "application/json"})
-                    for attempt in range(3):
-                        try:
-                            with urllib.request.urlopen(req, timeout=45) as resp:
-                                return json.load(resp)
-                        except urllib.error.HTTPError as exc:
-                            # A refusal is an answer: say why and stop. Only a
-                            # 5xx is worth asking again, as curl --retry does.
-                            if exc.code < 500 or attempt == 2:
-                                raise SystemExit(f"Mykronos refused the start for {sha}: "
-                                                 f"HTTP {exc.code} {exc.read()[:300]!r}")
-                        except urllib.error.URLError as exc:
-                            if attempt == 2:
-                                raise SystemExit(f"Mykronos is unreachable: {exc.reason}")
-                        time.sleep(5)
-
-                pick = None
-                for n, sha, br in heads:
-                    if sha in judged:
-                        continue
-                    answer = start(sha)
-                    if answer.get("status") == "completed" and answer.get("conclusion") == "cancelled":
-                        cancelled[sha] = cancelled.get(sha, 0) + 1
-                        if cancelled[sha] >= 2:
-                            print(f"#{n} ({br}) {sha[:12]}: cancelled {cancelled[sha]} times, not asked again")
-                            judged.add(sha)
-                            continue
-                    if (answer.get("outcome") == "unchanged" and answer.get("status") == "completed"
-                            and answer.get("conclusion") != "cancelled"):
-                        print(f"#{n} ({br}) {sha[:12]}: already judged, {answer.get('conclusion')}")
-                        judged.add(sha)
-                        continue
-                    pick = (n, sha, br)
-                    break
-
-                open_shas = {sha for _, sha, _ in heads}
-                with open(cancelled_memo, "w", encoding="utf-8") as fh:
-                    fh.write("".join(f"{k} {v}\n" for k, v in sorted(cancelled.items()) if k in open_shas))
-                with open(memo, "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(sorted(judged & open_shas)) + "\n")
-                with open(os.environ.get("PR_PICK", "/tmp/pick"), "w", encoding="utf-8") as fh:
-                    if pick:
-                        print(f"Judging #{pick[0]} ({pick[2]}) at {pick[1]}")
-                        fh.write(f"{pick[0]} {pick[1]}\n")
-                    else:
-                        print("Every open head already has a verdict; nothing to judge.")
-                PICK
-
-                if [ -s /tmp/pick ]; then
-                  read -r NUM SHA < /tmp/pick
-                  # By sha, not by ref: the head may move between ls-remote and
-                  # here, and the check was started on THIS sha. A head pushed
-                  # away since is fetched anyway (GitHub serves reachable
-                  # commits) or fails here, red, on the sha it named.
-                  git init -q pr
-                  GIT_SSH_COMMAND="$ssh_cmd" git -C pr fetch -q --depth 1 "$REPO_URI" "$SHA"
-                  git -C pr checkout -q --detach "$SHA"
-                  test "$(git -C pr rev-parse HEAD)" = "$SHA"
-                  echo "$NUM" > pr/.git/pr-number
-
-                  # [TheHub #61159] deploy.sh's process gates (DEV-B, DEV-D)
-                  # grade the pull request the way its squash lands on the base
-                  # branch. That needs the base branch's tip beside the head.
-                  BASE_SHA=$(awk -v r="refs/heads/$THEHUB_BRANCH" '$2 == r { print $1 }' /tmp/refs)
-                  test -n "$BASE_SHA"
-                  GIT_SSH_COMMAND="$ssh_cmd" git -C pr fetch -q --depth 1 "$REPO_URI" "$BASE_SHA"
-
-                  # The gates task runs the branch's code and holds no
-                  # credential; this one holds the deploy key and runs nothing
-                  # from the branch. So the process gates' inputs are made here,
-                  # as data, and the gate logic is read out of the BASE commit's
-                  # tree: a pull request that edits scripts/lib/devb_gate.py or
-                  # deploy.sh is still judged by develop's copies.
-                  # -- process-gate inputs, begin
-                  #
-                  # [TheHub #578, #586, #595; review of mykronos #1202] The
-                  # pull request's commits are every commit reachable from the
-                  # head and not from the base's tip, `"$SHA" --not "$BASE_SHA"`:
-                  # what GitHub lists, and what the squash's body is made of.
-                  # That is exact only on the WHOLE commit graph. The pick used
-                  # to deepen a shallow clone to a merge base and grade
-                  # merge-base..head, which took in develop's own commits three
-                  # ways: a branch from an old develop that later merged a newer
-                  # one (89 commits for #578's 13, 189 KB of bodies, past the
-                  # kernel's 128 KiB cap on one environment string, so DEV-B
-                  # could not start: `[Errno 7] Argument list too long`); a
-                  # branch cut from inside a develop merge's side branch longer
-                  # than the fetch depth; and a criss-cross history, where
-                  # `git merge-base` returns one base of two. Each handed DEV-B
-                  # develop's Threat-Model-MD: trailers as the branch's (19 for
-                  # #595, which has none). So the graph is fetched whole, with
-                  # no blobs (all of TheHub's commits and trees: ~6 MB, ~4 s),
-                  # into a repository of its own that `export-pr` never copies.
-                  graph=pr/.git/range-graph
-                  rm -rf "$graph"
-                  git init -q --bare "$graph"
-                  if ! GIT_SSH_COMMAND="$ssh_cmd" git -C "$graph" fetch -q --filter=blob:none \
-                      "$REPO_URI" "$SHA" "$BASE_SHA"; then
-                    echo "::error::#$NUM: the commit graph for $SHA and $THEHUB_BRANCH at $BASE_SHA"
-                    echo "          could not be fetched, so its range cannot be graded; failing closed."
-                    exit 1
-                  fi
-                  if [ -f "$graph/shallow" ] || ! git -C "$graph" cat-file -e "$SHA^{commit}" \
-                      || ! git -C "$graph" cat-file -e "$BASE_SHA^{commit}"; then
-                    echo "::error::#$NUM: the fetched commit graph is incomplete; failing closed."
-                    exit 1
-                  fi
-                  pg=pr/.git/process-gates
-                  mkdir -p "$pg"
-                  git -C pr show "$BASE_SHA:scripts/lib/devb_gate.py" > "$pg/devb_gate.py"
-                  git -C pr show "$BASE_SHA:scripts/deploy.sh" > "$pg/deploy.sh"
-                  # The paths come from the trees, not from per-commit
-                  # listings: every path where the head differs from a merge
-                  # base (all of them, for a criss-cross history), kept where
-                  # the head still differs from the base's tip. That is what
-                  # the squash commit changes, path for path. A per-commit
-                  # listing misses a merge that keeps the branch's old copy of
-                  # a file develop changed (or `-s ours`), and the squash then
-                  # reverts develop's change to it [review of mykronos #1202].
-                  # A path the branch touched and put back, or that develop
-                  # changed the same way, is not in the squash, and a file only
-                  # develop changed is not the branch's. --no-renames lists
-                  # both names of a move. No merge base, no range: fail closed.
-                  if ! MERGE_BASES=$(git -C "$graph" merge-base --all "$SHA" "$BASE_SHA") \
-                      || [ -z "$MERGE_BASES" ]; then
-                    echo "::error::#$NUM shares no commit with $THEHUB_BRANCH at $BASE_SHA, so the"
-                    echo "          paths its squash changes cannot be graded; failing closed."
-                    exit 1
-                  fi
-                  # [TheHub #62156] Path handling: every list is NUL-separated
-                  # (`-z`) from git to the last filter, so each name is the
-                  # exact, unquoted path. Without -z git C-quotes a name with
-                  # non-ASCII or special characters ("dir/caf\303\251.py"),
-                  # and devb_gate's anchored patterns grade the quoted text.
-                  # The gates read one name per line, as UTF-8, through Python's
-                  # splitlines() and strip(), so `changed` and `added` are written
-                  # newline-separated, and only a name that survives that read
-                  # unchanged can be: valid UTF-8, no character splitlines()
-                  # breaks on, nothing strip() removes. Any other name: fail closed.
-                  : > "$pg/candidates.z"
-                  for mb in $MERGE_BASES; do
-                    git -C "$graph" diff -z --name-only --no-renames "$mb" "$SHA" >> "$pg/candidates.z"
-                  done
-                  LC_ALL=C sort -z -u -o "$pg/candidates.z" "$pg/candidates.z"
-                  git -C "$graph" diff -z --name-only --no-renames "$BASE_SHA" "$SHA" \
-                    | LC_ALL=C sort -z -u | LC_ALL=C comm -z -12 "$pg/candidates.z" - > "$pg/changed.z"
-                  git -C "$graph" diff -z --name-only --no-renames --diff-filter=A "$BASE_SHA" "$SHA" \
-                    | LC_ALL=C sort -z -u | LC_ALL=C comm -z -12 "$pg/candidates.z" - > "$pg/added.z"
-                  rm -f "$pg/candidates.z"
-                  if ! python3 -I - "$pg/changed.z" <<'NAMES'; then
-                import sys
-
-                with open(sys.argv[1], "rb") as fh:
-                    names = [n for n in fh.read().split(b"\0") if n]
-                refused = 0
-                for raw in names:
-                    try:
-                        name = raw.decode("utf-8")
-                    except UnicodeDecodeError:
-                        refused += 1
-                        continue
-                    if name.splitlines() != [name] or name.strip() != name:
-                        refused += 1
-                print(f"{len(names)} changed path name(s), {refused} not representable one per line")
-                sys.exit(1 if refused else 0)
-                NAMES
-                    rm -f "$pg/changed.z" "$pg/added.z"
-                    echo "::error::#$NUM changes a path whose name the one-per-line path list cannot"
-                    echo "          carry exactly (not UTF-8, a line break, or leading or trailing"
-                    echo "          whitespace), so it cannot be graded; failing closed."
-                    exit 1
-                  fi
-                  tr '\0' '\n' < "$pg/changed.z" > "$pg/changed"
-                  tr '\0' '\n' < "$pg/added.z" > "$pg/added"
-                  rm -f "$pg/changed.z" "$pg/added.z"
-                  # The commits, exactly: bodies and trailers.
-                  git -C "$graph" log --format=%B "$SHA" --not "$BASE_SHA" > "$pg/bodies"
-                  # The (first) merge base is only named in the gates' log line.
-                  MERGE_BASE=${MERGE_BASES%%$'\n'*}
-                  printf '%s %s %s\n' "$BASE_SHA" "$MERGE_BASE" "$SHA" > "$pg/range"
-                  rm -rf "$graph"
-                  # [TheHub #61113] The deploy gates' judge: the BASE commit's
-                  # whole tree. `gates` runs develop's pr_deploy_gates.sh,
-                  # harden_findings_report.py, shape tests and tool lock from
-                  # it, with only the branch's requirements and mirror laid
-                  # over, so a branch cannot edit its own check green.
-                  mkdir -p pr/.git/judge
-                  git -C pr archive "$BASE_SHA" | tar -x -C pr/.git/judge
-                  # -- process-gate inputs, end
-
-                  # -- api-inventory tree, begin
-                  # [TheHub #62988] The API inventory check (#893 changed an
-                  # existing route's security and nothing caught it before the
-                  # merge) runs on the head MERGED with develop, in develop's
-                  # built image. The merge is made here, where git and the deploy
-                  # key already are; the task that runs the pull request's code
-                  # holds no credential. Only the trees of the two tips and their
-                  # merge base are needed, each fetched at depth 1. A change to
-                  # the dependencies or the Dockerfile cannot be judged in
-                  # develop's image: NOT JUDGED here, said so, and judged by the
-                  # post-merge api-inventory job in the commit's own image. Not
-                  # "cancelled": the check is required on develop (63016), and a
-                  # cancelled check would leave a dependency PR unmergeable.
-                  inv=pr/.git/inventory
-                  mkdir -p "$inv"
-                  printf '%s %s\n' "$BASE_SHA" "$MERGE_BASE" > "$inv/range"
-                  deps=$(grep -E '^backend/(requirements[^/]*\.txt|Dockerfile)$' "$pg/changed" | paste -sd ' ' -) || deps=""
-                  if [ -n "$deps" ]; then
-                    echo "api-inventory not judged: #$NUM changes $deps, so develop's built image does not hold what it would run with; the post-merge api-inventory job judges this in the commit's own image." > "$inv/not-judged"
-                  elif ! GIT_SSH_COMMAND="$ssh_cmd" git -C pr fetch -q --depth 1 "$REPO_URI" "$MERGE_BASE"; then
-                    echo "NO VERDICT: #$NUM's merge base $MERGE_BASE could not be fetched, so no merged tree was made and its API inventory was not checked." > "$inv/no-verdict"
-                  else
-                    mrc=0
-                    # Not piped into head: a conflict prints more than one line,
-                    # and an early close would turn exit 1 into a SIGPIPE.
-                    merged=$(git -C pr merge-tree --write-tree --merge-base="$MERGE_BASE" "$BASE_SHA" "$SHA") || mrc=$?
-                    TREE=${merged%%$'\n'*}
-                    if [ "$mrc" -eq 0 ] && [ -n "$TREE" ]; then
-                      # Not `git archive`: it honours the tree's own .gitattributes,
-                      # so a PR could mark a route file export-ignore and hide it
-                      # from the check. A private index and checkout-index write
-                      # every file of the tree.
-                      mkdir -p "$inv/tree"
-                      idx="$(mktemp -d)/index"
-                      GIT_INDEX_FILE="$idx" git -C pr read-tree "$TREE"
-                      GIT_INDEX_FILE="$idx" git -C pr checkout-index -a -f --prefix="$(cd "$inv/tree" && pwd)/"
-                      rm -rf "$(dirname "$idx")"
-                      echo "#$NUM merged with $THEHUB_BRANCH at ${BASE_SHA:0:12}: tree ${TREE:0:12} for the API inventory check"
-                    elif [ "$mrc" -eq 1 ]; then
-                      echo "NO VERDICT: #$NUM does not merge cleanly with $THEHUB_BRANCH at $BASE_SHA, so there is no merged tree whose API could be checked. Update the branch." > "$inv/no-verdict"
-                    else
-                      echo "NO VERDICT: git merge-tree exited $mrc for #$NUM against $THEHUB_BRANCH at $BASE_SHA, so no merged tree was made and its API inventory was not checked." > "$inv/no-verdict"
-                    fi
-                  fi
-                  # -- api-inventory tree, end
-                fi
+          do:
+            - <<: *linux_absent
+              input_mapping: { ran: probed }
+              params: { LINUX_STEP: the linux-worker probe }
+            - *pr_gates_not_judged
+      # The head to judge, its `start`, and the gates' inputs, made on this
+      # host (`pr_gates_pick`, among the anchors). It runs no pull-request code.
+      - <<: *pr_gates_pick
       # [review of mykronos #1177] The pull request without its history: the
       # head's tree and the gate inputs `pick` wrote, made on this host.
       - &export_pr_step
