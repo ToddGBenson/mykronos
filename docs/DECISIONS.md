@@ -52,6 +52,7 @@ Format: `D-nnn` / status / the decision / why / spec follow-up (if any).
 - [D-183 — A deploy may not raise the risk of what is running, and the gate fails closed](decisions/D-183-a-deploy-may-not-raise-the-risk-of-what-is-running-and-the-gate-fails-closed.md)
 - [D-185 — While latched, a deploy must be no worse than what runs, and the deploy-gate GET is read-only](decisions/D-185-while-latched-a-deploy-must-be-no-worse-and-the-deploy-gate-get-is-read-only.md)
 - [D-186 — A low-risk pull request merges itself on the platform's Fable approval at its head; a sensitive one stays with a person](decisions/D-186-a-low-risk-pull-request-merges-itself-on-the-platforms-fable-approval-at-its-head.md)
+- [D-187 — Agent-credential purposes are an allow-list in config, each with its own route scope](decisions/D-187-agent-credential-purposes-are-an-allow-list-with-a-route-scope-each.md)
 
 <!-- decisions-index:end -->
 
