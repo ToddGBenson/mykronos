@@ -134,6 +134,13 @@ def test_the_compose_entry_names_the_pinned_image_and_never_starts() -> None:
     assert svc["profiles"] == ["thehub-ci"], "`up` never starts it"
 
 
+def _run_holding(marker: str) -> str:
+    """The one RUN instruction (with its continuation lines) that contains `marker`."""
+    runs = re.findall(r"(?m)^RUN (?:.*\\\n)*.*$", _code())
+    (run,) = [r for r in runs if marker in r]
+    return run
+
+
 def _stages() -> list[str]:
     """The Dockerfile split at each FROM; the last is what ships (TheHub #63063)."""
     parts = re.split(r"(?m)^(?=FROM )", _code())
@@ -175,8 +182,10 @@ def test_the_image_carries_the_lanes_pwsh_by_its_version_and_hash() -> None:
     assert f"PWSH_VERSION={version}" in code
     for arch, digest in hashes.items():
         assert re.search(rf"PWSH_ARCH={arch};\s+PWSH_SHA256={digest}", code), arch
-    check = code.index("sha256sum -c")
-    assert check < code.index("tar -xzf"), "the tarball is verified before it is unpacked"
+    # TheHub #63063 review (nit 1): this RUN's own check, not another stage's.
+    run = _run_holding("PWSH_VERSION=")
+    assert "sha256sum -c" in run, "pwsh's own RUN verifies its tarball"
+    assert run.index("sha256sum -c") < run.index("tar -xzf"), "verified before it is unpacked"
     assert "libicu" in code, ".NET's globalization"
     assert "$PSVersionTable.PSVersion" in code, "the version is asserted, not assumed"
 
@@ -597,8 +606,10 @@ def test_node_is_the_lanes_pinned_official_binary() -> None:
     assert f"NODE_VERSION={version}" in code
     for arch, sha in shas.items():
         assert sha in code, f"the {arch} sha256 of node {version}"
-    assert re.search(r"sha256sum -c -[^\n]*\n(?:.*\n)*?.*(?:tar -x|tarfile)", code), (
-        "checked, then unpacked")
+    # TheHub #63063 review (nit 1): node's own RUN, not pwsh's check.
+    run = _run_holding("NODE_VERSION=")
+    assert "sha256sum -c" in run, "node's own RUN verifies its download"
+    assert run.index("sha256sum -c") < run.index("tarfile"), "checked, then unpacked"
     assert "nodejs.org/dist/v${NODE_VERSION}" in code
     assert "COPY --from=node" in _stages()[-1]
 
