@@ -136,9 +136,9 @@ resources:
   - name: ci-tools
     type: registry-image
     icon: toolbox
-    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261203, insecure: true }
+    source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261207, insecure: true }
     # pinned: 2026-12-03
-    version: { digest: "sha256:fe0a34c0927100adcfc457fb3bcb96997f43f06b2db6ebf5b04b9ce1ac78a766" }
+    version: { digest: "sha256:18061c58bbc0058e239778926354f29cd3dc1a1d62485e963befdbf99fe121a6" }
 
   # The `iac` lane's scanner, prebuilt (TheHub #61769). The task used to run
   # `apt-get install git` and an unpinned `pip install checkov` on python:slim
