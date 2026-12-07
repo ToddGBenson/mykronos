@@ -184,16 +184,19 @@ def test_the_image_carries_the_lanes_pwsh_by_its_version_and_hash() -> None:
 def test_the_dockerfile_refuses_a_requirements_file_with_carriage_returns(tmp_path: Path) -> None:
     """A Windows checkout (core.autocrlf) turns requirements.txt CRLF, and its
     sha256 is then not develop's: the image would read as stale forever."""
-    (guard,) = [ln.strip().rstrip("\\").strip() for ln in _code().splitlines()
-                if "$'\\r'" in ln and "requirements.txt" in ln]
-    guard = guard.removeprefix("RUN ").removeprefix("&& ")
-    (tmp_path / "requirements.txt").write_bytes(b"a==1\r\nb==2\r\n")
-    bad = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path,
-                         capture_output=True, text=True)
-    assert bad.returncode != 0 and "CR" in bad.stderr + bad.stdout
-    (tmp_path / "requirements.txt").write_bytes(b"a==1\nb==2\n")
-    good = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path)
-    assert good.returncode == 0
+    # TheHub #63063: each stage that reads requirements.txt (wheels and final) guards it.
+    guards = [ln.strip().rstrip("\\").strip() for ln in _code().splitlines()
+              if "$'\\r'" in ln and "requirements.txt" in ln]
+    assert len(guards) == 2, guards
+    for guard in guards:
+        guard = guard.removeprefix("RUN ").removeprefix("&& ")
+        (tmp_path / "requirements.txt").write_bytes(b"a==1\r\nb==2\r\n")
+        bad = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path,
+                             capture_output=True, text=True)
+        assert bad.returncode != 0 and "CR" in bad.stderr + bad.stdout
+        (tmp_path / "requirements.txt").write_bytes(b"a==1\nb==2\n")
+        good = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path)
+        assert good.returncode == 0
 
 
 CONSTRAINTS = DOCKERFILE.parent / "test-constraints.txt"
@@ -205,11 +208,20 @@ def test_every_pip_install_takes_the_constraints_file() -> None:
     digest; the test runner's own stack is exact, from test-constraints.txt."""
     code = " ".join(ln for ln in DOCKERFILE.read_text(encoding="utf-8").splitlines()
                     if not ln.lstrip().startswith("#"))
+    # TheHub #63063: the wheels stage builds under the constraints; the final
+    # stage installs those wheels offline, under the same constraints.
     installs = re.findall(r"pip3? install ([^&]*)", code)
     assert installs, "the image installs TheHub's requirements"
     for args in installs:
         words = [w for w in args.split() if w != "\\"]
-        assert words == ["--no-cache-dir", "-c", "test-constraints.txt", "-r", "requirements.txt"]
+        assert words == ["--no-cache-dir", "--no-index", "--find-links", "/wheels",
+                         "-c", "test-constraints.txt", "-r", "requirements.txt"]
+    builds = re.findall(r"pip3? wheel ([^&\n]*)", _code())
+    assert builds, "the wheels stage builds TheHub's requirements"
+    for args in builds:
+        words = [w for w in args.split() if w != "\\"]
+        assert words == ["--no-cache-dir", "-c", "test-constraints.txt", "-r", "requirements.txt",
+                         "-w", "/wheels"]
     pins = [ln.strip() for ln in CONSTRAINTS.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.lstrip().startswith("#")]
     assert all(re.fullmatch(r"[A-Za-z0-9_.-]+==[0-9][0-9A-Za-z.+-]*", p) for p in pins), pins
@@ -598,6 +610,6 @@ def test_pip_installs_offline_from_the_built_wheels() -> None:
 
 
 def test_the_smoke_test_creates_every_extension_the_migrations_need() -> None:
-    final = _stages()[-1]
+    final = _stages()[-1].replace('\\"', '"')   # the smoke test quotes inside su -c
     for ext in ('"uuid-ossp"', "pgcrypto", "vector"):
         assert f"CREATE EXTENSION {ext}" in final, ext
