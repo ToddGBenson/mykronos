@@ -825,29 +825,34 @@ def _requires_check(protection: dict[str, Any] | None) -> bool:
     return CHECK_NAME in names
 
 
-def _supersede(db: Any, refs: Collection[str], head_sha: str) -> list[str]:
-    """Mark the pending requests for a pull request's earlier heads superseded.
+async def _supersede(
+    db: Any, github_factory: GitHubClientFactory, refs: Collection[str], head_sha: str
+) -> list[str]:
+    """Retire the live requests for a pull request's earlier heads, pending
+    and approved alike, with reason `head_moved` (`_retire`).
 
-    Approving one covers a commit the pull request no longer merges, and left
-    pending it sat in every pending list until it expired (TheHub #61953).
-    Nothing is posted on the old commit: it can be another pull request's
-    head, and a conclusion posted there would read as that one's. An approved
-    request is left alone; its decision is a record, not a queue entry.
+    Approving a pending one covers a commit the pull request no longer
+    merges, and left pending it sat in every pending list until it expired
+    (TheHub #61953). An approved one speaks for a commit the pull request
+    has left, so it is no longer live either (TheHub #62714); its decisions
+    stay as the record. Nothing is posted on the old commit for a pending
+    one: it can be another pull request's head, and a conclusion posted
+    there would read as that one's. An approval whose success the check
+    there may still show clears it, unless another approval covers that
+    commit (`_clear`).
     """
-    superseded: list[str] = []
     with db.session() as session:
-        for request in session.execute(
-            select(ApprovalRequest).where(
-                ApprovalRequest.duty == DUTY,
-                ApprovalRequest.state == "pending",
-                ApprovalRequest.subject_ref.in_(list(refs)),
-            )
-        ).scalars():
-            request.state = "superseded"
-            _append_event(
-                session, request.id, "superseded", AUTO_REQUESTER.actor, {"head_sha": head_sha}
-            )
-            superseded.append(request.id)
+        ids = list(
+            session.execute(
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.duty == DUTY,
+                    ApprovalRequest.state.in_(LIVE),
+                    ApprovalRequest.subject_ref.in_(list(refs)),
+                )
+            ).scalars()
+        )
+    superseded, clear = _retire(db, ids, HEAD_MOVED, head_sha=head_sha)
+    await _clear(db, github_factory, clear)
     return superseded
 
 
@@ -1407,9 +1412,10 @@ async def request_missing(
     request the platform opened can be approved by a person or a
     platform-started reviewer, never by the agent that wrote the change.
 
-    A pending request for a head the pull request has moved past is
-    superseded on sight, whoever filed it. A live request for the head it
-    is still at is held to its base (`rebind`, TheHub #62675).
+    A live request, pending or approved, for a head the pull request has
+    moved past is superseded on sight, whoever filed it (`_supersede`,
+    TheHub #62714). A live request for the head it is still at is held to
+    its base (`rebind`, TheHub #62675).
 
     A head whose request was voided for its base has been asked about
     already, so it does not wait out `REQUEST_GRACE` (TheHub #62713): until
@@ -1434,7 +1440,6 @@ async def request_missing(
         ).all()
         voids = _base_voids(session, now - timedelta(hours=policy.request_ttl_hours + 24))
     asked = {ref for ref, _ in held}
-    pending = {ref for ref, state in held if state == "pending"}
     listed = {r.casefold() for r in request_repos}
     opened: list[str] = []
     for repo, installation in repos:
@@ -1471,11 +1476,11 @@ async def request_missing(
             if not pr.head_sha:
                 continue
             ref = subject_ref(repo, pr.number, pr.head_sha)
-            earlier = {r for r in pending if r.startswith(f"{repo}#{pr.number}@")} - {ref}
+            earlier = {r for r in asked if r.startswith(f"{repo}#{pr.number}@")} - {ref}
             if earlier:
-                for request_id in _supersede(db, earlier, pr.head_sha):
+                for request_id in await _supersede(db, github_factory, earlier, pr.head_sha):
                     logger.info("Superseded %s: the pull request is now %s", request_id, ref)
-                pending -= earlier
+                asked -= earlier
             if ref in asked:
                 # Drafts too: an approval retargeted while in draft must not
                 # be green when the pull request comes out of it.

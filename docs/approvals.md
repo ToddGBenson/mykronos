@@ -127,10 +127,16 @@ requires no check but whose merge waits on the approval at the head. The compose
 not pass that setting, so the deployed stack reads its default. A
 non-draft head that nobody has asked about for ten minutes gets a request,
 filed as the job, which only asks: it never decides. When a pull request moves
-to a new head, any pending request for an earlier head becomes `superseded`,
-whoever filed it, and leaves the pending list; an approved one keeps its
-decision. Nothing is posted on the old commit, which may be another pull
-request's head.
+to a new head, every live request for an earlier head, pending or approved,
+becomes `superseded` with reason `head_moved`, whoever filed it, and leaves
+the pending list (TheHub #62714). An approved one keeps its decisions on the
+record and is audited as `approval.retired`. Nothing is posted on the old
+commit for a pending one, since that commit may be another pull request's
+head. An approval whose success may still be the check there takes it off:
+the check goes back to in progress, titled "No longer approved here", so no
+pull request opened at that commit later reads the old approval as its own.
+That is skipped when another approval covers the commit, and a post GitHub
+doesn't take is retried like a base void's.
 
 ## Libraries
 

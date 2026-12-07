@@ -644,7 +644,7 @@ class TestANewHeadSupersedesTheOld:
                 .where(ApprovalEvent.request_id == old)
                 .order_by(ApprovalEvent.seq)
             ).all()
-        assert events[-1] == ("superseded", {"head_sha": NEXT_SHA})
+        assert events[-1] == ("superseded", {"head_sha": NEXT_SHA, "reason": "head_moved"})
         listed = client.get("/api/approvals?state=pending", headers=admin_auth).json()
         assert [r["id"] for r in listed if r["duty"] == pull_requests.DUTY] == [new]
         # Nobody can approve the commit the pull request left behind.
@@ -663,9 +663,12 @@ class TestANewHeadSupersedesTheOld:
         with client.app.state.db.session() as session:
             assert session.get(ApprovalRequest, old).state == "superseded"
 
-    def test_an_approved_old_head_keeps_its_decision(
+    def test_an_approved_old_head_is_superseded_and_keeps_its_decision(
         self, client, admin_auth, github, onboarded
     ) -> None:
+        """TheHub #62714 (AC5): an approval of a commit the pull request has
+        left no longer speaks for it. Its decision stays on the record; its
+        green leaves the commit, which another pull request could read."""
         _open_pr(github, ["docs/a.md"])
         body = _request(client, _agent(client, admin_auth)).json()
         assert _decide(client, admin_auth, body).json()["state"] == "approved"
@@ -674,10 +677,12 @@ class TestANewHeadSupersedesTheOld:
         self._run(client, utcnow())
 
         with client.app.state.db.session() as session:
-            assert session.get(ApprovalRequest, body["id"]).state == "approved"
-        # The superseded commit's check is left as it was: the same commit can
-        # be another pull request's head, and a red posted on it would be its.
-        assert _checks(github, SHA)[-1]["conclusion"] == "success"
+            assert session.get(ApprovalRequest, body["id"]).state == "superseded"
+        decided = client.get(f"/api/approvals/{body['id']}", headers=admin_auth).json()
+        assert [d["verdict"] for d in decided["decisions"]] == ["approve"]
+        # In progress, not failed: the same commit can be another pull
+        # request's head, and a red posted on it would read as that one's.
+        assert _checks(github, SHA)[-1]["conclusion"] is None
 
     def test_another_pull_request_is_not_superseded(
         self, client, admin_auth, github, onboarded
