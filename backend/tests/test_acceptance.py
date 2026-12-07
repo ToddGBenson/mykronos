@@ -36,6 +36,7 @@ inserts (D-003).
 from __future__ import annotations
 
 import os
+import sys
 import time
 
 import pytest
@@ -43,6 +44,7 @@ from fastapi.testclient import TestClient
 
 from mykronos.lake import Catalog
 from tests.conftest import finding_payload, issue_token, post_findings, post_scan
+from tests.timing import assert_within_budget, under_coverage
 
 
 def _multiplier() -> float:
@@ -105,9 +107,11 @@ def test_ten_thousand_findings_within_thirty_seconds(
     elapsed = time.perf_counter() - started
 
     assert catalog.count("findings") == BATCH
-    assert elapsed < BUDGET_SECONDS, (
+    assert_within_budget(
+        elapsed,
+        BUDGET_SECONDS,
         f"ingest + compact of {BATCH} findings took {elapsed:.1f}s, "
-        f"budget is {BUDGET_SECONDS:.0f}s (spec 05 §9)"
+        f"budget is {BUDGET_SECONDS:.0f}s (spec 05 §9)",
     )
 
 
@@ -160,10 +164,14 @@ def test_rescanning_ten_thousand_findings_updates_rather_than_grows(
     )
 
     assert catalog.count("findings") == BATCH, "a rescan must not grow the table"
-    assert elapsed < budget, (
+    # Not asserted under coverage (TheHub #63042): tracing slows the update path
+    # more than the insert path, so even the ratio moves (115 s against 90 s).
+    assert_within_budget(
+        elapsed,
+        budget,
         f"rescan of {BATCH} findings took {elapsed:.1f}s, budget {budget:.1f}s "
         f"(max of {BUDGET_SECONDS:.0f}s and {RESCAN_RATIO:g} x the "
-        f"{first_ingest:.1f}s first ingest)"
+        f"{first_ingest:.1f}s first ingest)",
     )
 
 
@@ -221,11 +229,13 @@ def test_portfolio_endpoint_stays_within_budget(
     )
     assert len(body["repos"]) == repos
     assert body["summary"]["open_critical"] > 0
-    assert elapsed < PORTFOLIO_BUDGET_SECONDS, (
+    assert_within_budget(
+        elapsed,
+        PORTFOLIO_BUDGET_SECONDS,
         f"portfolio endpoint took {elapsed:.2f}s for {repos} repos and "
         f"{repos * per_repo} findings; spec 10 §6 budget is 2s. Materialized "
         "views (spec 10 §3) are deferred on the strength of this measurement — "
-        "if it no longer holds, build them."
+        "if it no longer holds, build them.",
     )
 
 
@@ -280,7 +290,52 @@ def test_portfolio_scale_query_stays_interactive(
     elapsed = time.perf_counter() - started
 
     assert len(rows) == repos
-    assert elapsed < PORTFOLIO_BUDGET_SECONDS, (
+    assert_within_budget(
+        elapsed,
+        PORTFOLIO_BUDGET_SECONDS,
         f"portfolio aggregate took {elapsed:.2f}s "
-        f"(spec 10 §6 budget: {PORTFOLIO_BUDGET_SECONDS:.2f}s)"
+        f"(spec 10 §6 budget: {PORTFOLIO_BUDGET_SECONDS:.2f}s)",
     )
+
+
+class TestAcceptanceBudgetsSkipUnderCoverage:
+    """TheHub #63042: the elapsed-time budgets above skip under coverage
+    tracing and nowhere else; what the code did is still asserted."""
+
+    @staticmethod
+    def _traced(fn):  # type: ignore[no-untyped-def]
+        """Run `fn` with a no-op trace function installed, as coverage's is."""
+        before = sys.gettrace()
+        sys.settrace(lambda *_: None)
+        try:
+            return fn()
+        finally:
+            sys.settrace(before)
+
+    def test_acceptance_budgets_skip_under_coverage(self) -> None:
+        def over_budget() -> None:
+            assert_within_budget(99.0, 1.0, "never read")
+
+        with pytest.raises(pytest.skip.Exception, match="not asserted under coverage"):
+            self._traced(over_budget)
+
+    def test_an_untraced_run_still_fails_past_the_budget(self) -> None:
+        if under_coverage():
+            pytest.skip("this run is itself traced; the check needs an untraced one")
+        with pytest.raises(AssertionError, match="over by design"):
+            assert_within_budget(99.0, 1.0, "over by design")
+        assert_within_budget(0.5, 1.0, "not reached")
+
+    def test_the_count_asserts_before_the_budget_still_run_when_traced(self) -> None:
+        def wrong_count_then_slow() -> None:
+            assert BATCH == 9_999, "a rescan must not grow the table"
+            assert_within_budget(99.0, 1.0, "never read")
+
+        with pytest.raises(AssertionError, match="must not grow"):
+            self._traced(wrong_count_then_slow)
+
+    def test_pytest_cov_s_environment_counts_as_coverage(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("COV_CORE_SOURCE", "mykronos")
+        assert under_coverage()

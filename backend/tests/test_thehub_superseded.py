@@ -209,7 +209,9 @@ def test_a_hanging_head_read_carries_on_before_the_cap(tmp_path: Path) -> None:
     began = time.monotonic()
     # Longer than _run's 30s limit: without its own deadline the step hangs.
     rc, out, reason = _run(tmp_path, OWN, NEWER, remote="exec sleep 60")
-    assert time.monotonic() - began < 15, "carried on only after the hang ended"
+    # The hang is 60 s and _run gives up at 30 s, so anything under 25 s still
+    # shows the 2 s deadline ended it; 15 s failed on a loaded runner (TheHub #63042).
+    assert time.monotonic() - began < 25, "carried on only after the hang ended"
     assert rc == 0, out
     assert reason == ""
     assert "could not read" in out
