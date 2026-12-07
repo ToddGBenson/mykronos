@@ -15,7 +15,7 @@
 # file to one ref.
 #
 # checkov:skip=CKV_DOCKER_2: No HEALTHCHECK: a task image, never a service.
-# checkov:skip=CKV_DOCKER_3: Concourse tasks run as root in their container; the hooks write /etc and /tmp.
+# checkov:skip=CKV_DOCKER_3: Concourse runs a task as root in its container whatever the image's USER, so a USER line would not change how any task runs.
 # checkov:skip=CKV_DOCKER_7: The version is the recipe's base, passed as BASE_IMAGE; image_refresh.plan_mykronos refuses a base not pinned by sha256 digest.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
@@ -42,4 +42,6 @@ RUN pip install --no-cache-dir "pyyaml>=6.0" \
     && python -m pip uninstall --yes pip \
     && ! python -m pip --version \
     && python -c "import yaml, mykronos.estate_images" \
+    && mkdir -p /usr/local/share/ci-tools \
+    && printf '%s\n' "${MYKRONOS_REF}" > /usr/local/share/ci-tools/mykronos-ref \
     && git --version && curl --version && jq --version && ssh -V

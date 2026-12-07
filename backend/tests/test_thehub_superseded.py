@@ -16,6 +16,7 @@ supersede: GitHub unreachable runs the job as before.
 from __future__ import annotations
 
 import re
+import shutil
 import stat
 import subprocess
 import time
@@ -238,6 +239,22 @@ def test_a_head_that_is_not_a_full_sha_carries_on(tmp_path: Path) -> None:
 # commit Concourse can judge unjudged for good.
 
 
+def _require_git(path: str = "/usr/bin:/bin") -> None:
+    """[TheHub #62700] The real-git tests run git and the script under bash with
+    PATH=/usr/bin:/bin. Where that has no git (a Windows host's Git Bash keeps
+    it elsewhere), they skip, naming why, rather than fail on the host."""
+    bash = shutil.which("bash") or "/bin/bash"
+    found = subprocess.run([bash, "-c", "command -v git"], env={"PATH": path},
+                           capture_output=True, text=True)
+    if found.returncode != 0:
+        pytest.skip(f"no git on bash's PATH={path}; the real-git tests need it")
+
+
+def test_no_git_on_bashs_path_is_a_skip_not_a_failure(tmp_path: Path) -> None:
+    with pytest.raises(pytest.skip.Exception):
+        _require_git(str(tmp_path))
+
+
 def _git(cwd: Path, *args: str) -> str:
     env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd),
            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
@@ -248,6 +265,7 @@ def _git(cwd: Path, *args: str) -> str:
 
 def _real(tmp_path: Path, *later: str) -> tuple[int, str, str]:
     """`source` at commit OWN; the upstream branch then gets `later` commits."""
+    _require_git()
     up = tmp_path / "up"
     up.mkdir()
     _git(up, "init", "-q", "-b", "develop")

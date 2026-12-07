@@ -172,7 +172,9 @@ def test_the_check_publishes_infra_for_the_hooks() -> None:
 def test_every_report_still_says_demo() -> None:
     job = _job()
     for hook in ("on_success", "on_failure", "on_error", "on_abort"):
-        params = job[hook]["do"][0]["params"]
+        step = job[hook]["do"][0]
+        step = step.get("try", step)   # TheHub #62700: the reports sit inside try:
+        params = step["params"]
         assert params["TARGET_ENV"] == "demo", hook
 
 
