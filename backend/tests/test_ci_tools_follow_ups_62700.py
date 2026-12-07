@@ -74,7 +74,8 @@ def test_derive_estate_images_is_told_the_pipelines_ref() -> None:
     assert _derive()["params"]["MYKRONOS_REF"] == "((mykronos-ref))"
 
 
-def _run_derive(tmp_path: Path, recorded: str | None, want: str = "v19") -> subprocess.CompletedProcess:
+def _run_derive(tmp_path: Path, recorded: str | None,
+                want: str = "v19") -> subprocess.CompletedProcess:
     if not shutil.which("bash"):
         pytest.skip("bash is required")
     ref = tmp_path / "mykronos-ref"

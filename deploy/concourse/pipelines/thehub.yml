@@ -5788,8 +5788,6 @@ jobs:
       - get: source
         attempts: *retry_fetch
         trigger: true
-      - get: python
-        attempts: *retry_fetch
       - <<: *preflight
         tags: [thehub]
       - get: kaniko
@@ -6801,6 +6799,9 @@ jobs:
           # Without this the default wins and the worker is asked to pull from
           # its own localhost.
           REGISTRY: ((registry))
+          # TheHub #62700: the estate reader is the one baked into the tools image
+          # at its build; the image records that ref, and a different one is refused.
+          MYKRONOS_REF: ((mykronos-ref))
         config:
           platform: linux
           image_resource: *ci_tools
@@ -6815,6 +6816,13 @@ jobs:
                 # --set, not the params alone: estate_images ignores the process
                 # environment unless told otherwise, so REGISTRY above reached
                 # nothing and containers 189 (2026-10-15) asked for localhost.
+                have="$(cat "${CI_TOOLS_REF_FILE:-/usr/local/share/ci-tools/mykronos-ref}" 2>/dev/null || true)"
+                if [ "$have" != "$MYKRONOS_REF" ]; then
+                  echo "::error::this ci-tools image carries mykronos ${have:-at an unrecorded ref}, but the pipeline names ${MYKRONOS_REF}."
+                  echo "          Its estate reader is not the pipeline's. Rebuild ci-tools at ${MYKRONOS_REF} and pin its digest"
+                  echo "          (deploy/images/ci-tools/README.md)."
+                  exit 1
+                fi
                 python -m mykronos.estate_images --root source --output estate/images.txt --set "REGISTRY=${REGISTRY}"
 
       # [TheHub #62433] Still the head of the branch? See `superseded`.
@@ -8176,8 +8184,6 @@ jobs:
         attempts: *retry_fetch
         trigger: true
         passed: [deploy-demo]
-      - get: python
-        attempts: *retry_fetch
       - get: zap
         attempts: *retry_fetch
       - *preflight
@@ -8899,8 +8905,6 @@ jobs:
         trigger: true
       - get: source
         attempts: *retry_fetch
-      - get: python
-        attempts: *retry_fetch
       - get: zap
         attempts: *retry_fetch
       - *preflight
@@ -9229,8 +9233,6 @@ jobs:
         attempts: *retry_fetch
         trigger: true
       - get: source
-        attempts: *retry_fetch
-      - get: python
         attempts: *retry_fetch
       - get: zap
         attempts: *retry_fetch

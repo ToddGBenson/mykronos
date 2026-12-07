@@ -34,8 +34,10 @@ def test_estate_image_derivation_is_given_the_registry():
     assert params["REGISTRY"] == "((registry))"
     # TheHub #62655: it runs on ci-tools, which carries mykronos.estate_images,
     # so it installs no uploader and holds no ingestion token; REGISTRY is all
-    # it is given.
-    assert set(params) == {"REGISTRY"}
+    # it is given. TheHub #62700: and the pipeline's mykronos ref, which it
+    # checks against the ref the image records (neither is a secret).
+    assert set(params) == {"REGISTRY", "MYKRONOS_REF"}
+    assert params["MYKRONOS_REF"] == "((mykronos-ref))"
 
 
 def test_registry_hosted_estate_images_are_scanned_insecure():

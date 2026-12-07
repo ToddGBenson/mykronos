@@ -60,7 +60,8 @@ FLOOR_MINUTES = {
 REPOSITORY = "((registry))/mykronos/ci-tools"
 PLACEHOLDER = "sha256:" + "0" * 64
 INSTALL = re.compile(
-    r"apt-get\s+(?:-\S+\s+)*(?:update|install)|\bapk\s+add|\bpip3?\s+install"
+    r"\bapt(?:-get)?\s+(?:(?:-o\s+\S+|-\S+)\s+)*(?:update|install)"
+    r"|\bapk\s+(?:-\S+\s+)*add|\bpip3?\s+install"
     r"|python3?\s+-m\s+pip\s+install|MYKRONOS_INSTALL_UPLOADER"
 )
 

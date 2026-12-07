@@ -16,6 +16,7 @@ supersede: GitHub unreachable runs the job as before.
 from __future__ import annotations
 
 import re
+import shutil
 import stat
 import subprocess
 import time
@@ -240,7 +241,8 @@ def _require_git(path: str = "/usr/bin:/bin") -> None:
     """[TheHub #62700] The real-git tests run git and the script under bash with
     PATH=/usr/bin:/bin. Where that has no git (a Windows host's Git Bash keeps
     it elsewhere), they skip, naming why, rather than fail on the host."""
-    found = subprocess.run(["bash", "-c", "command -v git"], env={"PATH": path},
+    bash = shutil.which("bash") or "/bin/bash"
+    found = subprocess.run([bash, "-c", "command -v git"], env={"PATH": path},
                            capture_output=True, text=True)
     if found.returncode != 0:
         pytest.skip(f"no git on bash's PATH={path}; the real-git tests need it")

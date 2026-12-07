@@ -3434,8 +3434,6 @@ jobs:
         attempts: *retry_fetch
         trigger: true
         passed: [oracle-gate]
-      - get: python
-        attempts: *retry_fetch
       - task: resolve-sha
         timeout: 5m
         config:
@@ -3658,8 +3656,6 @@ jobs:
         attempts: *retry_fetch
         trigger: true
         passed: [build]
-      - get: python
-        attempts: *retry_fetch
       - task: resolve-sha
         timeout: 5m
         config:
@@ -3768,8 +3764,6 @@ jobs:
         attempts: *retry_fetch
         trigger: true
         passed: [build]
-      - get: python
-        attempts: *retry_fetch
       - task: resolve-sha
         timeout: 5m
         config:
