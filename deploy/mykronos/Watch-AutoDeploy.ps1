@@ -70,7 +70,9 @@
         that ran before, with -GateWaitMinutes 0. -Restore does not ask the
         ratchet, whose backend may be the thing that failed; deploy.ps1
         accepts it only for the sha its own ledger recorded the failed deploy
-        replacing (D-183, operator decision 2026-11-15);
+        replacing (D-183, operator decision 2026-11-15), and when the backend
+        already runs that sha it resumes instead (kind=restore_resume,
+        TheHub #63047);
       - reports ONE host-job run at the end (actor Watch-AutoDeploy, kind
         deploy; no "started ok" run that could read as a success) and, on
         anything but success, one Hub incident (room devops).
@@ -87,8 +89,16 @@
     TheHub #62424's way back: run deploy.ps1 without -Fast (a tag pull, the
     ratchet with its wait, the three-minute health wait and no watch). A
     switch-back inside deploy.ps1 -Fast leaves the old stack healthy, which
-    this watcher reads as `failed` with nothing more to roll back; if the
-    switch-back itself fails, the -Restore rollback below still runs.
+    this watcher reads as `failed` with nothing more to roll back. If the
+    switch-back itself fails, the stack is not healthy on either sha and the
+    -Restore rollback below runs, and what it does depends on where the
+    backend is (TheHub #63047): still on the new sha, it restores the
+    previous one in full; already back on the previous sha with a container
+    left unstarted (incident #37835), it RESUMES (kind=restore_resume),
+    starting only the containers on the previous sha that are not running,
+    pulling nothing; any other mix refuses (restore_refused, the result is
+    rollback_failed) and needs a person: see "Switch-back left a container
+    unstarted" in docs/OPERATOR-TASKS.md.
 
 .NOTES
     Exit codes, so LastTaskResult means something:
