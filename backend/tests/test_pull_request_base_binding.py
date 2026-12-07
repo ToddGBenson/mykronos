@@ -12,7 +12,9 @@ carries, and the carry is recorded on its chain.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime, timedelta
+from itertools import pairwise
 from typing import Any
 
 import pytest
@@ -731,6 +733,127 @@ class TestAHeadMoveRetiresAnApproval:
         assert _state(client, eight["id"]) == "approved"
         assert len(_checks(github, SHA)) == posted, "nothing posted over #8's approval"
         assert _checks(github, SHA)[-1]["conclusion"] == "success"
+
+
+#: The most failed posts the job makes for one void (TheHub #62714, AC8).
+VOID_POSTS = 10
+
+
+def _void_stamps(client, request_id: str) -> list[tuple[datetime, str | None]]:
+    """(when, error) of each post made for a request's void."""
+    with client.app.state.db.session() as session:
+        return [
+            (at, error)
+            for at, error in session.execute(
+                select(ApprovalStamp.created_at, ApprovalStamp.error)
+                .where(
+                    ApprovalStamp.request_id == request_id,
+                    ApprovalStamp.state == "superseded",
+                )
+                .order_by(ApprovalStamp.created_at)
+            ).all()
+        ]
+
+
+class TestAVoidGitHubDoesNotHear:
+    """TheHub #62714, F2 and F3: the retry of a void's check backs off and
+    stops, a void whose post never ran is still posted, and the check is
+    never green while the job waits out an unknown merge base."""
+
+    def test_a_stuck_void_stamp_retries_at_most_N(  # noqa: N802 - the story's name
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC8: GitHub refuses the void's failure for good. A day of passes
+        every two minutes: each retry waits longer than the one before, they
+        stop at `VOID_POSTS` failed posts, and that is audited once."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        calls = _failing(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 422", status=422)
+        )
+        start = utcnow()
+        clock = [start]
+        monkeypatch.setattr(pull_requests, "utcnow", lambda: clock[0])
+        assert _poll(client, start) == []
+
+        for minutes in range(0, 24 * 60, 2):
+            clock[0] = start + timedelta(minutes=minutes)
+            _publish_due(client)
+
+        stamps = _void_stamps(client, old["id"])
+        assert len(calls) == len(stamps) == VOID_POSTS, f"{len(calls)} posts"
+        assert all(error for _, error in stamps)
+        gaps = [later - earlier for (earlier, _), (later, _) in pairwise(stamps)]
+        assert gaps == sorted(gaps) and gaps[-1] > 4 * gaps[1], gaps
+        abandoned = [d for a, d in _audit(client, old["id"]) if a == "approval.stamp_abandoned"]
+        assert len(abandoned) == 1, abandoned
+        assert _events(client, old["id"])[-1][0] == "stamp_abandoned"
+
+    def test_a_void_with_no_stamp_is_retried(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC9(a): the void is committed and the process dies before its
+        failure is posted, so there is no stamp, errored or not. The job's
+        publish step finds it (superseded, base_changed, no void heard)."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _fails_once(monkeypatch, pull_requests, "_post", RuntimeError("process died"))
+        assert _poll(client, utcnow()) == []
+        assert _state(client, old["id"]) == "superseded"
+        assert _void_stamps(client, old["id"]) == []
+
+        _publish_due(client)
+
+        assert _checks(github)[-1]["conclusion"] == "failure"
+        assert "base changed" in _checks(github)[-1]["title"]
+        assert [error for _, error in _void_stamps(client, old["id"])] == [None]
+        _publish_due(client)
+        assert len(_void_stamps(client, old["id"])) == 1, "heard, so not posted again"
+
+    def test_a_cleared_check_with_no_stamp_is_retried(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC9(a) for a retired approval: its cleared check never ran."""
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _push(github)
+        _fails_once(monkeypatch, pull_requests, "_post", RuntimeError("process died"))
+        with contextlib.suppress(RuntimeError):
+            _poll(client, utcnow())
+        assert _state(client, old["id"]) == "superseded"
+        assert _checks(github, SHA)[-1]["conclusion"] == "success"
+
+        _publish_due(client)
+
+        assert _checks(github, SHA)[-1]["conclusion"] is None
+        assert "No longer approved here" in _checks(github, SHA)[-1]["title"]
+
+    def test_no_green_check_during_merge_base_retry(
+        self, client, admin_auth, github
+    ) -> None:
+        """AC9(b): GitHub names no merge base. The void's failure is posted
+        at once; a request filed by hand during the wait, with no merge base
+        either, and approved, is not posted green; nor is anything until the
+        wait is over."""
+        github.repos[REPO].branch_heads = {MAIN: TIP}
+        _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        github.repos[REPO].branch_heads = {MAIN: NEXT_TIP}
+        _diff(github, MAIN, DOCS, "")
+        now = utcnow()
+        assert _poll(client, now) == []
+        assert _checks(github)[-1]["conclusion"] == "failure"
+
+        body = _request(client, _agent(client, admin_auth)).json()
+        evidence = client.get(f"/api/approvals/{body['id']}/evidence", headers=admin_auth)
+        assert evidence.json()["evidence"]["merge_base_sha"] == ""
+        assert _decide(client, admin_auth, body).json()["state"] == "approved"
+        assert _checks(github)[-1]["conclusion"] != "success", "no merge base, no green"
+
+        for minutes in (2, 4, 30, 58):
+            _poll(client, now + timedelta(minutes=minutes))
+            _publish_due(client)
+            assert _checks(github)[-1]["conclusion"] != "success", minutes
 
 
 class TestTheClientReadsTheBase:

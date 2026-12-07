@@ -1,7 +1,8 @@
 """The #1289 reviewer's behaviour probes of the base-void retry (TheHub #62714).
 
-Guards: each is green on the code #1289 merged and pins a behaviour it
-must keep. The probes that documented a gap are added with their fixes.
+p1, p1b, p2 and p8 are guards, green on the code #1289 merged. p4, p6 and
+p7 each documented a gap there: the retry never stops (AC8), and a void
+whose post never ran leaves the check green (AC9).
 """
 
 from __future__ import annotations
@@ -136,6 +137,65 @@ def test_p2_head_moved_superseded_is_never_reposted(client, admin_auth, github, 
     n = len(_checks(github))
     _publish_due(client)
     assert len(_checks(github)) == n
+
+
+def test_p4_permanent_post_failure_never_stops(client, admin_auth, github, monkeypatch):
+    """The retry's own errored stamp renews the selection window."""
+    old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+    _open(github, MAIN, draft=True)
+    _diff(github, MAIN, DOCS, MAIN_BASE)
+    _poll(client, utcnow())  # void, failure heard
+    assert _checks(github)[-1]["conclusion"] == "failure"
+    # make that stamp errored instead, as if unheard
+    with client.app.state.db.session() as session:
+        s = session.execute(select(ApprovalStamp).where(
+            ApprovalStamp.request_id == old["id"]).order_by(ApprovalStamp.created_at.desc())
+        ).scalars().first()
+        s.error = "GitHubError: 404"
+    calls = _fails(
+        monkeypatch, github, "create_check_run", GitHubError("cr -> 404", status=404), 10**6
+    )
+    real = utcnow
+    offset = [timedelta(0)]
+    monkeypatch.setattr(pull_requests, "utcnow", lambda: real() + offset[0])
+    for day in range(1, 61):  # one pass a day for 60 days; window is 168h+24h = 8 days
+        offset[0] = timedelta(days=day)
+        _publish_due(client)
+    print("P4 attempts over 60 days:", len(calls), "stamps:", len(_stamps(client, old["id"])))
+    assert len(calls) < 10, f"{len(calls)} attempts, {len(_stamps(client, old['id']))} stamp rows"
+
+
+def test_p6_void_with_no_stamp_is_not_retried(client, admin_auth, github, monkeypatch):
+    """merge_base_unknown void; _post dies once (crash / unexpected error) so no
+    errored stamp exists. Is the stale success corrected inside the hour?"""
+    github.repos[REPO].branch_heads = {MAIN: TIP}
+    old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+    github.repos[REPO].branch_heads = {MAIN: NEXT_TIP}
+    _diff(github, MAIN, DOCS, "")
+    _fails(monkeypatch, pull_requests, "_post", RuntimeError("process died"), 1)
+    now = utcnow()
+    assert _poll(client, now) == []
+    assert _state(client, old["id"]) == "superseded"
+    for m in (2, 4, 30, 58):
+        assert _poll(client, now + timedelta(minutes=m)) == []
+        _publish_due(client)
+    print("P6 check after 58 min:", _checks(github)[-1]["conclusion"])
+    assert _checks(github)[-1]["conclusion"] != "success", "stale green for the whole hour"
+
+
+def test_p7_draft_void_with_no_stamp(client, admin_auth, github, monkeypatch):
+    old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+    _open(github, MAIN, draft=True)
+    _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+    _fails(monkeypatch, pull_requests, "_post", RuntimeError("process died"), 1)
+    now = utcnow()
+    assert _poll(client, now) == []
+    assert _state(client, old["id"]) == "superseded"
+    for m in (2, 4, 30, 600):
+        assert _poll(client, now + timedelta(minutes=m)) == []
+        _publish_due(client)
+    print("P7 draft check after 10 h:", _checks(github)[-1]["conclusion"])
+    assert _checks(github)[-1]["conclusion"] != "success", "stale green on the draft indefinitely"
 
 
 def test_p8_a_rejection_after_a_void_is_not_reopened_at_once(
