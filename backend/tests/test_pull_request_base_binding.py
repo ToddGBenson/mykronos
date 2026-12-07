@@ -644,6 +644,95 @@ class TestTheRetryKeepsItsBounds:
         assert len(calls) == 2
 
 
+#: Where pull request #7 is pushed to after `SHA` (TheHub #62714).
+PUSHED = "e" * 40
+
+
+def _push(github, number: int = 7, sha: str = PUSHED) -> None:
+    """Pull request `number` moves to a new head, same base."""
+    for pr in github.repos[REPO].pull_requests:
+        if pr.number == number:
+            pr.head_sha = sha
+
+
+def _at_head(github, number: int, base: str = MAIN) -> None:
+    """Pull request `number`, open at `SHA` into `base`."""
+    repo = github.repos[REPO]
+    repo.pull_requests = [p for p in repo.pull_requests if p.number != number]
+    repo.pull_requests.append(
+        PullRequest(
+            number=number,
+            url=f"https://github.test/{REPO}/pull/{number}",
+            head_branch=f"feat/{number}",
+            title="Another pull request at the same commit",
+            head_sha=SHA,
+            base_branch=base,
+        )
+    )
+
+
+class TestAHeadMoveRetiresAnApproval:
+    """TheHub #62714, AC5 (the operator ruled yes): on a head move every
+    live request for an earlier head of the pull request is superseded,
+    approved ones too, with reason `head_moved`. An approval taken off a
+    commit takes its green with it, unless another approval covers that
+    commit, so no pull request opened there later reads it (#62711)."""
+
+    def test_a_head_move_supersedes_an_approved_old_head_request(
+        self, client, admin_auth, github
+    ) -> None:
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _push(github)
+        current = _request(client, _agent(client, admin_auth)).json()
+        assert current["subject_ref"] == f"{REPO}#7@{PUSHED}"
+
+        assert _poll(client, utcnow()) == []
+
+        assert _state(client, old["id"]) == "superseded"
+        assert _events(client, old["id"])[-1] == (
+            "superseded",
+            {"head_sha": PUSHED, "reason": "head_moved", "clears_check": True},
+        )
+        assert ("approval.retired", {"reason": "head_moved"}) in _audit(client, old["id"])
+        assert _state(client, current["id"]) == "pending", "the current head is not touched"
+        left = _checks(github, SHA)[-1]
+        assert left["conclusion"] is None, "the commit #7 left is no longer green"
+        assert "#7" in left["title"]
+
+    def test_a_pull_request_opened_at_a_left_head_does_not_read_its_approval(
+        self, client, admin_auth, github
+    ) -> None:
+        """#7 moves on from an approved commit; #8 is opened at that commit
+        later. #7's approval must not be the green #8 merges on."""
+        _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _push(github)
+        _poll(client, utcnow())
+
+        _at_head(github, 8)
+        _poll(client, utcnow())
+
+        assert _checks(github, SHA)[-1]["conclusion"] is None
+
+    def test_an_old_head_another_approval_covers_stays_green(
+        self, client, admin_auth, github
+    ) -> None:
+        """#7 and #8 were both approved at one commit. #7 moving on leaves
+        #8's approval, and the commit's green, as they were."""
+        _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _at_head(github, 8)
+        eight = _request(client, _agent(client, admin_auth), number=8).json()
+        assert _decide(client, admin_auth, eight).json()["state"] == "approved"
+        assert _checks(github, SHA)[-1]["conclusion"] == "success"
+        posted = len(_checks(github, SHA))
+
+        _push(github)
+        _poll(client, utcnow())
+
+        assert _state(client, eight["id"]) == "approved"
+        assert len(_checks(github, SHA)) == posted, "nothing posted over #8's approval"
+        assert _checks(github, SHA)[-1]["conclusion"] == "success"
+
+
 class TestTheClientReadsTheBase:
     def test_compare_reads_the_base_tip(self, monkeypatch) -> None:
         body = {
