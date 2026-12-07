@@ -585,6 +585,9 @@ def test_the_compute_only_check_can_fail() -> None:
         {**ok, "config": {"run": {"path": "sh", "args": ["-c", "curl 10.0.2.14:5000/v2/"]}}},
         {**ok, "config": {"run": {"path": "sh", "args": ["-c", "curl http://10.0.0.5/"]}}},
         {**ok, "config": {"run": {"path": "sh", "args": ["-c", "ping 172.16.1.1"]}}},
+        # Review of TheHub #63037 B, F1: all three RFC 1918 blocks, 192.168/16
+        # too (a synthetic address, allow-listed for this file alone).
+        {**ok, "config": {"run": {"path": "sh", "args": ["-c", "curl 192.168.255.1:8000"]}}},
         {**ok, "image": "thehub"},  # an artifact this host did not make
         # #1178's case, still refused: the remote registry is a var no remote
         # step may carry.

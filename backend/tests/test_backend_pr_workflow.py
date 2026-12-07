@@ -226,3 +226,45 @@ def test_the_allowlist_check_tests_need_only_the_standard_library() -> None:
     )
     imports = set(re.findall(r"^(?:from|import) (\w+)", script, re.MULTILINE))
     assert "pytest" not in imports and "mykronos" not in imports, imports
+
+
+# TheHub #63037: the public repository carries no home-network detail.
+
+
+def test_secret_hygiene_checks_the_tree_for_private_addresses(document: dict[str, Any]) -> None:
+    run = _secret_hygiene_run(document)
+    assert "tests/test_private_address_check.py" in run
+    assert "scripts/check_private_addresses.py" in run
+
+
+def test_secret_hygiene_checks_the_pull_requests_text_through_env(
+    document: dict[str, Any],
+) -> None:
+    """Commit messages, title and body; none of them interpolated into the
+    script, where a crafted title would be code."""
+    job = document["jobs"]["secret-hygiene"]
+    step = next(s for s in job["steps"] if "--stdin" in str(s.get("run", "")))
+    assert step["env"] == {
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "PR_TITLE": "${{ github.event.pull_request.title }}",
+        "PR_BODY": "${{ github.event.pull_request.body }}",
+    }
+    run = str(step["run"])
+    assert "${{" not in run
+    assert '"${BASE_SHA}..${HEAD_SHA}"' in run and '"$PR_TITLE"' in run and '"$PR_BODY"' in run
+
+
+def test_the_private_address_check_needs_only_the_standard_library() -> None:
+    root = WORKFLOW.parents[2]
+    for path in (
+        root / "scripts" / "check_private_addresses.py",
+        Path(__file__).parent / "test_private_address_check.py",
+    ):
+        source = path.read_text(encoding="utf-8")
+        imports = set(re.findall(r"^(?:from|import) (\w+)", source, re.MULTILINE))
+        assert "mykronos" not in imports, (path.name, imports)
+        assert imports <= {
+            "__future__", "argparse", "collections", "dataclasses", "fnmatch", "importlib",
+            "ipaddress", "pathlib", "pytest", "re", "subprocess", "sys", "tomllib", "types",
+        }, (path.name, imports)
