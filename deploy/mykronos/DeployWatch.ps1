@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
     The 15-minute watch after a fast deploy, and the switch-back on a breach
-    (TheHub #62424, FD-4 of epic 61328). Dot-sourced by deploy.ps1 -Fast.
+    (TheHub #62424, FD-4 of epic 61328). Dot-sourced by deploy.ps1 -Fast,
+    and by deploy.ps1 -Restore when it resumes (TheHub #63047).
 
 .DESCRIPTION
     WHAT THE WATCH MEASURES. After the swap has passed its health wait, its
@@ -27,6 +28,23 @@
     confirms BOTH containers: each reports the previous stamp and runs the
     image id it ran before. Anything less is a failed switch-back. No
     registry, no ratchet, no -Restore.
+
+    A CONTAINER COMPOSE ONLY CREATED (TheHub #63047, incident #37835). The
+    frontend's depends_on waits for the backend's health; when compose gives
+    up on it, compose up exits non-zero having recreated the backend and only
+    CREATED the frontend. The switch-back used to stop there, before the
+    health wait that starts a created frontend, and left the UI down. Now a
+    compose exit is not the verdict: a container left `created` on the very
+    image id it must run is started, and then both are judged as before. A
+    failure names each container with its state, health, stamp and image.
+
+    THE RESUME (TheHub #63047). When the switch-back still leaves a container
+    unstarted, `deploy.ps1 -Restore` finds the backend already on the sha the
+    failed deploy replaced and, instead of refusing, resumes: it starts the
+    containers on that sha that are not running and recreates an absent one
+    from a :latest that carries it (Get-RestoreResumePlan,
+    Invoke-RestoreResume). Anything on another sha refuses: a resume never
+    moves forward and never touches a third sha.
 
 .NOTES
     ASCII only. Windows PowerShell 5.1 and pwsh 7 both parse it.
@@ -254,9 +272,10 @@ function Wait-DeployHealthy {
         Both containers healthy within -Rounds x -IntervalSeconds (3 minutes
         by default). A frontend compose left `created` is started once
         (2026-10-22). Counted in rounds, not by the clock, so a test that
-        stubs the sleep does not spin.
+        stubs the sleep does not spin. -FrontendImage (the switch-back, TheHub
+        #63047): started only when it was created on that image id.
     #>
-    param([int]$Rounds = 18, [int]$IntervalSeconds = 10)
+    param([int]$Rounds = 18, [int]$IntervalSeconds = 10, [string]$FrontendImage = '')
     $backend = $null
     $frontend = $null
     $started = $false
@@ -267,6 +286,10 @@ function Wait-DeployHealthy {
         if ($backend -eq 'healthy' -and $frontend -eq 'healthy') { break }
         if (-not $started -and $frontend -ne 'healthy') {
             $state = "$(docker inspect -f '{{.State.Status}}' mykronos-frontend 2>$null)".Trim()
+            if ($state -eq 'created' -and $FrontendImage) {
+                $id = "$(docker inspect -f '{{.Image}}' mykronos-frontend 2>$null)".Trim()
+                if ($id -cne $FrontendImage) { $state = "created on $id" }
+            }
             if ($state -eq 'created') {
                 Write-Host '  frontend was created but never started; starting it once' -ForegroundColor Yellow
                 docker start mykronos-frontend | Out-Null
@@ -316,17 +339,78 @@ function Get-ContainerStamp {
     return $found
 }
 
+function Get-ContainerBox {
+    # [TheHub #63047] One container as the switch-back and the resume see it:
+    # whether docker knows it, its state and health, the image id it runs
+    # and the MYKRONOS_BUILD_SHA it carries. Never throws; a container docker
+    # cannot inspect is absent.
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $box = [pscustomobject]@{ Name = $Name; Exists = $false; State = 'absent'; Health = 'none'; Image = $null; Stamp = $null }
+    try {
+        $line = docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.Image}}' $Name 2>$null
+        if ($LASTEXITCODE -eq 0 -and $line) {
+            $f = "$(@($line)[0])".Trim().Split('|')
+            if ($f.Count -eq 3) {
+                $box.Exists = $true
+                $box.State = $f[0]
+                $box.Health = $f[1]
+                $box.Image = $f[2]
+            }
+        }
+    } catch {
+        Write-Verbose "box: $Name not read: $($_.Exception.Message)"
+    }
+    if ($box.Exists) { $box.Stamp = Get-ContainerStamp -Name $Name }
+    return $box
+}
+
+function Format-ContainerBox {
+    # "mykronos-frontend created (health none) on 11c9b4a4bbbb, image sha256:222222222222"
+    param([object[]]$Boxes)
+    $parts = foreach ($b in @($Boxes)) {
+        if (-not $b.Exists) { "$($b.Name) absent"; continue }
+        $stamp = $(if ($b.Stamp) { $b.Stamp.Substring(0, [Math]::Min(12, $b.Stamp.Length)) } else { 'no stamp' })
+        $image = $(if ($b.Image) { $b.Image.Substring(0, [Math]::Min(19, $b.Image.Length)) } else { 'no image' })
+        "$($b.Name) $($b.State) (health $($b.Health)) on $stamp, image $image"
+    }
+    return ($parts -join '; ')
+}
+
+function Start-CreatedContainer {
+    <#
+        [TheHub #63047] Starts, once, each container that compose left
+        `created` on exactly the image id it must run (-Want: name -> id).
+        A created container on any other image is left alone, to be named.
+        Returns the names it started.
+    #>
+    param([Parameter(Mandatory = $true)][hashtable]$Want)
+    $started = @()
+    foreach ($name in $script:DeployWatchContainers) {
+        $box = Get-ContainerBox -Name $name
+        if ($box.State -ne 'created' -or -not $Want[$name] -or $box.Image -cne $Want[$name]) { continue }
+        Write-Host "  $name was created but never started, on the image it must run; starting it" -ForegroundColor Yellow
+        docker start $name | Out-Null
+        if ($LASTEXITCODE -eq 0) { $started += $name }
+    }
+    return $started
+}
+
 function Invoke-DeploySwitchBack {
     <#
         Puts back the images that ran before the swap: re-tags their ids as
-        :latest, brings compose up, waits for health and confirms both
-        containers by stamp and by image id. Returns Ok and Detail; never
-        throws.
+        :latest, brings compose up, starts a container compose left created
+        on its previous image (TheHub #63047), waits for health and confirms
+        both containers by stamp and by image id. Returns Ok and Detail; a
+        failure after compose up names each container's state. Never throws.
+        -PreviousFrontendSha is the frontend's own stamp before the swap
+        (D2); without it the frontend is held to -PreviousSha, as before,
+        and given empty (an image with no stamp) the image id alone decides.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$BackendImage,
         [Parameter(Mandatory = $true)][string]$FrontendImage,
         [Parameter(Mandatory = $true)][string]$PreviousSha,
+        [AllowEmptyString()][AllowNull()][string]$PreviousFrontendSha,
         [Parameter(Mandatory = $true)][string]$EnvFile,
         [Parameter(Mandatory = $true)][string]$ComposeDir
     )
@@ -336,16 +420,30 @@ function Invoke-DeploySwitchBack {
             return [pscustomobject]@{ Ok = $false; Detail = "could not re-tag $($pair[0]) as $($pair[1])" }
         }
     }
+    $frontWant = $(if ($PSBoundParameters.ContainsKey('PreviousFrontendSha')) { $PreviousFrontendSha } else { $PreviousSha })
+    $composeCode = 0
     Push-Location $ComposeDir
     try {
         docker compose --env-file $EnvFile up -d
-        if ($LASTEXITCODE -ne 0) { return [pscustomobject]@{ Ok = $false; Detail = 'docker compose up failed on the switch-back' } }
+        $composeCode = $LASTEXITCODE
     } finally {
         Pop-Location
     }
-    $health = Wait-DeployHealthy
+    # [TheHub #63047] Not the verdict: compose can exit non-zero having
+    # recreated the backend and only created the frontend (incident #37835).
+    # What the containers then run is.
+    $started = @(Start-CreatedContainer -Want @{ 'mykronos-backend' = $BackendImage; 'mykronos-frontend' = $FrontendImage })
+    $notes = @()
+    if ($composeCode -ne 0) { $notes += "docker compose up exited $composeCode on the switch-back" }
+    if ($started.Count -gt 0) { $notes += "started $($started -join ', '), which compose left created" }
+    $fail = {
+        param([string]$Why)
+        $now = Format-ContainerBox -Boxes @(foreach ($n in $script:DeployWatchContainers) { Get-ContainerBox -Name $n })
+        [pscustomobject]@{ Ok = $false; Detail = ((@($Why) + $notes) -join '; ') + ". Now: $now" }
+    }
+    $health = Wait-DeployHealthy -FrontendImage $FrontendImage
     if (-not $health.Ok) {
-        return [pscustomobject]@{ Ok = $false; Detail = "the previous images did not become healthy ($($health.Detail))" }
+        return (& $fail "the previous images did not become healthy ($($health.Detail))")
     }
     # Both containers, as the way in confirms both (review B3 on #1248): a
     # backend back on the previous sha beside a frontend still on the new one
@@ -354,24 +452,166 @@ function Invoke-DeploySwitchBack {
     # swap, says it is exactly the image that ran then.
     $stamp = Get-BackendStamp
     if (-not (Test-SameCommit $stamp $PreviousSha)) {
-        return [pscustomobject]@{ Ok = $false; Detail = "the backend reports '$stamp', not $PreviousSha, after the switch-back" }
+        return (& $fail "the backend reports '$stamp', not $PreviousSha, after the switch-back")
     }
-    $frontStamp = Get-ContainerStamp -Name 'mykronos-frontend'
-    if (-not (Test-SameCommit $frontStamp $PreviousSha)) {
-        return [pscustomobject]@{ Ok = $false; Detail = ("mykronos-frontend reports '$frontStamp', not $PreviousSha, after the " +
-                "switch-back: only the backend went back") }
+    # [TheHub #63047, D2] The frontend against its OWN stamp from before the
+    # swap, not the backend's sha.
+    if ($frontWant) {
+        $frontStamp = Get-ContainerStamp -Name 'mykronos-frontend'
+        if (-not (Test-SameCommit $frontStamp $frontWant)) {
+            return (& $fail ("mykronos-frontend reports '$frontStamp', not $frontWant, after the " +
+                    "switch-back: only the backend went back"))
+        }
     }
     foreach ($pair in @(@('mykronos-backend', $BackendImage), @('mykronos-frontend', $FrontendImage))) {
         $id = $null
         try { $id = docker inspect -f '{{.Image}}' $pair[0] 2>$null } catch { $id = $null }
         $id = "$(@($id)[0])".Trim()
         if ($LASTEXITCODE -ne 0 -or -not $id) {
-            return [pscustomobject]@{ Ok = $false; Detail = "$($pair[0])'s image id could not be read after the switch-back" }
+            return (& $fail "$($pair[0])'s image id could not be read after the switch-back")
         }
         if ($id -cne $pair[1]) {
-            return [pscustomobject]@{ Ok = $false; Detail = "$($pair[0]) runs image $id, not the previous $($pair[1]), after the switch-back" }
+            return (& $fail "$($pair[0]) runs image $id, not the previous $($pair[1]), after the switch-back")
         }
     }
-    return [pscustomobject]@{ Ok = $true; Detail = ("running $stamp again on both containers, the previous image ids, " +
-            "healthy ($($health.Detail))") }
+    $done = "running $stamp again on both containers, the previous image ids, healthy ($($health.Detail))"
+    if ($notes.Count -gt 0) { $done += "; $($notes -join '; ')" }
+    return [pscustomobject]@{ Ok = $true; Detail = $done }
+}
+
+function Get-RestoreResumePlan {
+    <#
+        PURE. [TheHub #63047] Whether a -Restore may RESUME instead of
+        refusing, once the ledger has bound it to -Previous (the sha the most
+        recent deploy replaced) and the backend already runs that sha.
+          Boxes         Get-ContainerBox for each container
+          LatestStamps  name -> the MYKRONOS_BUILD_SHA its :latest carries
+                        (only an absent container needs one)
+        Every container must be absent, or on -Previous exactly (its stamp,
+        the full sha). One on -Previous that is created or exited is started;
+        an absent one is recreated from :latest, only when :latest carries
+        -Previous; one running on -Previous is left alone. Anything else (a
+        container on the failed sha or a third one, a stamp that cannot be
+        read, a state like restarting or paused, a :latest on another sha)
+        refuses: a resume never moves forward and never touches another sha.
+        All running on -Previous refuses too: there is nothing to resume.
+        Returns Ok, Start, Recreate, Reason.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Previous,
+        [Parameter(Mandatory = $true)][object[]]$Boxes,
+        [hashtable]$LatestStamps = @{}
+    )
+    $want = $Previous.ToLowerInvariant()
+    $short = $want.Substring(0, [Math]::Min(12, $want.Length))
+    $no = { param($why) [pscustomobject]@{ Ok = $false; Start = @(); Recreate = @(); Reason = $why } }
+    $start = @()
+    $recreate = @()
+    foreach ($b in $Boxes) {
+        if (-not $b.Exists) {
+            $latest = "$($LatestStamps[$b.Name])".ToLowerInvariant()
+            if ($latest -cne $want) {
+                $shown = $(if ($latest) { $latest.Substring(0, [Math]::Min(12, $latest.Length)) } else { 'no readable stamp' })
+                return (& $no "$($b.Name) is absent and $($b.Name):latest carries $shown, not ${short}: it would be recreated on another sha")
+            }
+            $recreate += $b.Name
+            continue
+        }
+        $stamp = "$($b.Stamp)".ToLowerInvariant()
+        if ($stamp -cne $want) {
+            $shown = $(if ($stamp) { $stamp.Substring(0, [Math]::Min(12, $stamp.Length)) } else { 'no readable stamp' })
+            return (& $no "$($b.Name) is $($b.State) on $shown, not ${short}: a resume never moves a container forward or to another sha")
+        }
+        switch ($b.State) {
+            'running' { }
+            'created' { $start += $b.Name }
+            'exited' { $start += $b.Name }
+            default { return (& $no "$($b.Name) is $($b.State) on ${short}: a resume starts only a created or exited container") }
+        }
+    }
+    if ($start.Count -eq 0 -and $recreate.Count -eq 0) {
+        return (& $no "every container already runs ${short}: there is nothing to restore or resume")
+    }
+    return [pscustomobject]@{ Ok = $true; Start = $start; Recreate = $recreate; Reason = $null }
+}
+
+function Get-ImageStamp {
+    # The MYKRONOS_BUILD_SHA an image carries, or $null.
+    param([Parameter(Mandatory = $true)][string]$Ref)
+    $found = $null
+    try {
+        $lines = docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $Ref 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($l in @($lines)) { if ("$l" -match '^MYKRONOS_BUILD_SHA=(.*)$') { $found = $Matches[1].Trim() } }
+        }
+    } catch {
+        $found = $null
+    }
+    return $found
+}
+
+function Read-RestoreResumePlan {
+    # [TheHub #63047] Get-RestoreResumePlan over what this host runs now.
+    param([Parameter(Mandatory = $true)][string]$Previous)
+    $boxes = @(foreach ($n in $script:DeployWatchContainers) { Get-ContainerBox -Name $n })
+    $latest = @{}
+    foreach ($b in $boxes) { if (-not $b.Exists) { $latest[$b.Name] = Get-ImageStamp -Ref "$($b.Name):latest" } }
+    $plan = Get-RestoreResumePlan -Previous $Previous -Boxes $boxes -LatestStamps $latest
+    $plan | Add-Member -NotePropertyName Boxes -NotePropertyValue $boxes
+    return $plan
+}
+
+function Invoke-RestoreResume {
+    <#
+        [TheHub #63047] The resume itself, under the deploy lock. Reads the
+        host again and re-plans (it may have moved since the check before the
+        lock); changes nothing unless the plan still holds. Starts the
+        containers the plan names, recreates an absent one with
+        `compose up -d --no-deps <service>` (and starts it if compose left it
+        created), waits for health and confirms each container runs -Previous.
+        Returns Ok, Detail, Start, Recreate. Never pulls, never re-tags.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Previous,
+        [Parameter(Mandatory = $true)][string]$EnvFile,
+        [Parameter(Mandatory = $true)][string]$ComposeDir
+    )
+    $plan = Read-RestoreResumePlan -Previous $Previous
+    $result = { param($ok, $why)
+        $now = Format-ContainerBox -Boxes @(foreach ($n in $script:DeployWatchContainers) { Get-ContainerBox -Name $n })
+        [pscustomobject]@{ Ok = $ok; Detail = "$why. Now: $now"; Start = $plan.Start; Recreate = $plan.Recreate }
+    }
+    if (-not $plan.Ok) {
+        return (& $result $false "nothing was changed: $($plan.Reason)")
+    }
+    foreach ($name in $plan.Start) {
+        Write-Host "  starting $name, on $Previous" -ForegroundColor Yellow
+        docker start $name | Out-Null
+        if ($LASTEXITCODE -ne 0) { return (& $result $false "docker start $name failed") }
+    }
+    if ($plan.Recreate.Count -gt 0) {
+        $services = @($plan.Recreate | ForEach-Object { $_ -replace '^mykronos-', '' })
+        Write-Host "  recreating $($plan.Recreate -join ', ') from :latest, on $Previous" -ForegroundColor Yellow
+        Push-Location $ComposeDir
+        try {
+            docker compose --env-file $EnvFile up -d --no-deps @services
+        } finally {
+            Pop-Location
+        }
+        foreach ($name in $plan.Recreate) {
+            $box = Get-ContainerBox -Name $name
+            if ($box.State -eq 'created' -and "$($box.Stamp)".ToLowerInvariant() -ceq $Previous.ToLowerInvariant()) {
+                $null = Start-CreatedContainer -Want @{ $name = $box.Image }
+            }
+        }
+    }
+    $health = Wait-DeployHealthy
+    $after = @(foreach ($n in $script:DeployWatchContainers) { Get-ContainerBox -Name $n })
+    foreach ($b in $after) {
+        if ($b.State -ne 'running' -or "$($b.Stamp)".ToLowerInvariant() -cne $Previous.ToLowerInvariant()) {
+            return (& $result $false "$($b.Name) is not running on $Previous after the resume")
+        }
+    }
+    if (-not $health.Ok) { return (& $result $false "the containers did not become healthy ($($health.Detail))") }
+    return (& $result $true "both containers run $Previous, healthy ($($health.Detail))")
 }
