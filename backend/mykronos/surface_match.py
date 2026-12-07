@@ -153,7 +153,7 @@ def _normalise_address(value: str) -> str:
     host, port = _split_host_port(value.lower())
     if host is None or port is None:
         raise SelectorError(
-            f"Address selector {value!r} must be host:port — e.g. 10.0.0.5:5433, "
+            f"Address selector {value!r} must be host:port — e.g. 192.0.2.5:5433, "
             "[::1]:8080, db.internal:5432, or *:22 for that port on any host."
         )
     if host != "*" and not _is_ip(host) and not _HOSTNAME.match(host):
@@ -232,7 +232,7 @@ class Match:
     selector_type: str
     selector: str
     #: Higher is more specific. A literal path beats `src/**`; an exact host
-    #: beats `*.example.net`; `10.0.0.5:5433` beats `*:5433`.
+    #: beats `*.example.net`; `192.0.2.5:5433` beats `*:5433`.
     specificity: int
 
 

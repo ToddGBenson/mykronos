@@ -49,7 +49,7 @@ param(
   [switch] $DryRun,
   [switch] $NoMerge,
   [string] $Repo = 'ToddGBenson/mykronos',
-  [string] $RepoPath = 'C:\Users\tgb_\Documents\Projects\mykronos',
+  [string] $RepoPath = "$env:USERPROFILE\Documents\Projects\mykronos",
   [string] $Api = 'http://127.0.0.1:8100',
   [string] $AdminIdentity = 'admin',
   [string] $Python = '',

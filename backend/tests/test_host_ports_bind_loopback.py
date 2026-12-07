@@ -1,15 +1,15 @@
 """The backend, MinIO's S3 API and the registry publish on loopback only (TheHub #60841).
 
 All three used to publish on 0.0.0.0/[::] and relied on one Windows firewall
-rule over 192.168.0.0/24 to keep the LAN out. They were on every interface for
+rule over 192.0.2.0/24 to keep the LAN out. They were on every interface for
 one reason: Concourse garden task containers reached them by the host's LAN
-address, 192.168.0.14, because they resolve through public DNS and cannot see
+address, 192.0.2.14, because they resolve through public DNS and cannot see
 `host.docker.internal` or a compose service name.
 
 They now dial 192.168.65.254 instead, the address Docker Desktop answers
 `host.docker.internal` with. It lands on this machine's loopback, so a
 127.0.0.1 publish answers there (measured 2026-10-18 from the worker's network
-namespace) and refuses on 192.168.0.14. The two halves only work together: a
+namespace) and refuses on 192.0.2.14. The two halves only work together: a
 loopback bind with a pipeline still on the LAN address is a dead build, which
 is what these tests stop.
 """
@@ -27,7 +27,7 @@ CONCOURSE = ROOT / "deploy" / "concourse"
 MYKRONOS_COMPOSE = ROOT / "deploy" / "mykronos" / "docker-compose.yml"
 CONCOURSE_COMPOSE = CONCOURSE / "docker-compose.yml"
 
-LAN_ADDRESS = "192.168.0.14"
+LAN_ADDRESS = "192.0.2.14"
 HOST_GATEWAY = "192.168.65.254"
 
 #: (compose file, service, container port). Each is reached by Concourse tasks.
@@ -97,7 +97,7 @@ def test_the_port_is_published_on_loopback_only(compose: Path, service: str, por
 
 @pytest.mark.parametrize("source", PIPELINE_ADDRESS_SOURCES, ids=lambda p: p.name)
 def test_no_pipeline_dials_the_lan_address(source: Path) -> None:
-    """A loopback publish refuses on 192.168.0.14, so a task dialling it fails."""
+    """A loopback publish refuses on 192.0.2.14, so a task dialling it fails."""
     text = source.read_text(encoding="utf-8")
     lan = re.escape(LAN_ADDRESS)
     # A URL, an address:port or a `*-host:` value; prose naming the address is fine.

@@ -220,7 +220,7 @@ def _uvicorn_lines(requests: list[tuple[str, str, int]], *, colours: bool) -> st
             __file__,
             0,
             '%s - "%s %s HTTP/%s" %d',
-            ("172.18.0.5:41234", method, path, "1.1", status),
+            ("172.16.0.5:41234", method, path, "1.1", status),
             None,
         )
         lines.append(formatter.format(record))
@@ -329,7 +329,7 @@ case "$1" in
     if [ "$STUB_ZAP_RC" -lt 3 ]; then echo '{"site": []}' > "$wrk/zap-api.json"; fi
     exit "$STUB_ZAP_RC" ;;
   logs)
-    printf 'INFO:     172.18.0.5:1 - "GET /api/repos HTTP/1.1" 200 OK\n' ;;
+    printf 'INFO:     172.16.0.5:1 - "GET /api/repos HTTP/1.1" 200 OK\n' ;;
 esac
 """
 

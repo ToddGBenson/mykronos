@@ -120,11 +120,11 @@ Describe 'Get-AccessLogCounts: the backend uvicorn access log' {
     It 'counts requests and 5xx, leaves out the health paths and every other line' {
         $lines = @(
             'INFO:     127.0.0.1:49348 - "GET /healthz HTTP/1.1" 200 OK'
-            'INFO:     172.18.0.3:40000 - "GET /api/healthz HTTP/1.1" 500 Internal Server Error'
-            'INFO:     172.18.0.3:40000 - "GET /api/portfolio?x=1 HTTP/1.1" 200 OK'
+            'INFO:     172.16.0.3:40000 - "GET /api/healthz HTTP/1.1" 500 Internal Server Error'
+            'INFO:     172.16.0.3:40000 - "GET /api/portfolio?x=1 HTTP/1.1" 200 OK'
             'INFO:     192.168.65.1:5000 - "POST /api/ingest/scan HTTP/1.1" 500 Internal Server Error'
             'INFO:     192.168.65.1:5000 - "POST /api/oracle/evaluate HTTP/1.1" 503 Service Unavailable'
-            'INFO:     172.18.0.3:40000 - "GET /api/findings HTTP/1.1" 404 Not Found'
+            'INFO:     172.16.0.3:40000 - "GET /api/findings HTTP/1.1" 404 Not Found'
             'ERROR:    Exception in ASGI application'
             'Traceback (most recent call last):'
         )

@@ -297,7 +297,7 @@ assets:
     selectors:
       paths: ["backend/mykronos/db/**"]
       images: ["postgres"]
-      addresses: ["10.0.0.5:5433"]
+      addresses: ["192.0.2.5:5433"]
 entry_points:
   - id: public-app
     name: Public dashboard

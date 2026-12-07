@@ -63,7 +63,7 @@ from mykronos.schemas import FindingSubmission, ScanStatus, Severity
 #: inside the bold; the verdict is the rest of the line.
 _LINE = re.compile(r"^\s*[-*]\s*\*\*(?P<label>[^*]+?):\*\*\s*(?P<value>.*?)\s*$")
 
-#: `Nmap scan report for 192.168.0.5` or `... for nas.lan (192.168.0.5)`.
+#: `Nmap scan report for 192.0.2.5` or `... for nas.lan (192.0.2.5)`.
 _NMAP_TARGET = re.compile(
     r"Nmap scan report for (?:(?P<name>\S+) \((?P<paren>[0-9A-Fa-f:.]+)\)|(?P<bare>\S+))"
 )

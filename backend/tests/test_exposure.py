@@ -191,7 +191,7 @@ class TestProbe:
         assert answers == {} and client.asked == []
         assert "127.0.0.1" in detail and "Not probed" in detail
 
-    @pytest.mark.parametrize("addresses", [("10.0.0.5",), ("192.168.1.9", "fe80::1"), ("::1",)])
+    @pytest.mark.parametrize("addresses", [("10.0.0.5",), ("10.0.1.9", "fe80::1"), ("::1",)])
     def test_private_and_link_local_count_as_local(self, fake_http, monkeypatch, addresses):
         fake_http()
         monkeypatch.setattr("mykronos.exposure.socket.getaddrinfo", _resolves_to(*addresses))

@@ -206,7 +206,7 @@ class TestTheAlertCorroboratesBeforeClaimingLoss:
     the backend container AND from the host, while GitHub Actions runs
     34683969779 and 34683887120 had uploaded at 08:43 and 08:41 that morning.
     Both carry a `github_workflow_run_id`, so both came from a GitHub-hosted
-    runner — which cannot reach 192.168.0.14, so they went through the public
+    runner — which cannot reach 192.0.2.14, so they went through the public
     URL. It was working for the callers that matter.
 
     The check is still right that the URL cannot be reached from here. It was

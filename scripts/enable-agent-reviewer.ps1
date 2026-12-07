@@ -51,7 +51,7 @@
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Api', Justification = 'Used by Invoke-Api, which reads it from script scope; the rule does not follow a script parameter into a nested function.')]
 [CmdletBinding()]
 param(
-  [string] $RepoPath = 'C:\Users\tgb_\Documents\Projects\mykronos',
+  [string] $RepoPath = "$env:USERPROFILE\Documents\Projects\mykronos",
   [string] $Api = 'http://127.0.0.1:8100',
   [ValidateRange(0.0, 1.0)] [double] $Sampling = 0.2,
   [ValidateRange(1, 90)] [int] $Days = 30,

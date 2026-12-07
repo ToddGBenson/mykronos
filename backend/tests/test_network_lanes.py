@@ -42,14 +42,14 @@ CONTEXT = ScanContext(
 
 INVENTORY = (
     '"IP","MAC","Vendor","State","SSDP"\n'
-    '"192.168.0.1","AA-BB-CC-00-00-01","router","Reachable",""\n'
-    '"192.168.0.5","AA-BB-CC-00-00-05","Synology","Reachable",""\n'
+    '"192.0.2.1","AA-BB-CC-00-00-01","router","Reachable",""\n'
+    '"192.0.2.5","AA-BB-CC-00-00-05","Synology","Reachable",""\n'
 )
 
 NAS_PROBE = (
     "===== attempt 1 of 3\n"
     "Starting Nmap 7.95 ( https://nmap.org )\n"
-    "Nmap scan report for 192.168.0.5\n"
+    "Nmap scan report for 192.0.2.5\n"
     "PORT    STATE SERVICE\n111/tcp open  rpcbind\n"
 )
 
@@ -95,8 +95,8 @@ class TestAssetLabel:
     @pytest.mark.parametrize(
         ("address", "port", "expected"),
         [
-            ("192.168.0.5", 445, "192.168.0.5:445"),
-            ("192.168.0.5", None, "192.168.0.5"),
+            ("192.0.2.5", 445, "192.0.2.5:445"),
+            ("192.0.2.5", None, "192.0.2.5"),
             ("fe80::1", 22, "[fe80::1]:22"),
             ("wifi:Guest", None, "wifi:Guest"),
             (None, 445, None),
@@ -205,9 +205,9 @@ class TestTheLanScan:
 
         found = {(f.rule_id, f.address, f.port, f.severity) for f in result.findings}
         assert found == {
-            ("nas-nfs-exports", "192.168.0.5", 2049, Severity.HIGH),
-            ("nas-smbv1", "192.168.0.5", 445, Severity.HIGH),
-            ("nas-anonymous-shares", "192.168.0.5", 445, Severity.MEDIUM),
+            ("nas-nfs-exports", "192.0.2.5", 2049, Severity.HIGH),
+            ("nas-smbv1", "192.0.2.5", 445, Severity.HIGH),
+            ("nas-anonymous-shares", "192.0.2.5", 445, Severity.MEDIUM),
         }
         assert result.scan_status is ScanStatus.SUCCESS
 
@@ -268,8 +268,8 @@ class TestTheLanScan:
         assert any("rather than a guessed IP" in w for w in result.warnings)
 
     def test_nmap_naming_the_host_reads_the_address_in_brackets(self) -> None:
-        assert network_netassess.nas_address("Nmap scan report for nas.lan (192.168.0.5)") == (
-            "192.168.0.5"
+        assert network_netassess.nas_address("Nmap scan report for nas.lan (192.0.2.5)") == (
+            "192.0.2.5"
         )
 
     def test_no_summary_is_a_failed_run(self) -> None:
@@ -396,7 +396,7 @@ class TestTheHostReachesEverySurface:
         rows = client.app.state.catalog.query(  # type: ignore[attr-defined]
             "SELECT repo_full_name, capability, rule_id, address, port FROM findings"
         )
-        assert [tuple(r) for r in rows] == [(REPO, "network", "nas-smbv1", "192.168.0.5", 445)]
+        assert [tuple(r) for r in rows] == [(REPO, "network", "nas-smbv1", "192.0.2.5", 445)]
 
     def test_the_finding_detail_names_the_host(
         self, client: TestClient, admin_auth, run_compaction
@@ -408,9 +408,9 @@ class TestTheHostReachesEverySurface:
 
         body = client.get(f"/api/dashboard/findings/{finding_id}", headers=admin_auth).json()
 
-        assert body["address"] == "192.168.0.5"
+        assert body["address"] == "192.0.2.5"
         assert body["port"] == 445
-        assert body["asset"] == "192.168.0.5:445"
+        assert body["asset"] == "192.0.2.5:445"
 
     def test_the_triage_row_names_the_host(
         self, client: TestClient, admin_auth, run_compaction
@@ -419,7 +419,7 @@ class TestTheHostReachesEverySurface:
 
         items = client.get("/api/dashboard/triage", headers=admin_auth).json()["items"]
 
-        assert [item["asset"] for item in items] == ["192.168.0.5:445"]
+        assert [item["asset"] for item in items] == ["192.0.2.5:445"]
 
     def test_the_repo_findings_tab_names_the_host(
         self, client: TestClient, admin_auth, run_compaction
@@ -433,7 +433,7 @@ class TestTheHostReachesEverySurface:
 
         assert page.status_code == 200, page.text
         [group] = page.json()["groups"]
-        assert [loc["asset"] for loc in group["locations"]] == ["192.168.0.5:445"]
+        assert [loc["asset"] for loc in group["locations"]] == ["192.0.2.5:445"]
 
     def test_an_acceptance_names_the_host(
         self, client: TestClient, admin_auth, run_compaction
@@ -464,7 +464,7 @@ class TestTheHostReachesEverySurface:
 
         assert page.status_code == 200, page.text
         [record] = page.json()["acceptances"]
-        assert [f["asset"] for f in record["findings"]] == ["192.168.0.5:445"]
+        assert [f["asset"] for f in record["findings"]] == ["192.0.2.5:445"]
 
 
 # --------------------------------------------------------------------------

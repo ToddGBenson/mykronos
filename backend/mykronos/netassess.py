@@ -2,7 +2,7 @@
 
 The scan itself does not run here and never has. It runs on Windows under the
 "personal-soc Weekly Network Scan" Scheduled Task, because an nmap sweep from a
-container reported all 256 addresses of `192.168.0.0/24` up — Docker Desktop's
+container reported all 256 addresses of `192.0.2.0/24` up — Docker Desktop's
 NAT answers every probe — while the host's ARP table had 38 entries, and
 MAC-keyed inventory needs L2 adjacency a container does not have. A scan from
 anywhere else would be confidently, quietly wrong.

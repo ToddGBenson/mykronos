@@ -693,7 +693,7 @@ jobs:
           # request made from here. The image runs uvicorn at `info` with the
           # access log on, and the demo compose file does not override that.
           # Format, from uvicorn's AccessFormatter:
-          #   INFO:     172.18.0.5:41234 - "GET /api/repos HTTP/1.1" 200 OK
+          #   INFO:     198.51.100.5:41234 - "GET /api/repos HTTP/1.1" 200 OK
           # Only `/api/` lines count: the healthcheck is `/healthz` and this
           # step's own fetch was `/openapi.json`.
           docker logs --since "$STARTED" mykronos-demo-backend-1 > "$WRK/backend.log" 2>&1 || true

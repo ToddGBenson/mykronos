@@ -147,7 +147,7 @@ def _to_naive_utc(value: datetime) -> datetime:
 def asset_label(address: Any, port: Any) -> str | None:
     """The host a network finding is about, as one string (TheHub #60813).
 
-    `192.168.0.5:445`, `192.168.0.5`, `[fe80::1]:22`, `wifi:Guest`. None for a
+    `192.0.2.5:445`, `192.0.2.5`, `[fe80::1]:22`, `wifi:Guest`. None for a
     finding with no address - everything with a file or a package - so a
     surface that shows this beside the file path shows nothing extra for
     them.

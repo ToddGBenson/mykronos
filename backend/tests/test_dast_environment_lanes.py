@@ -46,7 +46,7 @@ BRANCH = "develop"
 _RUNS = iter(range(1, 10_000))
 
 
-def _report(*routes: str, host: str = "http://192.168.0.14:8081") -> bytes:
+def _report(*routes: str, host: str = "http://192.0.2.14:8081") -> bytes:
     """A ZAP baseline report with one CSP alert on each route."""
     alert = {
         "pluginid": "10038",
@@ -113,8 +113,8 @@ class TestTheAdapter:
     def test_the_host_is_not_identity(self) -> None:
         """A port that moves must not re-key the environment's findings (#274)."""
         staging = _context("zap-staging")
-        before = zap_normalize(_report("/", host="http://192.168.0.14:8081"), staging)
-        after = zap_normalize(_report("/", host="http://192.168.0.14:8091"), staging)
+        before = zap_normalize(_report("/", host="http://192.0.2.14:8081"), staging)
+        after = zap_normalize(_report("/", host="http://192.0.2.14:8091"), staging)
         assert _id(before.findings[0]) == _id(after.findings[0])
 
     def test_plain_zap_is_unchanged(self) -> None:

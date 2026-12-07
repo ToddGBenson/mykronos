@@ -66,7 +66,7 @@ that a later reader would otherwise re-derive from scratch.
 the second of spec 15 §2's three reasons for Concourse existing does not apply
 to these three. And **a public repository must not have a self-hosted
 runner**: a fork's pull request executes the contributor's workflow, and a
-runner registered on `192.168.0.14` sits beside the registry, MinIO, TheHub's
+runner registered on `192.0.2.14` sits beside the registry, MinIO, TheHub's
 Postgres and the Vault. That is why §4 has to actually dissolve the LAN
 dependencies rather than relocate them — and it is a constraint that is
 already in force rather than one this migration introduces.
@@ -122,8 +122,8 @@ exists to keep — now load-bearing rather than tidy.
 
 Concourse's worker is inside the LAN. The pipelines therefore reach four
 things a GitHub-hosted runner cannot: a plain-HTTP registry at
-`192.168.0.14:5000`, MinIO at `192.168.0.14:9000`, a demo stack and ZAP daemon
-at `192.168.0.14:3200/8201/8290`, and — historically — `192.168.0.0/16`
+`192.0.2.14:5000`, MinIO at `192.0.2.14:9000`, a demo stack and ZAP daemon
+at `192.0.2.14:3200/8201/8290`, and — historically — `192.168.0.0/16`
 itself.
 
 The last one is already gone, and noticing that is what makes this migration
@@ -133,16 +133,16 @@ possible at all.
 |---|---|---|
 | Ingestion API | `mykronos.toddbenson.net` (Cloudflare tunnel) | Already public. Unchanged |
 | Network scan | *not in CI* — a Windows Scheduled Task runs it | Unchanged. §4.5 |
-| Container registry | `192.168.0.14:5000` | GHCR. §4.1 |
-| Demo stack + ZAP | `192.168.0.14:3200/8201/8290` | Ephemeral stack inside the job. §4.2 |
-| Build artifacts, SBOMs | MinIO `192.168.0.14:9000` | Actions artifacts + Releases. §4.3 |
-| netassess run ingest | MinIO `192.168.0.14:9000` | A backend job, not a CI job. §4.4 |
+| Container registry | `192.0.2.14:5000` | GHCR. §4.1 |
+| Demo stack + ZAP | `192.0.2.14:3200/8201/8290` | Ephemeral stack inside the job. §4.2 |
+| Build artifacts, SBOMs | MinIO `192.0.2.14:9000` | Actions artifacts + Releases. §4.3 |
+| netassess run ingest | MinIO `192.0.2.14:9000` | A backend job, not a CI job. §4.4 |
 | Deploy | human runs `deploy.ps1` on the host | Unchanged mechanism, new pull source. §4.6 |
 
 ### 4.1 The registry becomes GHCR
 
 `build`, `publish-backend`, `publish-frontend`, `containers` and `promote` all
-address `((registry))`, which resolves to `192.168.0.14:5000` — a registry with
+address `((registry))`, which resolves to `192.0.2.14:5000` — a registry with
 no TLS and no authentication, reachable only from the LAN.
 
 They move to `ghcr.io/toddgbenson/mykronos-backend` and
@@ -186,7 +186,7 @@ runner.
 ### 4.1.1 TheHub moves to GHCR too, and that retires the LAN registry
 
 **Decided 2026-08-29.** TheHub stays on Concourse (§2) and still pushes to
-`192.168.0.14:5000` — a registry with no TLS and no authentication, holding
+`192.0.2.14:5000` — a registry with no TLS and no authentication, holding
 production images. Nothing about staying on Concourse requires that: Concourse
 can reach GHCR perfectly well. Moving it is what lets the LAN registry be shut
 down rather than kept alive for one consumer.
@@ -384,7 +384,7 @@ concluding this migration is impossible.
 For `mykronos`, D-038 already answered this: the pipeline publishes an image
 and a human runs `deploy/mykronos/deploy.ps1` on the host. Nothing in CI
 deploys, so nothing in CI needs the LAN. `deploy.ps1` changes one hostname to
-pull `:latest` from GHCR instead of `192.168.0.14:5000`. *(Since D-125 there is
+pull `:latest` from GHCR instead of `192.0.2.14:5000`. *(Since D-125 there is
 no GHCR `:latest`: `deploy.ps1 -Tag <sha>` is mandatory and pulls `:${SHA}`.)*
 
 **The Actions-native gate is a GitHub Environment**, not a job that waits. A
@@ -815,7 +815,7 @@ the origin, so every public request 502'd, and had done for 22 hours.
 container reported `healthy` throughout, because its healthcheck runs inside
 itself. The dashboard served normally, because the frontend reaches the backend
 over the Docker network. And all three Concourse pipelines upload to
-`http://192.168.0.14:8100`, which was equally unreachable — so scan results
+`http://192.0.2.14:8100`, which was equally unreachable — so scan results
 from *every* CI system were being lost while every surface a person looks at
 said the system was fine.
 
@@ -892,7 +892,7 @@ unrevertible. The Concourse pipeline stays applied and running until step 8.
    things done about them. `-Registry localhost:5000` still works while both
    registries are publishing.
 
-   Still to do here: TheHub's poller pulls from `192.168.0.14:5000`, and the
+   Still to do here: TheHub's poller pulls from `192.0.2.14:5000`, and the
    `production` environment needs required reviewers configured before its
    approval gate is real — an environment with none approves itself instantly
    and looks identical in the YAML.

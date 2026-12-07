@@ -22,7 +22,7 @@ AUTHORISED = "CHG-1042: home lab, authorised by the owner 2026-08-13"
 def asset(**overrides) -> NetworkAsset:
     base = {
         "asset_id": "home-lab",
-        "cidr_ranges": ("192.168.0.0/24",),
+        "cidr_ranges": ("10.0.2.0/24",),
         "authorization_reference": AUTHORISED,
     }
     base.update(overrides)
@@ -33,7 +33,7 @@ class TestExplicitRangesOnly:
     def test_a_declared_private_range_resolves(self) -> None:
         target = resolve(asset())
 
-        assert [str(n) for n in target.networks] == ["192.168.0.0/24"]
+        assert [str(n) for n in target.networks] == ["10.0.2.0/24"]
         assert target.external == []
 
     def test_no_ranges_scans_nothing_and_is_not_an_error(self) -> None:
@@ -61,7 +61,7 @@ class TestTheExternalRangeSpeedBump:
         """So the operator can see which one they typed wrong rather than
         being told the configuration is invalid."""
         with pytest.raises(AuthorizationError, match=r"8\.8\.8\.0/24"):
-            resolve(asset(cidr_ranges=("192.168.1.0/24", "8.8.8.0/24")))
+            resolve(asset(cidr_ranges=("10.0.1.0/24", "8.8.8.0/24")))
 
     def test_acknowledgement_permits_it(self) -> None:
         target = resolve(
@@ -75,11 +75,11 @@ class TestTheExternalRangeSpeedBump:
         unauthorised range and proceeding would produce a clean report for a
         network nobody looked at, which is worse than refusing."""
         with pytest.raises(AuthorizationError):
-            resolve(asset(cidr_ranges=("192.168.1.0/24", "8.8.8.0/24")))
+            resolve(asset(cidr_ranges=("10.0.1.0/24", "8.8.8.0/24")))
 
     @pytest.mark.parametrize(
         "cidr",
-        ["10.1.0.0/16", "172.16.5.0/24", "192.168.1.0/24", "127.0.0.0/8", "fc00::/64"],
+        ["10.0.0.0/16", "172.16.5.0/24", "192.168.0.0/16", "127.0.0.0/8", "fc00::/64"],
     )
     def test_private_space_needs_no_acknowledgement(self, cidr) -> None:
         assert resolve(asset(cidr_ranges=(cidr,))).external == []
@@ -108,7 +108,7 @@ class TestAuthorizationReference:
 class TestValidation:
     def test_a_malformed_range_scans_nothing(self) -> None:
         with pytest.raises(AuthorizationError, match="not a valid CIDR"):
-            resolve(asset(cidr_ranges=("192.168.0.0/33",)))
+            resolve(asset(cidr_ranges=("192.0.2.0/33",)))
 
     def test_the_error_says_nothing_was_scanned(self) -> None:
         with pytest.raises(AuthorizationError, match="Nothing was scanned"):
@@ -125,7 +125,7 @@ class TestAudit:
 
         assert record["actor"] == "admin"
         assert record["asset_id"] == "home-lab"
-        assert record["cidr_ranges"] == ["192.168.0.0/24"]
+        assert record["cidr_ranges"] == ["10.0.2.0/24"]
         assert record["authorization_reference"] == AUTHORISED
         assert record["host_count"] == 256
 

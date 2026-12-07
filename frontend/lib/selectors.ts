@@ -22,7 +22,7 @@ export const SELECTOR_LABELS: Record<SelectorKind, string> = {
 export const SELECTOR_PLACEHOLDERS: Record<SelectorKind, string> = {
   paths: "backend/**, frontend/app/",
   images: "acme/api, postgres",
-  addresses: "10.0.0.5:5433, *:22",
+  addresses: "192.0.2.5:5433, *:22",
   hostnames: "app.example.net, *.example.net",
 };
 
