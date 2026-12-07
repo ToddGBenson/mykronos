@@ -292,6 +292,18 @@ Describe 'deploy.ps1 -Restore resumes a switch-back that left a container unstar
         $r.After.containers['mykronos-frontend'].state | Should -Be 'created'
     }
 
+    It 'N2: the -NoStart refusal says the backend carries the sha, never that it runs it (it may be created)' {
+        $r = Invoke-Restore -NoStart -Containers @{
+            'mykronos-backend'  = (Box created $script:PrevBack)
+            'mykronos-frontend' = (Box created $script:PrevFront)
+        }
+        $r.Code | Should -Not -Be 0
+        $r.Kind | Should -Be 'usage'
+        $r.Text | Should -Match 'the backend carries'
+        $r.Text | Should -Not -Match 'already runs'
+        $r.After.containers['mykronos-backend'].state | Should -Be 'created'
+    }
+
     It 'F4: a backend that is itself created is not said to be running; the resume starts both' {
         $r = Invoke-Restore -Containers @{
             'mykronos-backend'  = (Box created $script:PrevBack)
@@ -379,6 +391,21 @@ Describe 'the way back is described as it now works (TheHub #63047, D2 and D3)' 
     BeforeAll {
         $script:DeployText = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../deploy.ps1') -Raw
         $script:WatchText = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../Watch-AutoDeploy.ps1') -Raw
+        # The F1 guard: does this line dump a container's whole environment?
+        $script:DumpsEnv = {
+            param([string]$Line)
+            if ($Line -match 'docker (container |compose )?exec .*\b(env|printenv)\s*(\||$|`)') { return $true }
+            if ($Line -match '/proc/[^\s/]+/environ') { return $true }
+            if ($Line -match '(?i)\b(Get-ChildItem|gci|dir|ls)\s+(-Path\s+)?env:\s*(\||$|`)') { return $true }
+            if ($Line -match 'docker (container )?inspect\b') {
+                # Config.Env is fine only when nothing but the one name is kept.
+                if ($Line -match 'Config\.Env' -and $Line -notmatch "Select-String '\^MYKRONOS_BUILD_SHA='" -and
+                    $Line -notmatch '\$\w+\s*=') { return $true }
+                # A whole inspect: the container name straight after, no -f / --format.
+                if ($Line -match 'docker (container )?inspect\s+[\w.-]+`?[.,;)]*\s*(\||$)') { return $true }
+            }
+            return $false
+        }
     }
 
     It 'D2: the fast path keeps the frontend''s own pre-swap stamp and confirms the switch-back by it' {
@@ -399,23 +426,56 @@ Describe 'the way back is described as it now works (TheHub #63047, D2 and D3)' 
         $script:DeployText | Should -Match 'kind = "restore_resume"'
     }
 
+    It 'F1: the runbook reads the frontend sha with the filtered inspect, for every container state' {
+        $runbook = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../../docs/OPERATOR-TASKS.md') -Raw
+        $runbook | Should -Match ([regex]::Escape("docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mykronos-frontend | Select-String '^MYKRONOS_BUILD_SHA='"))
+        # The frontend image is distroless: no printenv and no shell, so docker exec cannot read it.
+        $runbook | Should -Not -Match 'docker exec mykronos-frontend'
+        # .Config.Env is the CONTAINER's config (which is why the tokens are in it), not the image's.
+        $runbook | Should -Not -Match 'image config'
+        $runbook | Should -Match "container's config"
+    }
+
     It 'F1: no runbook or deploy script prints a whole container environment' {
         $root = Join-Path $PSScriptRoot '../../..'
         $files = @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Recurse -Filter *.md) +
             @(Get-ChildItem -LiteralPath (Join-Path $root 'deploy') -Recurse -Include *.ps1, *.sh, *.md -File |
-                Where-Object { $_.FullName -notmatch '[\/]tests[\/]' })
+                Where-Object { $_.FullName -notmatch '[\\/]tests[\\/]' })
         $bad = foreach ($f in $files) {
             foreach ($line in (Get-Content -LiteralPath $f.FullName)) {
-                # A line that dumps the environment: docker exec ... env, printenv with no name,
-                # or a Config.Env inspect that nothing filters or assigns to a variable.
-                if ($line -match 'docker (compose )?exec .*\b(env|printenv)\s*(\||$|`)' -or
-                    ($line -match 'docker inspect' -and $line -match 'Config\.Env' -and
-                    $line -notmatch 'Select-String|\$\w+\s*=|\|\s*(grep|findstr)')) {
-                    "$($f.Name): $($line.Trim())"
-                }
+                if (& $script:DumpsEnv $line) { "$($f.Name): $($line.Trim())" }
             }
         }
         @($bad) | Should -BeNullOrEmpty -Because ($bad -join "`n")
+    }
+
+    It 'N1: the guard flags <Line>' -ForEach @(
+        @{ Line = 'docker inspect mykronos-frontend' }
+        @{ Line = 'docker container inspect mykronos-frontend' }
+        @{ Line = '`docker inspect mykronos-frontend`' }
+        @{ Line = 'docker inspect mykronos-frontend | ConvertFrom-Json' }
+        @{ Line = 'docker container inspect -f "{{.Config.Env}}" mykronos-frontend' }
+        @{ Line = 'docker inspect -f "{{json .Config.Env}}" mykronos-frontend | Select-String TOKEN' }
+        @{ Line = 'docker exec mykronos-frontend env' }
+        @{ Line = 'docker container exec mykronos-frontend env' }
+        @{ Line = 'docker container exec -it mykronos-backend printenv' }
+        @{ Line = 'docker compose exec frontend env' }
+        @{ Line = 'Get-ChildItem env:' }
+        @{ Line = 'gci env: | Format-Table' }
+        @{ Line = 'docker exec mykronos-backend cat /proc/1/environ' }
+    ) {
+        (& $script:DumpsEnv $Line) | Should -BeTrue
+    }
+
+    It 'N1: the guard leaves <Line> alone' -ForEach @(
+        @{ Line = "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mykronos-frontend | Select-String '^MYKRONOS_BUILD_SHA='" }
+        @{ Line = 'docker exec mykronos-backend printenv MYKRONOS_BUILD_SHA' }
+        @{ Line = "docker inspect -f '{{.State.Status}}' mykronos-frontend" }
+        @{ Line = "docker inspect mykronos-backend --format '{{range .Mounts}}{{.Source}}{{end}}'" }
+        @{ Line = 'it reads the stamp from `docker inspect mykronos-backend`, the image ENV the backend serves' }
+        @{ Line = '$raw = & docker inspect $container 2>&1' }
+    ) {
+        (& $script:DumpsEnv $Line) | Should -BeFalse
     }
 
     It 'D3: the -NoFast help no longer says the -Restore rollback simply still runs' {

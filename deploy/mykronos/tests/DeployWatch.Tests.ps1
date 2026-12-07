@@ -500,6 +500,16 @@ Describe 'Invoke-DeploySwitchBack: a container compose left created is started, 
         $r.Detail | Should -Not -Match 'again on both containers'
     }
 
+    It 'N3: a frontend image with no stamp reads (no stamp), not a blank' {
+        $script:StampOf[$script:PrevFront] = ''
+        $script:LeftCreated = @()
+        $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
+            -PreviousSha $script:Prev -PreviousFrontendSha '' -EnvFile 'x.env' -ComposeDir $TestDrive
+        $r.Ok | Should -BeTrue -Because $r.Detail
+        $r.Detail | Should -Match 'mykronos-frontend on \(no stamp\) again'
+        $r.Detail | Should -Not -Match 'on\s{2,}'
+    }
+
     It 'AC1: when the start fails, names the container and the state it was left in' {
         $script:StartFails = $true
         $r = Invoke-DeploySwitchBack -BackendImage $script:PrevBack -FrontendImage $script:PrevFront `
