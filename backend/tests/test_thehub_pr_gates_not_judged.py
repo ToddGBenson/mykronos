@@ -203,7 +203,7 @@ except urllib.error.HTTPError as e:
 """
 
 
-class Build:
+class FakeBuild:
     """The artifacts of one pr-gates build, and its task steps run in order.
 
     Each task gets a directory with its inputs and outputs linked in by name
@@ -240,14 +240,14 @@ class Build:
     def run_hook(self, hook: Any) -> None:
         """A hook's steps in order; a step that fails outside `try:` stops it."""
         for step in _hook_steps(hook):
-            if self.run(step) != 0 and "try" not in step:
+            if self.execute(step) != 0 and "try" not in step:
                 return
 
-    def run(self, step: dict[str, Any]) -> int:
+    def execute(self, step: dict[str, Any]) -> int:
         step = step.get("try", step)
         if "do" in step:
             for inner in step["do"]:
-                rc = self.run(inner)
+                rc = self.execute(inner)
                 if rc != 0:
                     return rc
             return 0
@@ -317,13 +317,13 @@ def _plan_pick(cache: Path, url: str, refs: str = REFS) -> str:
     return (work / "pick").read_text(encoding="utf-8")
 
 
-def _report(build: Build, step: dict[str, Any], sha: str) -> None:
+def _report(build: FakeBuild, step: dict[str, Any], sha: str) -> None:
     """A report-check-run step on a `pr` that holds `sha`, as a judged run has it."""
     pr = build.root / "artifacts" / f"pr-{sha[:8]}"
     (pr / ".git").mkdir(parents=True)
     (pr / ".git" / "HEAD").write_text(sha + "\n", encoding="utf-8")
     build.artifacts["pr"] = pr
-    assert build.run(step) == 0, build.log()
+    assert build.execute(step) == 0, build.log()
 
 
 def _needs_shells() -> None:
@@ -350,7 +350,7 @@ def test_with_no_linux_worker_the_head_it_would_have_judged_gets_a_not_judged_fa
     server.state.clear()
     server.posted.clear()
 
-    build = Build(tmp_path / "build", tmp_path / "caches", url)
+    build = FakeBuild(tmp_path / "build", tmp_path / "caches", url)
     build.run_hook(_probe_wrapper().get(how))
     build.run_hook(_job().get(how))
 
@@ -381,7 +381,7 @@ def test_the_not_judged_path_fetches_no_pull_request_content(tmp_path: Path, myk
     no `pr` it could hand on is made."""
     _needs_shells()
     url, server = mykronos
-    build = Build(tmp_path / "build", tmp_path / "caches", url)
+    build = FakeBuild(tmp_path / "build", tmp_path / "caches", url)
     build.run_hook(_probe_wrapper()["on_error"])
 
     assert [p for p in server.posted if p["phase"] == "end"], build.log()
@@ -397,7 +397,7 @@ def test_the_not_judged_path_fetches_no_commit_of_any_head(tmp_path: Path, mykro
     as the plan runs it, does fetch refs/pull/*, so the log would show it."""
     _needs_shells()
     url, server = mykronos
-    build = Build(tmp_path / "build", tmp_path / "caches", url)
+    build = FakeBuild(tmp_path / "build", tmp_path / "caches", url)
     build.run_hook(_probe_wrapper()["on_error"])
 
     assert [p for p in server.posted if p["phase"] == "end"], build.log()
@@ -406,9 +406,9 @@ def test_the_not_judged_path_fetches_no_commit_of_any_head(tmp_path: Path, mykro
     assert calls and all(" ls-remote " in f" {c} " for c in calls), calls
     assert not [c for c in calls if "refs/pull/" in c and " ls-remote " not in f" {c} "], calls
 
-    plan = Build(tmp_path / "plan", tmp_path / "plan-caches", url)
+    plan = FakeBuild(tmp_path / "plan", tmp_path / "plan-caches", url)
     step = next(s for s in flat(_job()["plan"]) if s.get("task") == "pick")
-    plan.run(step)
+    plan.execute(step)
     fetched = [c for c in plan.git_log.read_text(encoding="utf-8").splitlines()
                if " fetch " in f" {c} " and "refs/pull/" in c]
     assert fetched, "the control: the plan's pick fetches the heads' commits\n" + plan.log()
@@ -429,7 +429,7 @@ def test_a_head_whose_run_died_in_progress_is_judged_after_a_not_judged_report(
     assert OLDER_HEAD in (caches / "pick" / "memo" / "picked").read_text(encoding="utf-8")
     assert server.state[OLDER_HEAD]["status"] == "in_progress"
 
-    build = Build(tmp_path / "outage", caches, url)
+    build = FakeBuild(tmp_path / "outage", caches, url)
     build.run_hook(_probe_wrapper()["on_error"])
     assert server.state[OLDER_HEAD]["conclusion"] == "failure", build.log()
     assert NOT_JUDGED in server.state[OLDER_HEAD]["detail"]
@@ -447,7 +447,7 @@ def test_a_head_that_already_shows_a_result_is_left_as_it_is(tmp_path: Path, myk
         OLDER_HEAD: {"status": "completed", "conclusion": "success", "detail": None},
         OPEN_HEAD: {"status": "completed", "conclusion": "cancelled", "detail": None},
     })
-    build = Build(tmp_path / "build", tmp_path / "caches", url)
+    build = FakeBuild(tmp_path / "build", tmp_path / "caches", url)
     build.run_hook(_probe_wrapper()["on_error"])
 
     assert not [p for p in server.posted if p["phase"] == "end"], build.log()
@@ -455,7 +455,7 @@ def test_a_head_that_already_shows_a_result_is_left_as_it_is(tmp_path: Path, myk
     assert server.state[OPEN_HEAD]["conclusion"] == "cancelled"
 
     server.state[OLDER_HEAD] = {"status": "in_progress", "conclusion": None, "detail": None}
-    build = Build(tmp_path / "again", tmp_path / "caches", url)
+    build = FakeBuild(tmp_path / "again", tmp_path / "caches", url)
     build.run_hook(_probe_wrapper()["on_error"])
     assert server.state[OLDER_HEAD]["conclusion"] == "failure", build.log()
 
@@ -473,7 +473,7 @@ def test_a_later_judged_run_replaces_the_not_judged_result(
     _needs_shells()
     url, server = mykronos
     caches = tmp_path / "caches"
-    build = Build(tmp_path / "tick1", caches, url)
+    build = FakeBuild(tmp_path / "tick1", caches, url)
     build.run_hook(_probe_wrapper()["on_error"])
     build.run_hook(_job()["on_error"])
     assert server.state.get(OLDER_HEAD, {}).get("conclusion") == "failure", build.log()
@@ -481,7 +481,7 @@ def test_a_later_judged_run_replaces_the_not_judged_result(
     assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
     # The run judged it: the plan's last step on success, the job's on_failure
     # check on a real failure (an inventory drift, a gate that refused it).
-    tick2 = Build(tmp_path / "tick2", caches, url)
+    tick2 = FakeBuild(tmp_path / "tick2", caches, url)
     if verdict == "success":
         _report(tick2, _job()["plan"][-1], OLDER_HEAD)
     else:
@@ -505,7 +505,7 @@ def test_a_real_failure_is_still_a_verdict_pick_remembers(tmp_path: Path, mykron
     url, server = mykronos
     caches = tmp_path / "caches"
     assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
-    build = Build(tmp_path / "judged", caches, url)
+    build = FakeBuild(tmp_path / "judged", caches, url)
     (check,) = [s["try"] for s in _job()["on_failure"]["do"]
                 if s["try"].get("task") == "report-check-run"]
     _report(build, check, OLDER_HEAD)
