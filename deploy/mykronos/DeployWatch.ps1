@@ -478,6 +478,8 @@ function Invoke-DeploySwitchBack {
     # can legitimately differ from the backend's.
     $shortBack = "$stamp".Substring(0, [Math]::Min(12, "$stamp".Length))
     $shortFront = "$frontStamp".Substring(0, [Math]::Min(12, "$frontStamp".Length))
+    # [review N3] A frontend image with no stamp has nothing to show: say so.
+    if (-not $shortFront) { $shortFront = '(no stamp)' }
     $done = "mykronos-backend on $shortBack and mykronos-frontend on $shortFront again, the previous image ids, healthy ($($health.Detail))"
     if ($notes.Count -gt 0) { $done += "; $($notes -join '; ')" }
     return [pscustomobject]@{ Ok = $true; Detail = $done }

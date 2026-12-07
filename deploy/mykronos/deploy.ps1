@@ -1092,7 +1092,7 @@ if ($Restore) {
         # -NoStart it would write a restore line, do nothing and exit 0, which
         # reads as a restore that worked. Refused, before anything is written.
         if ($NoStart) {
-            Stop-BeforeMove -Kind "usage" -Message ("-Restore -NoStart cannot be a resume: the backend already runs $(Format-Short $target.Sha), " +
+            Stop-BeforeMove -Kind "usage" -Message ("-Restore -NoStart cannot be a resume: the backend carries $(Format-Short $target.Sha), " +
                 "so there is nothing to pull or stage, and a resume only starts containers. Run it without -NoStart, or leave the containers as they are.")
         }
         . (Join-Path $here "DeployWatch.ps1")

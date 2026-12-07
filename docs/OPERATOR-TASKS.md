@@ -680,15 +680,16 @@ it still fails. If one is still left unstarted:
    or `dead`, or when both already run the previous sha. A resume never moves
    a container forward and never touches a third sha. Read the refusal: it
    names the container, its state and the sha it is on. Then decide by hand:
-   `docker start mykronos-frontend` only after
-   `docker exec mykronos-frontend printenv MYKRONOS_BUILD_SHA`
-   shows the previous sha, or a deliberate `-Tag <sha> -AllowDowngrade`.
-   `docker exec` needs a running container; for one that is `created` or
-   `exited`, read the same single variable from its image config with
+   `docker start mykronos-frontend` only after its stamp shows the previous
+   sha, or a deliberate `-Tag <sha> -AllowDowngrade`. Read the stamp, for a
+   container in any state (running, `created` or `exited`), with
    `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mykronos-frontend | Select-String '^MYKRONOS_BUILD_SHA='`
-   (the filter keeps every other line off the screen). Never print a
-   container's whole environment: the frontend's carries the admin and gate
-   tokens.
+   in PowerShell. Do not use `docker exec` on the frontend: its image is
+   distroless, with no `printenv` and no shell. `.Config.Env` is the
+   container's config, which is why the admin and gate tokens are in it; the
+   filter keeps every other line off the screen. Never print a container's
+   whole environment, and never run `docker inspect mykronos-frontend` without
+   the filter.
 
 3. Confirm: both containers `running` and `healthy`, and
    `docker exec mykronos-backend printenv MYKRONOS_BUILD_SHA` is the previous
