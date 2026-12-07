@@ -134,17 +134,25 @@ def test_the_compose_entry_names_the_pinned_image_and_never_starts() -> None:
     assert svc["profiles"] == ["thehub-ci"], "`up` never starts it"
 
 
+def _stages() -> list[str]:
+    """The Dockerfile split at each FROM; the last is what ships (TheHub #63063)."""
+    parts = re.split(r"(?m)^(?=FROM )", _code())
+    return [p for p in parts if p.startswith("FROM ")]
+
+
 def test_the_dockerfile_bakes_develops_unit_environment() -> None:
-    text = DOCKERFILE.read_text(encoding="utf-8")
-    code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    code = _code()
+    final = _stages()[-1]
     assert re.search(rf"^ARG BASE_IMAGE={re.escape(BASE)}$", code, re.M), "a pinned default"
-    assert "FROM ${BASE_IMAGE}" in code
-    assert re.search(r'^SHELL \["/bin/bash", "-o", "pipefail", "-c"\]$', code, re.M), (
+    assert final.startswith("FROM ${BASE_IMAGE}"), "the shipped stage is the pinned base"
+    assert re.search(r'^SHELL \["/bin/bash", "-o", "pipefail", "-c"\]$', final, re.M), (
         "a pipe in a RUN fails when any stage fails")
-    for pkg in ("git", "build-essential", "postgresql", "postgresql-contrib", "nodejs"):
-        assert re.search(rf"\b{re.escape(pkg)}\b", code), f"{pkg} is not installed"
-    assert "pgvector" in code, "library_items.embedding needs pgvector"
-    assert re.search(r"pip install [^\n]*-r requirements\.txt", code)
+    # TheHub #63063: what develop's unit lane runs (62722): git, a local postgres with
+    # pgvector, node and pwsh; the toolchain and Debian's node are not in the final stage.
+    for pkg in ("git", "postgresql"):
+        assert re.search(rf"\b{re.escape(pkg)}\b", final), f"{pkg} is not installed"
+    assert "pgvector" in final, "library_items.embedding needs pgvector"
+    assert re.search(r"pip install [^\n]*-r requirements\.txt", final)
     for baked in ("requirements.sha256", "pip-freeze.txt", "pwsh-version.txt"):
         assert f"/opt/thehub-ci/{baked}" in code, f"{baked} is not baked in for the pin review"
     assert "pip freeze --all" in code
@@ -539,3 +547,57 @@ def test_an_unreachable_hub_is_said_and_still_never_fails(tmp_path: Path) -> Non
     r = _run(tmp_path, b"x==2\n", "b" * 64, "http://127.0.0.1:9")
     assert r.returncode == 0
     assert "could not report" in r.stdout.lower()
+
+
+# -- TheHub #63063: the final stage ships only what the tests run -------------------
+TOOLCHAIN = ("build-essential", "gcc", "g++", "binutils", "linux-libc-dev", "libc6-dev",
+             "dpkg-dev", "nodejs", "postgresql-contrib")
+
+
+def test_the_image_is_multi_stage() -> None:
+    assert len(_stages()) >= 2
+
+
+def test_the_final_stage_has_no_toolchain() -> None:
+    final = _stages()[-1]
+    installs = " ".join(re.findall(r"apt-get install[^&]*", final))
+    for pkg in TOOLCHAIN:
+        assert not re.search(rf"(?<![\w-]){re.escape(pkg)}(?![\w-])", installs), (
+            f"{pkg} is installed in the shipped stage")
+
+
+def _lane_node() -> tuple[str, dict[str, str]]:
+    code = _doc_text()
+    version = re.search(r"NODE_VERSION=(\d+\.\d+\.\d+)", code).group(1)  # type: ignore[union-attr]
+    shas = dict(re.findall(r"(amd64|arm64)\) NODE_ARCH=\w+; +NODE_SHA256=([0-9a-f]{64})", code))
+    return version, shas
+
+
+def _doc_text() -> str:
+    return (ROOT / "deploy" / "concourse" / "pipelines" / "thehub.yml").read_text(encoding="utf-8")
+
+
+def test_node_is_the_lanes_pinned_official_binary() -> None:
+    """pr-gates' fetch-node pins the official build by version and sha256; the
+    image carries the same one, checked before it is unpacked."""
+    version, shas = _lane_node()
+    code = _code()
+    assert f"NODE_VERSION={version}" in code
+    for arch, sha in shas.items():
+        assert sha in code, f"the {arch} sha256 of node {version}"
+    assert re.search(r"sha256sum -c -[^\n]*\n(?:.*\n)*?.*tar -x", code), "checked, then unpacked"
+    assert "nodejs.org/dist/v${NODE_VERSION}" in code
+    assert "COPY --from=node" in _stages()[-1]
+
+
+def test_pip_installs_offline_from_the_built_wheels() -> None:
+    final = _stages()[-1]
+    assert re.search(r"pip install [^\n]*--no-index[^\n]*--find-links[ =]/wheels", final)
+    assert "COPY --from=wheels /wheels /wheels" in final
+    assert any(re.search(r"pip wheel [^\n]*-c test-constraints\.txt", st) for st in _stages()[:-1])
+
+
+def test_the_smoke_test_creates_every_extension_the_migrations_need() -> None:
+    final = _stages()[-1]
+    for ext in ('"uuid-ossp"', "pgcrypto", "vector"):
+        assert f"CREATE EXTENSION {ext}" in final, ext
