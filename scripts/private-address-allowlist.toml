@@ -61,3 +61,8 @@ reason = "Synthetic private addresses for tests whose code under test must see a
 network = "172.16.0.0/16"
 paths = ["backend/tests/*", "frontend/__tests__/*", "deploy/*/tests/*"]
 reason = "The same, for the 172.16.0.0/12 block (container log lines, redaction of a private address in that block)."
+
+[[allow]]
+exact = "192.168.255.1"
+paths = ["backend/tests/test_concourse_worker_tags.py", "backend/tests/test_host_ports_bind_loopback.py"]
+reason = "One synthetic 192.168.0.0/16 address, so the tests of a rule that refuses a LAN dial cover that block too (review of TheHub #63037 B, F1/F2). No documentation range lies inside 192.168.0.0/16. Not a real network."
