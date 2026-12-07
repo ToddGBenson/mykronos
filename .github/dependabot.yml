@@ -222,3 +222,80 @@ updates:
     commit-message:
       prefix: "chore(docker)"
     labels: ["dependencies", "docker"]
+
+  # ---------------------------------------------------------------------------
+  # Hand-built and vendor image pins outside backend/ and frontend/ (#62981).
+  #
+  # Dependabot's docker updater reads `FROM` lines and nothing else in a
+  # Dockerfile. It does not read an `ARG` default, so `ARG BASE_IMAGE=...` +
+  # `FROM ${BASE_IMAGE}` is invisible to it; neither is a digest held in a
+  # pipeline YAML, an `x-mykronos-build` recipe, or a `${VAR:-default}` image
+  # in a compose file. Those pins stay covered by the other mechanisms named in
+  # the pull request that added this block, and by tests/test_dockerfile_pins.py
+  # (which fails any FROM that is not digest-pinned). What follows covers only
+  # what Dependabot can actually parse.
+  #
+  # `default-days` is the only cooldown key the docker and docker-compose
+  # ecosystems support (`semver-*-days` do not apply to them), so these carry
+  # the same 7 days as the existing docker entries.
+  # ---------------------------------------------------------------------------
+
+  # Image Dockerfiles. The glob picks up a new image directory without another
+  # edit. Directories whose only FROM is `${BASE_IMAGE}` parse to nothing and
+  # are simply not offered updates.
+  - package-ecosystem: docker
+    directories:
+      - "/deploy/images/*"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: America/Los_Angeles
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore(docker)"
+    labels: ["dependencies", "docker"]
+
+  # The ZAP pin. deploy/zap is built from one upstream digest;
+  # deploy/zap-pinned adopts one published date of that build. A bump to either
+  # alone is expected to fail tests/test_zap_image.py until the matching pin
+  # (the recipe baseline in deploy/demo/docker-compose.yml, the `zap` resource
+  # in the pipeline) is moved with it. That is the point of the test: the PR is
+  # a prompt, not a merge.
+  - package-ecosystem: docker
+    directories:
+      - "/deploy/zap"
+      - "/deploy/zap-pinned"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: America/Los_Angeles
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "chore(docker)"
+    labels: ["dependencies", "docker"]
+
+  # Compose pins. Only a service's `image:` is read. The directories listed are
+  # the ones that carry a vendor image written out in full (concourse, vault);
+  # deploy/demo and deploy/mykronos hold only locally built or interpolated
+  # references and are left out rather than listed to no effect.
+  - package-ecosystem: docker-compose
+    directories:
+      - "/deploy/concourse"
+      - "/deploy/concourse/linux-worker"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: America/Los_Angeles
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore(docker)"
+    labels: ["dependencies", "docker"]
