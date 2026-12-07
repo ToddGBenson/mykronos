@@ -125,7 +125,12 @@ def _reports_outside_try(node: Any, inside: bool = False) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("job", ["pr-gates", "post-merge"])
+# Item 4 (measured on the PC, 2026-12-07 01:57Z, last 30 builds per job, cap
+# 300 s): api-inventory's reports reached the cap in 4 of 55 (p95 301 s, max
+# 448 s), so a report timeout turned the lane red; it joins pr-gates and
+# post-merge. unit, build and containers stayed under it (p95 46/34/221 s, max
+# 58/51/238 s): left as they are, with the rule rolled out as a follow-up.
+@pytest.mark.parametrize("job", ["pr-gates", "post-merge", "api-inventory"])
 @pytest.mark.parametrize("hook", ["on_success", "on_failure", "on_error", "on_abort"])
 def test_every_hub_report_in_a_hook_is_inside_try(job: str, hook: str) -> None:
     j = _job("thehub", job)
