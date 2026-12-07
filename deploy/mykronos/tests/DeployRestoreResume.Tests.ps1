@@ -350,6 +350,14 @@ Describe 'the way back is described as it now works (TheHub #63047, D2 and D3)' 
         $script:DeployText | Should -Match 'resumes'
     }
 
+    It 'AC4: the runbook has the resume path and lists restore_resume among the rollback kinds' {
+        $runbook = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../../docs/OPERATOR-TASKS.md') -Raw
+        $runbook | Should -Match '### Switch-back left a container unstarted'
+        $runbook | Should -Match '\| `restore_resume` \|'
+        $runbook | Should -Match '-Restore -GateWaitMinutes 0'
+        $script:DeployText | Should -Match 'kind = "restore_resume"'
+    }
+
     It 'D3: the -NoFast help no longer says the -Restore rollback simply still runs' {
         $script:WatchText | Should -Not -Match 'the -Restore rollback below still runs'
         $script:WatchText | Should -Match 'restore_resume'

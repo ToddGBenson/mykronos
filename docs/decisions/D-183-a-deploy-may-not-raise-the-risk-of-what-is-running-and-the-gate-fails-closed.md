@@ -208,7 +208,12 @@ whenever a CVE is published.
    (`restore_unrecorded` if it cannot). Everything else refuses before
    anything moves (`restore_refused`): another sha, no ledger, a line that
    is not JSON, an edited or unsigned line, a deploy that recorded no
-   running sha, or no token to verify with. A restore writes no `deploying`
+   running sha, or no token to verify with. One exception (TheHub #63047):
+   when the backend already runs `previous` (a fast deploy's switch-back put
+   it there and left a container unstarted), the restore RESUMES
+   (`kind=restore_resume`): only if every container is on `previous` or
+   absent, it starts or recreates those not running and pulls nothing; any
+   other sha still refuses. A restore writes no `deploying`
    line, so it never makes the failed sha restorable, and it does not
    combine with `-Force`. The watcher's rollback runs `deploy.ps1 -Restore`
    with the running images' tag. The restore cannot raise the risk relative
