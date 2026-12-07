@@ -12,7 +12,7 @@ carries, and the carry is recorded on its chain.
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -21,7 +21,7 @@ from sqlalchemy import select
 from mykronos.approvals import pull_requests
 from mykronos.approvals.engine import canonical_digest
 from mykronos.approvals.policy import cached_policy
-from mykronos.db.models import ApprovalEvent, ApprovalRequest, AuditLogEntry
+from mykronos.db.models import ApprovalEvent, ApprovalRequest, ApprovalStamp, AuditLogEntry
 from mykronos.github.client import (
     Comparison,
     GitHubError,
@@ -515,6 +515,133 @@ class TestAVoidThatSettles:
         event, carry = _events(client, old["id"])[-1]
         assert event == "base_moved" and carry["carried"] is True
         assert (carry["previous_base_sha"], carry["base_sha"]) == (TIP, NEXT_TIP)
+
+
+def _window(client) -> timedelta:
+    """How far back `publish_due` looks: the request TTL and a day."""
+    policy = cached_policy(client.app.state.settings.approval_policy_path)
+    return timedelta(hours=policy.request_ttl_hours + 24)
+
+
+def _failing(monkeypatch, owner: Any, name: str, exc: Exception) -> list[int]:
+    """`owner.name` raises `exc` on every call; the calls are counted."""
+    calls: list[int] = []
+
+    async def down(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        raise exc
+
+    monkeypatch.setattr(owner, name, down)
+    return calls
+
+
+class TestTheRetryKeepsItsBounds:
+    """TheHub #62714 (AC7): guards for #1289's retry of an unheard void and
+    its wait on an unknown merge base. Each holds a bound no test above
+    pins, so a mutant of it would have passed them all."""
+
+    def _void_at(self, client, request_id: str) -> datetime:
+        with client.app.state.db.session() as session:
+            at: datetime = session.execute(
+                select(ApprovalEvent.created_at).where(
+                    ApprovalEvent.request_id == request_id, ApprovalEvent.event == "base_moved"
+                )
+            ).scalar_one()
+        return at
+
+    def _unheard_draft_void(self, client, admin_auth, github, monkeypatch) -> dict[str, Any]:
+        """An approval voided by a retarget to a draft; the failure post errors."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _fails_once(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 502", status=502)
+        )
+        assert _poll(client, utcnow()) == []
+        assert _state(client, old["id"]) == "superseded"
+        assert _checks(github)[-1]["conclusion"] == "success", "GitHub did not hear the void"
+        return old
+
+    def test_asked_again_the_moment_the_wait_is_up(self, client, admin_auth, github) -> None:
+        """`MERGE_BASE_RETRY` after the void the head is asked about again,
+        not a moment later."""
+        github.repos[REPO].branch_heads = {MAIN: TIP}
+        old = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        github.repos[REPO].branch_heads = {MAIN: NEXT_TIP}
+        _diff(github, MAIN, DOCS, "")
+        assert _poll(client, utcnow()) == []
+        due = self._void_at(client, old["id"]) + pull_requests.MERGE_BASE_RETRY
+
+        assert _poll(client, due - timedelta(microseconds=1)) == []
+        assert len(_poll(client, due)) == 1
+
+    def test_an_unheard_void_past_the_window_is_left(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """The retry reads errored stamps from the request window only, so a
+        pass never reads every errored stamp ever recorded."""
+        self._unheard_draft_void(client, admin_auth, github, monkeypatch)
+        later = utcnow() + _window(client) + timedelta(minutes=1)
+        monkeypatch.setattr(pull_requests, "utcnow", lambda: later)
+        posted = len(_checks(github))
+
+        _publish_due(client)
+
+        assert len(_checks(github)) == posted
+
+    def test_the_window_includes_its_first_moment(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """A void that errored exactly one window ago is still retried."""
+        old = self._unheard_draft_void(client, admin_auth, github, monkeypatch)
+        with client.app.state.db.session() as session:
+            failed_at: datetime = session.execute(
+                select(ApprovalStamp.created_at)
+                .where(ApprovalStamp.request_id == old["id"], ApprovalStamp.error.is_not(None))
+            ).scalar_one()
+        edge = failed_at + _window(client)
+        monkeypatch.setattr(pull_requests, "utcnow", lambda: edge)
+
+        _publish_due(client)
+
+        assert _checks(github)[-1]["conclusion"] == "failure"
+
+    def test_an_old_approval_voided_today_is_retried(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """Requested before the window, voided today: found through its
+        errored stamp, as a request inside the window is."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        with client.app.state.db.session() as session:
+            row = session.get(ApprovalRequest, old["id"])
+            row.created_at = row.created_at - _window(client) - timedelta(days=1)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _fails_once(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 502", status=502)
+        )
+        assert _poll(client, utcnow()) == []
+        assert _checks(github)[-1]["conclusion"] == "success"
+
+        _publish_due(client)
+
+        assert _checks(github)[-1]["conclusion"] == "failure"
+
+    def test_one_attempt_per_run(self, client, admin_auth, github, monkeypatch) -> None:
+        """A request found both inside the window and by its errored stamp is
+        posted once a run, not once for each way it was found."""
+        _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN, draft=True)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        calls = _failing(
+            monkeypatch, github, "create_check_run", GitHubError("check-runs -> 502", status=502)
+        )
+        assert _poll(client, utcnow()) == []
+        assert len(calls) == 1
+
+        _publish_due(client)
+
+        assert len(calls) == 2
 
 
 class TestTheClientReadsTheBase:
