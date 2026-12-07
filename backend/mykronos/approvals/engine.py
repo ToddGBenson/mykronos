@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, and_, exists, select
 from sqlalchemy.orm import Session
 
 from mykronos.adminauth import ActorKind, Principal
@@ -502,6 +502,11 @@ def _active_delegation(
 
 # -- Decisions ---------------------------------------------------------------
 
+#: The chain event `decide` appends when a request reaches its quorum. The
+#: request's state can move on from `approved` (`retired_after_approval`);
+#: this event stays on its chain.
+APPROVED_EVENT = "approved"
+
 
 @dataclass(frozen=True)
 class DecisionOutcome:
@@ -676,7 +681,7 @@ def decide(
             if len({d.approver for d in approvals}) >= tier.quorum:
                 request.state = "approved"
                 request.decided_at = now
-                _append_event(session, request.id, "approved", "platform", {})
+                _append_event(session, request.id, APPROVED_EVENT, "platform", {})
                 handler = on_approved or _ON_APPROVED.get(request.duty)
                 if handler is not None:
                     handler(session, request)
@@ -699,6 +704,27 @@ def decide(
             same_person=decision.same_person,
             sampled=sampled,
         )
+
+
+def retired_after_approval() -> ColumnElement[bool]:
+    """A clause on `ApprovalRequest`: approved, then retired (TheHub #63129).
+
+    A pull request's approval is retired, `superseded`, once its pull
+    request merges, closes or moves to another head, or its base changes
+    (`approvals/pull_requests.py`: `_retire`, `_void`). A request retired
+    before anyone decided it is `superseded` too, so the state cannot tell
+    the two apart. The chain can: `decide` appended `APPROVED_EVENT` to the
+    first, and nothing removes an event. A reader asking whether a request
+    was approved, not whether its approval is still live, reads
+    `state == "approved"` or this.
+    """
+    return and_(
+        ApprovalRequest.state == "superseded",
+        exists().where(
+            ApprovalEvent.request_id == ApprovalRequest.id,
+            ApprovalEvent.event == APPROVED_EVENT,
+        ),
+    )
 
 
 # -- Delegations (spec 34 §5) -------------------------------------------------
