@@ -124,6 +124,32 @@ open head, and a signed `pull_request` delivery for `opened`, `reopened` or
 `synchronize` checks that pull request's head at once. If GitHub can't list the
 open pull requests, no success is posted and the job asks again.
 
+**What the check is bound to, machine-readably** (TheHub #62418). Every
+`independent-review` summary ends with a fenced JSON block,
+`"schema": "mykronos.independent-review.binding/1"`, naming the record, its
+state, the repository, the pull request number, the head, the base ref and the
+full 40-character merge base. A tool that merges on the check reads the block
+(`read_binding`), reads the pull request and its comparison from GitHub, and
+merges only when `binding_mismatch` finds nothing: the state is `approved` and
+every field equals the live value. The Dependabot autopilot and the PO review
+queue's "ready to merge" (`github_state: base_changed`) do this. Trust the
+block only on a check posted by the platform App. A `synchronize`, `opened` or
+`reopened` delivery also holds a live request at the new head to its base, so
+a head pushed back to an approved commit after a retarget is voided at once,
+not on the next pass.
+
+**Carrying an approval to a new head.** When the pass finds a pull request
+moved from an approved head to a new one, the approval is carried only if all
+of these hold: the approval was against the live base; the new head descends
+from the approved one; the base only moved forward; nothing the base changed
+since the approved merge base touches a file the pull request changes; and the
+diff against the new merge base is the approved one, patch for patch. The new
+head then gets a request of its own, bound to the live base and merge base,
+approved on its chain with a `carried_from` event (and `carried_to` on the
+old one, audit `approval.carried`). A retarget or a moved merge base voids it
+like any other. A refused carry opens nothing: the head is asked about after
+the usual ten minutes and decided as usual.
+
 The check's summary names the requesting and approving principals. That is
 the record an audit cites, because every GitHub action reads as one shared
 account.

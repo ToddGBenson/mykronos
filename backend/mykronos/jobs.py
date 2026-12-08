@@ -2476,6 +2476,14 @@ async def _autopilot_one(
     if approved:
         request_id = approved[-1][2]
         item.request_id = request_id
+        # The approval is of one pull request, base and merge base, not only
+        # of a commit (TheHub #62418): held to what GitHub said just now.
+        unbound = approval_pull_requests.bound_mismatch(
+            db, request_id, repo=item.repo_full_name, number=pr.number, head_sha=pr.head_sha,
+            base_ref=pr.base_branch or default_branch, merge_base_sha=comparison.merge_base_sha,
+        )
+        if unbound:
+            return skip(f"approved as {request_id}, but {unbound}; a new request is needed")
         review = summary.by_name.get(approval_pull_requests.CHECK_NAME, "pending")
         if review != "success":
             item.outcome, item.reason = AWAITING_APPROVAL, (

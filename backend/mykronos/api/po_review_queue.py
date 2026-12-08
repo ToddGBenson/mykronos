@@ -75,6 +75,9 @@ MAX_PENDING = 500
 READY = "ready"
 NEW_COMMITS = "new_commits"
 UNKNOWN = "unknown"
+#: At the approved head, but the approval is of another base or merge base
+#: (TheHub #62418): the job voids it and asks again; never merge it.
+BASE_CHANGED = "base_changed"
 
 
 class PoQueueReviewOut(BaseModel):
@@ -141,7 +144,7 @@ class PoMergeRowOut(BaseModel):
     approvers: list[str]
     #: The `independent-review` check for the approval reached GitHub.
     check_posted: bool
-    #: ready | new_commits | unknown
+    #: ready | new_commits | base_changed | unknown
     github_state: str
     github_error: str | None
     #: At the approved head and the check posted: merge it.
@@ -316,7 +319,7 @@ def _item(
 
 
 async def _github_state(
-    request: Request, repo: str, number: Any, approved_head: str
+    request: Request, repo: str, number: Any, approved_head: str, request_id: str
 ) -> tuple[str | None, str | None]:
     """(state, error). state None means merged, closed or gone: not listed."""
     if not isinstance(number, int):
@@ -334,7 +337,22 @@ async def _github_state(
         return UNKNOWN, f"GitHub did not answer: {type(exc).__name__}"
     if pr is None or pr.merged or pr.state != "open":
         return None, None
-    return (READY if pr.head_sha == approved_head else NEW_COMMITS), None
+    if pr.head_sha != approved_head:
+        return NEW_COMMITS, None
+    try:
+        base = pr.base_branch or str(
+            (await github.get_repo(repo)).get("default_branch") or "main"
+        )
+        comparison = await asyncio.wait_for(
+            github.compare(repo, base, pr.head_sha), timeout=GITHUB_TIMEOUT_SECONDS
+        )
+    except Exception as exc:  # noqa: BLE001 - one pull request never stops the page
+        return UNKNOWN, f"GitHub did not compare it with its base: {type(exc).__name__}"
+    unbound = pull_requests.bound_mismatch(
+        request.app.state.db, request_id, repo=repo, number=number, head_sha=pr.head_sha,
+        base_ref=base, merge_base_sha=comparison.merge_base_sha,
+    )
+    return (BASE_CHANGED, unbound) if unbound else (READY, None)
 
 
 #: Where a pending pull request stands against the head its request names.
@@ -493,7 +511,9 @@ async def _ready_to_merge(request: Request, policy: Any) -> list[PoMergeRowOut]:
 
     async def one(c: dict[str, Any]) -> PoMergeRowOut | None:
         async with semaphore:
-            state, error = await _github_state(request, c["repo"], c["number"], c["head"])
+            state, error = await _github_state(
+                request, c["repo"], c["number"], c["head"], c["request_id"]
+            )
         if state is None:
             return None
         check = c["request_id"] in posted

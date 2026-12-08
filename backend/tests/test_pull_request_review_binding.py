@@ -1,4 +1,4 @@
-"""The independent-review approval is bound to one pull request, base and merge base (TheHub #62418).
+"""The review approval is bound to one pull request, base and merge base (TheHub #62418).
 
 GitHub keeps the `independent-review` check on a commit, so whatever reads
 it - branch protection, the Dependabot autopilot, the PO's merge list, the
@@ -67,9 +67,9 @@ def _policy(client) -> Any:
 
 
 def _pr(github, head: str, base: str, number: int = 7) -> None:
-    repo = github.repos[REPO]
-    repo.pull_requests = [p for p in repo.pull_requests if p.number != number]
-    repo.pull_requests.append(
+    fake = github.repos[REPO]
+    fake.pull_requests = [p for p in fake.pull_requests if p.number != number]
+    fake.pull_requests.append(
         PullRequest(
             number=number, url=f"https://github.test/{REPO}/pull/{number}",
             head_branch=f"feat/{number}", title="A change", head_sha=head, base_branch=base,
