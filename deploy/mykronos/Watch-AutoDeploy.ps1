@@ -48,7 +48,12 @@
         watches 15 minutes and switches back to the previous images on a
         breach; only a watch that held runs the Hub deploy recorder named in
         backend/.env. -NoFast runs deploy.ps1 without -Fast, as before;
-      - judges it afterwards with Get-AutoDeployOutcome (pure, tested):
+      - judges it afterwards with Get-AutoDeployOutcome (pure, tested),
+        reading deploy.ps1 -Fast's one `DEPLOY-RESULT {json}` line first
+        (TheHub #63054): held is success, switched_back and superseded are
+        failed with nothing to roll back, switch_back_failed is failed and
+        rolls back. Only without the line (logged "no result line"), or
+        for `error`, does health decide, as below:
           success               healthy on the new sha, exit 0
           success_with_warning  healthy on the new sha, non-zero exit: no
                                 rollback of a healthy, correct stack
@@ -391,7 +396,14 @@ try {
         try { if (Test-Path -LiteralPath $p) { $deployLines += @(Get-Content -LiteralPath $p) } } catch { Write-Verbose "unread: $p" }
     }
     $preMove = Get-PreMoveRefusal -Code $code -Lines $deployLines
-    $outcome = Get-AutoDeployOutcome -Code $code -PreMoveRefusal $preMove -HealthyOnNew (Test-StackOn $after $sha) `
+    # [TheHub #63054, N5] What deploy.ps1 -Fast says it did is read first;
+    # health decides only when it said nothing (or `error`).
+    $deployResult = Get-DeployResultLine -Lines $deployLines
+    $resultLine = $(if ($deployResult) { "$($deployResult.outcome)" } else { 'absent' })
+    if (-not $deployResult) {
+        Write-Host "no result line: deploy.ps1 printed no DEPLOY-RESULT line in $deployLog; the outcome is inferred from health." -ForegroundColor Yellow
+    }
+    $outcome = Get-AutoDeployOutcome -Code $code -PreMoveRefusal $preMove -DeployResult $deployResult -HealthyOnNew (Test-StackOn $after $sha) `
         -HealthyOnPrevious ([bool]$previous -and (Test-StackOn $after $previous)) `
         -PreviousKnown ([bool]$previousTag) -Simulate ([bool]$SimulateFailedHealth)
     $result = $outcome.Result
@@ -453,6 +465,7 @@ try {
     Write-AutoDeployJsonl -Path $jsonl -Entry @{
         event = 'deploy'; mode = $Mode; sha = $sha; previous = $previous; previous_tag = $previousTag; result = $result
         exit = $code; why = $outcome.Why; counted = $outcome.Counted; attempted = $outcome.Counted; reason = $outcome.Reason
+        result_line = $resultLine
         backend = $after.Backend; frontend = $after.Frontend; running_after = $after.Sha
         rollback = $rollback; rollback_exit = $rollbackCode; simulated_failure = [bool]$SimulateFailedHealth
         started_at = (Get-Stamp $startUtc); finished_at = (Get-Stamp $endUtc)

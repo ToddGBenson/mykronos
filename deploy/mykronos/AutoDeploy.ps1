@@ -303,6 +303,25 @@ function Get-PreMoveRefusal {
     return $null
 }
 
+function Get-DeployResultLine {
+    <#
+        PURE. [TheHub #63054, N5] What deploy.ps1 -Fast said about how it
+        ended: the JSON of its last `DEPLOY-RESULT {json}` line (outcome,
+        tag, kind, running_sha, frontend_sha, switch_back_ok), or $null when
+        there is no such line or it does not parse. The outcomes: refused,
+        staged, held, switched_back, switch_back_failed, superseded, error.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][string[]]$Lines = @())
+    $found = $null
+    foreach ($line in @($Lines)) {
+        if ($line -and $line -match '^DEPLOY-RESULT (\{.*\})\s*$') { $found = $Matches[1] }
+    }
+    if (-not $found) { return $null }
+    try { $result = $found | ConvertFrom-Json } catch { return $null }
+    if (-not $result -or -not $result.outcome) { return $null }
+    return $result
+}
+
 function Get-AutoDeployOutcome {
     <#
         PURE. What a finished deploy.ps1 run amounts to, from what the
@@ -316,6 +335,14 @@ function Get-AutoDeployOutcome {
           PreviousKnown     a rollback target was recorded
           Simulate          -SimulateFailedHealth: treat the new stack as
                             failed whatever it reports
+          DeployResult      Get-DeployResultLine's answer, or $null. Read
+                            FIRST (TheHub #63054): what deploy.ps1 says it
+                            did outranks how the stack looks afterwards. A
+                            failed switch-back can leave the new sha healthy,
+                            which health alone read as success_with_warning.
+                            Health decides only without the line, and for
+                            `error` (a throw outside the swap: nothing says
+                            what it left).
         Returns Result, Counted (does this spend the sha's one attempt),
         Rollback (should the watcher roll back), Reason (the refusal kind,
         $null for an attempt) and Why.
@@ -323,6 +350,7 @@ function Get-AutoDeployOutcome {
     param(
         [int]$Code,
         [AllowNull()][AllowEmptyString()][string]$PreMoveRefusal = $null,
+        [AllowNull()][object]$DeployResult = $null,
         [bool]$HealthyOnNew,
         [bool]$HealthyOnPrevious,
         [bool]$PreviousKnown,
@@ -343,6 +371,26 @@ function Get-AutoDeployOutcome {
         return (Format-Outcome 'not_attempted' $false $false (
                 "deploy.ps1 refused before anything moved ($PreMoveRefusal, exit $Code); production is unchanged") $PreMoveRefusal)
     }
+    $said = $(if ($DeployResult) { "$($DeployResult.outcome)" } else { '' })
+    $on = $(if ($DeployResult -and $DeployResult.running_sha) { " (production runs $($DeployResult.running_sha))" } else { '' })
+    $told = switch ($said) {
+        'held' {
+            if ($Simulate) { break }
+            if ($Code -eq 0) { @('success', $false, 'deploy.ps1 said held: the watch held on the new sha') }
+            else { @('success_with_warning', $false, "deploy.ps1 said held, then exited $Code") }
+        }
+        'switched_back' {
+            @('failed', $false, "deploy.ps1 said switched_back ($($DeployResult.kind)): it put the previous images back itself$on, so nothing is rolled back")
+        }
+        'switch_back_failed' {
+            if ($PreviousKnown) { @('failed', $true, "deploy.ps1 said switch_back_failed ($($DeployResult.kind))${on}: -Restore restores or resumes the previous sha") }
+            else { @('failed', $false, "deploy.ps1 said switch_back_failed ($($DeployResult.kind))$on and no previous sha was recorded; rollback impossible") }
+        }
+        'superseded' {
+            @('failed', $false, "deploy.ps1 said superseded: another deploy replaced the sha during its watch$on; nothing is rolled back")
+        }
+    }
+    if ($told) { return (Format-Outcome -Result $told[0] -Counted $true -Rollback $told[1] -Why $told[2]) }
     if ($HealthyOnNew -and -not $Simulate) {
         if ($Code -eq 0) { return (Format-Outcome 'success' $true $false 'healthy on the new sha') }
         # The deploy's intent was met; something after it (the briefing,

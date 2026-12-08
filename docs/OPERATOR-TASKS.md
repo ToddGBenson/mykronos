@@ -742,6 +742,40 @@ If `deploy.ps1` exits non-zero but both containers are healthy on the new
 sha (the briefing or the recorder failed after the deploy), the result is
 `success_with_warning` and nothing is rolled back.
 
+**`DEPLOY-RESULT`: how a `-Fast` run ended, in one line (TheHub #63054).**
+`deploy.ps1 -Fast` prints exactly one
+`DEPLOY-RESULT {"outcome":..,"tag":..,"kind":..,"running_sha":..,"frontend_sha":..,"switch_back_ok":..}`
+line on every exit. `running_sha` and `frontend_sha` are the two containers'
+own `MYKRONOS_BUILD_SHA` when it printed. The watcher reads it before it looks
+at health:
+
+| `outcome` | `kind` | The watcher's result |
+|---|---|---|
+| `refused` | the pre-move refusal's kind | `not_attempted` (the `DEPLOY-PRE-MOVE-REFUSAL` line says the same) |
+| `held` | none | `success` (exit 0), `success_with_warning` (a later step failed) |
+| `switched_back` | the breach (`health`, `stamp`, `digest`, `smoke`, a watch reason, `error`) | `failed`; `deploy.ps1` already put the previous images back, so nothing is rolled back |
+| `switch_back_failed` | the breach | `failed`, and the watcher runs `-Restore`, which restores or resumes the previous sha (see above) |
+| `superseded` | none | `failed`; another deploy replaced the sha during its watch, and nothing is rolled back |
+| `error` | none | a throw nothing else named; the result comes from health, as below |
+| `staged` | none | `-NoStart` only; the watcher never passes it |
+
+Without the line (a deploy without `-Fast`, or a `deploy.ps1` killed
+mid-run), the watcher logs `no result line` and the result comes from health,
+as before. Each `deploy` line in `decisions.jsonl` carries `result_line`: the
+outcome, or `absent`. To read a run by hand:
+`Select-String -Path <deploy log> -Pattern '^DEPLOY-RESULT '` must give exactly
+one line.
+
+**The swap is bound to the verdict's images (TheHub #63054).** After the
+swap's stamp checks and before the smoke, each container's `.Image` must be
+the id of the image pulled by its verdict digest (`docker image inspect -f
+'{{.Id}}' <registry>/<name>@<digest>`, not the manifest digest itself). Any
+other image, or an id that cannot be read, switches back with reason `digest`.
+A pulled image whose id cannot be read refuses before anything moves
+(`image_mismatch`). The way back (the running image ids) and the sha the deploy
+replaces are read under the deploy lock, so a deploy that shipped while this
+one waited for the gate is the one it switches back to.
+
 Before it deploys, the watcher checks that both images of the running sha
 are still on this host and in the registry (`rollback_unavailable` if not).
 `deploy.ps1` has no option to protect a sha from registry retention, so do not
