@@ -22,12 +22,13 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from mykronos import agent_work, briefing, briefing_sources, playbooks, read_coverage
 from mykronos import risk_acceptance as ra
 from mykronos.adminauth import Principal, PrincipalDep
 from mykronos.approvals import delegation_notices, reviewer
+from mykronos.approvals.engine import retired_after_approval
 from mykronos.dashboard import DashboardQueries
 from mykronos.db.models import (
     ApprovalDecision,
@@ -220,6 +221,10 @@ def _pull_request_requests(db: Any) -> list[dict[str, Any]] | None:
     Another principal's request is read too: a newer request on the same pull
     request is what answers a rejection, and any request claims a Patchwork
     draft (TheHub #60797). Expired requests are left out; they decided nothing.
+    So are those retired before anyone decided them, but not an approval
+    retired since, its pull request merged, closed or moved on: it still
+    answers the rejection before it (TheHub #63129). It is read as it is
+    stored, `superseded`.
     """
     try:
         with db.session() as session:
@@ -227,7 +232,10 @@ def _pull_request_requests(db: Any) -> list[dict[str, Any]] | None:
                 session.execute(
                     select(ApprovalRequest).where(
                         ApprovalRequest.duty == agent_work.PULL_REQUEST_DUTY,
-                        ApprovalRequest.state.in_(("pending", "approved", "rejected")),
+                        or_(
+                            ApprovalRequest.state.in_(("pending", "approved", "rejected")),
+                            retired_after_approval(),
+                        ),
                     )
                 ).scalars()
             )

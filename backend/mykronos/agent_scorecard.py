@@ -40,6 +40,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from mykronos.approvals.engine import retired_after_approval
 from mykronos.approvals.policy import ApprovalPolicy
 from mykronos.db.models import (
     AgentCredential,
@@ -150,6 +151,9 @@ class RequestRow:
     verdicts: tuple[str, ...]
     #: `repo#number@sha` for a `pull_request_merge` request.
     subject_ref: str = ""
+    #: `superseded` after it was approved: its pull request merged, closed or
+    #: moved on, or its base changed (`engine.retired_after_approval`).
+    retired_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -393,9 +397,18 @@ def _approver_metrics(
 
 def _effective_state(row: RequestRow, now: datetime) -> str:
     """The engine expires a pending request lazily, on the next decision or
-    the stamp job; one past its TTL is expired whether or not that ran."""
+    the stamp job; one past its TTL is expired whether or not that ran.
+
+    An approval retired since is approved: the platform retires an approval
+    when its pull request merges, closes or moves on, or its base changes
+    (TheHub #62714, #62675), and that is no verdict on the request (TheHub
+    #63129). Read by its state, each merge would turn an approval into a
+    request never decided. Only one retired before anyone decided it stays
+    `superseded`."""
     if row.state == "pending" and row.expires_at <= now:
         return "expired"
+    if row.state == "superseded" and row.retired_approval:
+        return "approved"
     return row.state
 
 
@@ -418,7 +431,9 @@ def _requester_metrics(
             breakdown=dict(by_state),
             note=(
                 "A pending request past its expiry is counted expired; the engine marks "
-                "it so lazily."
+                "it so lazily. An approval retired since, its pull request merged, "
+                "closed or moved on, is counted approved; `superseded` counts only "
+                "requests retired before anyone decided them."
             ),
         )
         needs_info = _ratio(
@@ -886,6 +901,14 @@ def gather(db: Any, catalog: Any, policy: ApprovalPolicy, *, now: datetime) -> G
                     )
                 ).all():
                     verdicts[str(request_id)].append(str(verdict))
+            retired = set(
+                session.execute(
+                    select(ApprovalRequest.id).where(
+                        ApprovalRequest.requester_kind == "agent",
+                        retired_after_approval(),
+                    )
+                ).scalars()
+            )
             out = []
             for r in reqs:
                 fam, inst = _prov(r.requester_provenance)
@@ -898,6 +921,7 @@ def gather(db: Any, catalog: Any, policy: ApprovalPolicy, *, now: datetime) -> G
                         expires_at=r.expires_at,
                         verdicts=tuple(verdicts.get(r.id, ())),
                         subject_ref=r.subject_ref,
+                        retired_approval=r.id in retired,
                     )
                 )
             return out

@@ -60,6 +60,7 @@ from mykronos.approvals.engine import (
     approver_purposes,
     decide,
     independence_violations,
+    retired_after_approval,
 )
 from mykronos.approvals.policy import ApprovalPolicy, Independence
 from mykronos.auth import hash_token
@@ -666,6 +667,8 @@ def shadow_report(db: Any, policy: ApprovalPolicy | None = None) -> dict[str, An
     or one that expired, has no human verdict to compare with. A `needs_info`
     shadow verdict agrees with nothing, deliberately - asking is not deciding,
     and counting it as agreement would flatter a reviewer that never commits.
+    An approval retired since, its pull request merged, closed or moved on, is
+    judged as approved (TheHub #63129); its row still shows the state stored.
 
     `counts` and `agreement` cover only tiers an agent could be delegated
     (TheHub #60760). On a human-only tier - governance - the reviewer's
@@ -700,6 +703,13 @@ def shadow_report(db: Any, policy: ApprovalPolicy | None = None) -> dict[str, An
                 .order_by(ApprovalDecision.created_at)
             ).scalars():
                 humans.setdefault(decision.request_id, []).append(decision.verdict)
+        retired = set(
+            session.execute(
+                select(ApprovalRequest.id).where(
+                    ApprovalRequest.id.in_(ids), retired_after_approval()
+                )
+            ).scalars()
+        ) if ids else set()
 
     rows: list[dict[str, Any]] = []
     counts = {"agree": 0, "disagree": 0, "undecided": 0}
@@ -710,7 +720,7 @@ def shadow_report(db: Any, policy: ApprovalPolicy | None = None) -> dict[str, An
         request = requests.get(entry.entity_id)
         state = request.state if request is not None else "unknown"
         human = humans.get(entry.entity_id, [])
-        final = _FINAL_VERDICT.get(state)
+        final = _FINAL_VERDICT.get("approved" if entry.entity_id in retired else state)
         agree = None if final is None else detail.get("verdict") == final
         outcome = "undecided" if agree is None else ("agree" if agree else "disagree")
         delegable = _delegable(policy, detail.get("duty"), detail.get("tier"))

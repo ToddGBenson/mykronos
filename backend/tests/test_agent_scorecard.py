@@ -232,6 +232,22 @@ class TestAsARequester:
             "approved": 1, "rejected": 1, "pending": 1, "expired": 1,
         }
 
+    def test_an_approval_retired_since_is_approved(self) -> None:
+        """TheHub #63129: the platform retires an approval once its pull
+        request merges; that is no verdict on the request. One retired before
+        anyone decided it decided nothing."""
+        merge = "pull_request_merge"
+        rows = [
+            _request(duty=merge, state="superseded", retired_approval=True),
+            _request(duty=merge, state="superseded", verdicts=()),
+            _request(duty=merge, state="rejected", verdicts=("reject",)),
+        ]
+        [group] = sc.compute(_gathered(requests=rows), _policy(), now=NOW).instances
+
+        rejected = _metric(group, "requester.rejected")
+        assert (rejected.value, rejected.denominator) == (1, 2)
+        assert rejected.breakdown == {"approved": 1, "superseded": 1, "rejected": 1}
+
 
 class TestDispositions:
     def test_reopened_only_when_the_reopen_undid_this_disposition(self) -> None:

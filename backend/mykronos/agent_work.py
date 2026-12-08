@@ -1306,7 +1306,8 @@ def build(
     """The queue for one principal. `None` for any input means it was not read.
 
     `pull_request_requests` is every `pull_request_merge` request in the
-    states that can still matter (pending, approved, rejected), whoever made
+    states that can still matter (pending, approved, rejected, and an
+    approval retired since as `superseded`: TheHub #63129), whoever made
     it: another principal's request is what answers this one's, or claims a
     Patchwork draft. `patchwork_prs` is Patchwork's remediation events that
     reached a pull request, in every status.
