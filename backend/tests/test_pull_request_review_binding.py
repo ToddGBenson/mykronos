@@ -349,3 +349,137 @@ class TestCarryingToANewHead:
         assert _decide(client, admin_auth, body).json()["state"] == "approved"
         assert _checks(github, NEW)[-1]["conclusion"] == "success"
         assert _binding(github, NEW)["request_id"] == opened
+
+
+# -- B1 of the #1319 review: a BLOCK is never carried over ----------------------
+
+Y = "c" * 40  # a head the pull request was at between the approved one and NEW
+
+
+def _rejected_at(client, admin_auth, github, head: str) -> str:
+    """#7 at `head`: an agent asks, a reviewer rejects (a BLOCK)."""
+    _pr(github, head, MAIN)
+    github.repos[REPO].comparisons.setdefault(
+        (MAIN, head), Comparison(files=_files(DOCS), merge_base_sha=M1)
+    )
+    body = _request(client, _agent(client, admin_auth)).json()
+    assert _decide(client, admin_auth, body, "reject").json()["state"] == "rejected"
+    assert _checks(github, head)[-1]["conclusion"] == "failure"
+    return str(body["id"])
+
+
+class TestABlockStopsTheCarry:
+    def test_a_rejected_request_at_the_new_head_stays_failed(
+        self, client, admin_auth, github
+    ) -> None:
+        """The review's sequence: approve #7 at X; the head moves to NEW, a
+        clean merge of main; a request at NEW is rejected; one pass runs."""
+        _approved(client, admin_auth, github, MAIN, M1)
+        _merged_base(github, base_touches=["backend/other.py"])
+        _rejected_at(client, admin_auth, github, NEW)
+
+        _poll(client, utcnow())
+
+        assert [s for _, s in _at(client, NEW)] == ["rejected"]
+        assert _checks(github, NEW)[-1]["conclusion"] == "failure"
+        assert "success" not in [c["conclusion"] for c in _checks(github, NEW)]
+
+    def test_a_rejection_at_an_older_head_after_the_approval_stops_it(
+        self, client, admin_auth, github
+    ) -> None:
+        """X approved, then Y pushed and rejected, then NEW (X with main
+        merged in) pushed before a pass saw Y."""
+        _approved(client, admin_auth, github, MAIN, M1)
+        _rejected_at(client, admin_auth, github, Y)
+        _merged_base(github, base_touches=["backend/other.py"])
+
+        _poll(client, utcnow())
+
+        assert _at(client, NEW) == []
+        assert [c["conclusion"] for c in _checks(github, NEW)] == []
+
+    def test_a_head_once_rejected_is_never_carried_to(self, client, admin_auth, github) -> None:
+        """NEW pushed and rejected, X force-pushed and approved, NEW pushed
+        back: the rejection is older than the approval, and still stands."""
+        _merged_base(github, base_touches=["backend/other.py"])
+        _rejected_at(client, admin_auth, github, NEW)
+        _approved(client, admin_auth, github, MAIN, M1)
+        _pr(github, NEW, MAIN)
+
+        _poll(client, utcnow())
+
+        assert [s for _, s in _at(client, NEW)] == ["rejected"]
+        assert "success" not in [c["conclusion"] for c in _checks(github, NEW)]
+
+    def test_a_block_before_the_approval_does_not_stop_it(
+        self, client, admin_auth, github
+    ) -> None:
+        """The ordinary path (a guard): BLOCK at Y, fixed at X and approved,
+        main merged in. The approval is newer than the BLOCK, so it carries."""
+        _rejected_at(client, admin_auth, github, Y)
+        _approved(client, admin_auth, github, MAIN, M1)
+        _merged_base(github, base_touches=["backend/other.py"])
+
+        _poll(client, utcnow())
+
+        assert [s for _, s in _at(client, NEW)] == ["approved"]
+        assert _checks(github, NEW)[-1]["conclusion"] == "success"
+
+
+# -- Nits of the #1319 review: the block survives the cut; the statement is true --
+
+
+def _post(client, github, summary: str, request_id: str) -> str:
+    asyncio.run(
+        pull_requests._post(
+            client.app.state.db, client.app.state.github_factory, request_id, REPO, SHA,
+            "approved", "success", "Approved", summary,
+        )
+    )
+    return str(_checks(github)[-1]["summary"])
+
+
+class TestTheBlockIsAlwaysReadable:
+    def test_a_summary_past_githubs_cut_keeps_its_binding(
+        self, client, admin_auth, github
+    ) -> None:
+        """The client keeps the first 60,000 characters of a summary: the
+        body is clipped so the block, written last, is inside them."""
+        body = _approved(client, admin_auth, github, MAIN, M1)
+
+        posted = _post(client, github, "x" * 70_000, body["id"])
+
+        assert len(posted) <= pull_requests.SUMMARY_LIMIT == 60_000
+        assert pull_requests.read_binding(posted[:60_000])["request_id"] == body["id"]
+
+    def test_a_backtick_in_the_base_name_does_not_hide_the_block(
+        self, client, admin_auth, github
+    ) -> None:
+        binding = pull_requests.binding_of(
+            "r1", {"repo": REPO, "number": 7, "head_sha": SHA, "base_branch": "rel`1",
+                   "merge_base_sha": M1}, "approved",
+        )
+
+        found = pull_requests.read_binding("body" + pull_requests.binding_block(binding))
+
+        assert found == binding
+
+
+class TestTheCarryStatement:
+    def test_a_head_whose_merge_base_did_not_move_is_not_said_to_merge_the_base(
+        self, client, admin_auth, github
+    ) -> None:
+        _approved(client, admin_auth, github, MAIN, M1)
+        _pr(github, NEW, MAIN)
+        _cmp(github, MAIN, NEW, _files(DOCS), merge_base_sha=M1)
+        _cmp(github, SHA, NEW, [], status="ahead")
+        _cmp(github, M1, SHA, _files(DOCS), merge_base_sha=M1, status="ahead")
+
+        _poll(client, utcnow())
+
+        [(carried, state)] = _at(client, NEW)
+        assert state == "approved"
+        with client.app.state.db.session() as session:
+            statement = session.get(ApprovalRequest, carried).requester_statement
+        assert "merges" not in statement and "did not move" in statement
+        assert "still pending" in statement
