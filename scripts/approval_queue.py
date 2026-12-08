@@ -14,6 +14,11 @@ choice it makes that is not I/O lives here, so a test can pin it:
   them, no number taken twice.
 - **summary**: the evidence lines the operator is shown, and a default
   rationale built from that evidence.
+- **binding**: whether the `independent-review` check's binding lets the
+  live pull request merge (TheHub #62418): the record approved, the pull
+  request number, head, base ref and full merge base, compared field by
+  field. A copy of the platform's `binding_mismatch`, so this runs without
+  the backend installed; a test keeps the two in step.
 
 CLI: `python approval_queue.py <command> <input.json>` prints JSON.
 `check-decisions <base.md> <merged.md>` takes two Markdown paths, and
@@ -245,6 +250,65 @@ def summary(request: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]
     return {"lines": lines, "default_rationale": rationale}
 
 
+# -- What the check is bound to (TheHub #62418) -------------------------------------
+
+#: The block the platform writes last in every `independent-review` summary
+#: (`mykronos.approvals.pull_requests.binding_block`).
+BINDING_SCHEMA = "mykronos.independent-review.binding/1"
+_BINDING_BLOCK = re.compile(r"```json\n(\{[^`]*\})\n```")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def read_binding(summary: str) -> dict[str, Any] | None:
+    """The binding a check's summary ends with, or None."""
+    for block in reversed(_BINDING_BLOCK.findall(summary or "")):
+        try:
+            found = json.loads(block)
+        except ValueError:
+            continue
+        if isinstance(found, dict) and found.get("schema") == BINDING_SCHEMA:
+            return found
+    return None
+
+
+def binding_refusal(
+    summary: str,
+    *,
+    request_id: str,
+    repo: str,
+    number: int,
+    head_sha: str,
+    base_ref: str,
+    merge_base_sha: str,
+) -> str | None:
+    """Why the check's binding does not let the live pull request merge, or None.
+
+    `request_id` is the record the queue approved; the rest is what GitHub
+    said just now. Anything missing refuses, and a merge base must be a full
+    sha on both sides."""
+    binding = read_binding(summary)
+    if binding is None:
+        return "the independent-review check carries no binding"
+    if binding.get("request_id") != request_id:
+        return f"the check is for record {binding.get('request_id')!r}, not {request_id!r}"
+    if binding.get("state") != "approved":
+        return f"the binding is {binding.get('state')!r}, not approved"
+    if str(binding.get("repo") or "").casefold() != repo.casefold():
+        return f"the approval is for repository {binding.get('repo')!r}, not {repo!r}"
+    if binding.get("pull_request") != number:
+        return f"the approval is for pull request #{binding.get('pull_request')}, not #{number}"
+    if binding.get("head_sha") != head_sha:
+        return f"the approval is of head {binding.get('head_sha')!r}, not {head_sha!r}"
+    if binding.get("base_ref") != base_ref:
+        return f"the approval is against base {binding.get('base_ref')!r}, not {base_ref!r}"
+    bound = str(binding.get("merge_base_sha") or "")
+    if not (_FULL_SHA.match(bound) and _FULL_SHA.match(merge_base_sha or "")):
+        return "the merge base is not a full sha on both sides"
+    if bound != merge_base_sha:
+        return f"the approval is from merge base {bound}, the pull request is now {merge_base_sha}"
+    return None
+
+
 # -- CLI ----------------------------------------------------------------------------
 
 
@@ -291,6 +355,18 @@ def main(argv: list[str]) -> int:
             )
         elif command == "summary":
             out = summary(data["request"], data["evidence"])
+        elif command == "binding":
+            out = {
+                "refusal": binding_refusal(
+                    str(data.get("summary") or ""),
+                    request_id=str(data.get("request_id") or ""),
+                    repo=str(data.get("repo") or ""),
+                    number=int(data.get("number") or 0),
+                    head_sha=str(data.get("head_sha") or ""),
+                    base_ref=str(data.get("base_ref") or ""),
+                    merge_base_sha=str(data.get("merge_base_sha") or ""),
+                )
+            }
         else:
             sys.stderr.write(f"unknown command {command!r}\n")
             return 2

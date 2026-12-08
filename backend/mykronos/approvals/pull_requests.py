@@ -752,6 +752,10 @@ BINDING_SCHEMA = "mykronos.independent-review.binding/1"
 _BINDING_BLOCK = re.compile(r"```json\n(\{[^`]*\})\n```")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}\Z")
 
+#: The most of a summary GitHub is sent: the client keeps the first 60,000
+#: characters (`create_check_run`). `_post` clips the body, not the block.
+SUMMARY_LIMIT = 60_000
+
 
 def binding_of(request_id: str, evidence: Mapping[str, Any], state: str) -> dict[str, Any]:
     """What a check posted for this request at this state is bound to."""
@@ -765,6 +769,17 @@ def binding_of(request_id: str, evidence: Mapping[str, Any], state: str) -> dict
         "base_ref": str(evidence.get("base_branch") or ""),
         "merge_base_sha": str(evidence.get("merge_base_sha") or ""),
     }
+
+
+def binding_block(binding: Mapping[str, Any]) -> str:
+    """The binding as the summary's last lines. A backtick (a branch may be
+    named with one) is written as its JSON escape, so it cannot end the fence."""
+    return (
+        "\n\n**Binding** (a merge tool compares every field with the live pull request "
+        "and refuses on any mismatch):\n\n```json\n"
+        + json.dumps(dict(binding), sort_keys=True).replace("`", "\\u0060")
+        + "\n```"
+    )
 
 
 def read_binding(summary: str) -> dict[str, Any] | None:
@@ -837,12 +852,12 @@ async def _post(
     with db.session() as session:
         request = session.get(ApprovalRequest, request_id)
         evidence = dict(request.evidence or {}) if request is not None else {}
-    summary += (
-        "\n\n**Binding** (a merge tool compares every field with the live pull request "
-        "and refuses on any mismatch):\n\n```json\n"
-        + json.dumps(binding_of(request_id, evidence, state), sort_keys=True)
-        + "\n```"
-    )
+    block = binding_block(binding_of(request_id, evidence, state))
+    if len(summary) + len(block) > SUMMARY_LIMIT:
+        # GitHub's cut would take the block, which is last: clip the body.
+        cut = "\n\n(Summary cut to fit GitHub's limit.)"
+        summary = summary[: SUMMARY_LIMIT - len(block) - len(cut)] + cut
+    summary += block
     stamp = ApprovalStamp(
         request_id=request_id,
         target=f"github_check:{repo}@{sha}",
@@ -1573,7 +1588,8 @@ async def rebind(
 # (operator decision 2026-11-14). The platform decides that from its own
 # reading of GitHub, never from anything the requester says, and only into a
 # request of the new head's own, bound to the live base: a retarget or a
-# moved merge base then voids it as it voids any other (`rebind`).
+# moved merge base then voids it as it voids any other (`rebind`). It never
+# carries over a rejection a reviewer gave since (`_blocked`).
 
 #: The chain events linking a carried approval and the one it came from.
 CARRIED_FROM = "carried_from"
@@ -1597,6 +1613,37 @@ def _newest_approved(db: Any, refs: Collection[str]) -> tuple[str, dict[str, Any
             .first()
         )
         return None if row is None else (str(row.id), dict(row.evidence or {}))
+
+
+def _blocked(session: Any, repo: str, number: int, head: str, from_id: str) -> str | None:
+    """Why a rejection stops carrying approval `from_id` to `head`, or None.
+
+    A carry repeats an approval with no reviewer acting, so it never repeats
+    one over a reviewer's later word (B1 of the #1319 review): a rejection
+    of `head` itself, however old, refuses, and so does a rejection of any
+    head of the pull request decided once `from_id` had been asked for. A
+    rejection from before then is the ordinary path (BLOCK, fix, approve)
+    and does not."""
+    since = session.execute(
+        select(ApprovalRequest.created_at).where(ApprovalRequest.id == from_id)
+    ).scalar_one_or_none()
+    here = subject_ref(repo, number, head).lower()
+    for request_id, ref, decided in session.execute(
+        select(ApprovalRequest.id, ApprovalRequest.subject_ref, ApprovalRequest.decided_at)
+        .where(
+            ApprovalRequest.duty == DUTY,
+            ApprovalRequest.state == "rejected",
+            func.lower(ApprovalRequest.subject_ref).startswith(
+                f"{repo}#{number}@".lower(), autoescape=True
+            ),
+        )
+        .order_by(ApprovalRequest.created_at)
+    ).all():
+        if str(ref).lower() == here:
+            return f"{request_id} rejected this head"
+        if since is None or decided is None or decided >= since:
+            return f"{request_id} rejected {ref} after approval {from_id} was asked for"
+    return None
 
 
 def _paths(files: list[PullRequestFile]) -> set[str]:
@@ -1668,14 +1715,28 @@ async def carry(
     (`propose`), and is approved on its chain as carried, naming the approval
     it came from and the binding it was carried to. If that request's
     reading disagrees with the one the carry was decided on (the base moved
-    in between) or its tier is not the approved one's, it stays pending for
-    an ordinary decision. A carry that is refused opens nothing, so the head
-    goes the ordinary way: asked about, reviewed, decided (B4)."""
+    in between), a rejection has come in since (`_blocked`), or its tier is
+    not the approved one's, it stays pending for an ordinary decision. A
+    carry that is refused opens nothing, so the head goes the ordinary way:
+    asked about, reviewed, decided (B4). A rejection refuses it before
+    GitHub is asked anything, and is checked again as it is approved."""
+    with db.session() as session:
+        blocked = _blocked(session, repo, pr.number, pr.head_sha, from_id)
+    if blocked is not None:
+        logger.info("Not carrying %s to %s: %s", from_id, pr.head_sha, blocked)
+        return None
     base = pr.base_branch or str((await github.get_repo(repo)).get("default_branch") or "main")
     refused, merge_base = await _carry_refusal(github, repo, base, evidence, pr.head_sha)
     if refused is not None:
         logger.info("Not carrying %s to %s: %s", from_id, pr.head_sha, refused)
         return None
+    how = (
+        f"the new head merges {base} into the approved change, and the diff against "
+        "the new merge base is the approved one"
+        if merge_base != evidence.get("merge_base_sha")
+        else f"the new head descends from the approved one, its merge base with {base} "
+        "did not move, and the diff is the approved one"
+    )
     request = await propose(
         db,
         policy,
@@ -1685,8 +1746,9 @@ async def carry(
         number=pr.number,
         statement=(
             f"Opened by the platform to carry approval {from_id} from "
-            f"{str(evidence.get('head_sha'))[:12]}: the new head merges {base} into the "
-            "approved change and the diff against the new merge base is the approved one."
+            f"{str(evidence.get('head_sha'))[:12]}: when it was opened, {how}. If it is "
+            "still pending, the carry did not hold (the base moved meanwhile, a rejection "
+            "came in, or the tier differs) and it needs an ordinary decision."
         ),
     )
     snap = dict(request.evidence or {})
@@ -1699,6 +1761,7 @@ async def carry(
             and snap.get("base_branch") == base
             and snap.get("merge_base_sha") == merge_base
             and snap.get("change_class") == evidence.get("change_class")
+            and _blocked(session, repo, pr.number, pr.head_sha, from_id) is None
         ):
             row.state = "approved"
             row.decided_at = utcnow()

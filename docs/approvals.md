@@ -132,8 +132,14 @@ full 40-character merge base. A tool that merges on the check reads the block
 (`read_binding`), reads the pull request and its comparison from GitHub, and
 merges only when `binding_mismatch` finds nothing: the state is `approved` and
 every field equals the live value. The Dependabot autopilot and the PO review
-queue's "ready to merge" (`github_state: base_changed`) do this. Trust the
-block only on a check posted by the platform App. A `synchronize`, `opened` or
+queue's "ready to merge" (`github_state: base_changed`) compare the record;
+`scripts/approval-queue.ps1` reads the block and also requires it to name the
+record it approved. Trust the block only on a check posted by the platform
+App. The block is written last and the body before it is clipped so the
+whole summary stays inside the client's 60,000-character cut; a summary
+without a readable block refuses, never passes. Checks posted before this
+change carry no block, so a tool reading the block refuses them until the
+head is approved again. A `synchronize`, `opened` or
 `reopened` delivery also holds a live request at the new head to its base, so
 a head pushed back to an approved commit after a retarget is voided at once,
 not on the next pass.
@@ -143,7 +149,10 @@ moved from an approved head to a new one, the approval is carried only if all
 of these hold: the approval was against the live base; the new head descends
 from the approved one; the base only moved forward; nothing the base changed
 since the approved merge base touches a file the pull request changes; and the
-diff against the new merge base is the approved one, patch for patch. The new
+diff against the new merge base is the approved one, patch for patch. It
+never carries over a rejection: a rejected request at the new head, however
+old, or a rejection of any head of the pull request decided once the carried
+approval had been asked for, refuses it (B1 of the #1319 review). The new
 head then gets a request of its own, bound to the live base and merge base,
 approved on its chain with a `carried_from` event (and `carried_to` on the
 old one, audit `approval.carried`). A retarget or a moved merge base voids it
@@ -332,9 +341,13 @@ It works in rounds. Each round:
    PR, with a default rationale built from the evidence that you accept with
    Enter or replace.
 4. **Merges** each approved PR in order once `independent-review` is green on
-   its head (`gh pr merge --squash --match-head-commit`), and fast-forwards
-   local `main`. A PR that the previous merge made conflict goes to the next
-   round.
+   its head and the check's binding block names the record the queue approved
+   and the PR's live number, head, base and merge base (TheHub #62418;
+   `approval_queue.py binding`, which a test keeps in step with the platform's
+   `binding_mismatch`). Then `gh pr merge --squash --match-head-commit`, and it
+   fast-forwards local `main`. A missing block or any difference skips the PR
+   with the reason. A PR that the previous merge made conflict goes to the
+   next round.
 
 A failure skips that PR, with the engine's own message, and the queue carries
 on: a conflict outside the decision log, a wrong union result, a red check, or
