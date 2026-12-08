@@ -178,7 +178,9 @@ class TestTheScriptRefusesBeforeItMerges:
 def test_the_merge_step_compares_the_binding_between_the_wait_and_the_merge() -> None:
     script = SCRIPT.read_text(encoding="utf-8")
     wait = script.index("$c = Wait-IndependentReview $sha")
-    compare = script.index("$why = Get-MergeRefusal -Pr $p -Sha $sha -RequestId ($reqs[$n].id)", wait)
+    compare = script.index(
+        "$why = Get-MergeRefusal -Pr $p -Sha $sha -RequestId ($reqs[$n].id)", wait
+    )
     refuse = script.index("if ($why) { Drop $n", compare)
     merge = script.index("gh pr merge $n", refuse)
 
