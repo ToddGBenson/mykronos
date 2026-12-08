@@ -134,17 +134,32 @@ def test_the_compose_entry_names_the_pinned_image_and_never_starts() -> None:
     assert svc["profiles"] == ["thehub-ci"], "`up` never starts it"
 
 
+def _run_holding(marker: str) -> str:
+    """The one RUN instruction (with its continuation lines) that contains `marker`."""
+    runs = re.findall(r"(?m)^RUN (?:.*\\\n)*.*$", _code())
+    (run,) = [r for r in runs if marker in r]
+    return run
+
+
+def _stages() -> list[str]:
+    """The Dockerfile split at each FROM; the last is what ships (TheHub #63063)."""
+    parts = re.split(r"(?m)^(?=FROM )", _code())
+    return [p for p in parts if p.startswith("FROM ")]
+
+
 def test_the_dockerfile_bakes_develops_unit_environment() -> None:
-    text = DOCKERFILE.read_text(encoding="utf-8")
-    code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    code = _code()
+    final = _stages()[-1]
     assert re.search(rf"^ARG BASE_IMAGE={re.escape(BASE)}$", code, re.M), "a pinned default"
-    assert "FROM ${BASE_IMAGE}" in code
-    assert re.search(r'^SHELL \["/bin/bash", "-o", "pipefail", "-c"\]$', code, re.M), (
+    assert final.startswith("FROM ${BASE_IMAGE}"), "the shipped stage is the pinned base"
+    assert re.search(r'^SHELL \["/bin/bash", "-o", "pipefail", "-c"\]$', final, re.M), (
         "a pipe in a RUN fails when any stage fails")
-    for pkg in ("git", "build-essential", "postgresql", "postgresql-contrib", "nodejs"):
-        assert re.search(rf"\b{re.escape(pkg)}\b", code), f"{pkg} is not installed"
-    assert "pgvector" in code, "library_items.embedding needs pgvector"
-    assert re.search(r"pip install [^\n]*-r requirements\.txt", code)
+    # TheHub #63063: what develop's unit lane runs (62722): git, a local postgres with
+    # pgvector, node and pwsh; the toolchain and Debian's node are not in the final stage.
+    for pkg in ("git", "postgresql"):
+        assert re.search(rf"\b{re.escape(pkg)}\b", final), f"{pkg} is not installed"
+    assert "pgvector" in final, "library_items.embedding needs pgvector"
+    assert re.search(r"pip install [^\n]*-r requirements\.txt", final)
     for baked in ("requirements.sha256", "pip-freeze.txt", "pwsh-version.txt"):
         assert f"/opt/thehub-ci/{baked}" in code, f"{baked} is not baked in for the pin review"
     assert "pip freeze --all" in code
@@ -167,8 +182,10 @@ def test_the_image_carries_the_lanes_pwsh_by_its_version_and_hash() -> None:
     assert f"PWSH_VERSION={version}" in code
     for arch, digest in hashes.items():
         assert re.search(rf"PWSH_ARCH={arch};\s+PWSH_SHA256={digest}", code), arch
-    check = code.index("sha256sum -c")
-    assert check < code.index("tar -xzf"), "the tarball is verified before it is unpacked"
+    # TheHub #63063 review (nit 1): this RUN's own check, not another stage's.
+    run = _run_holding("PWSH_VERSION=")
+    assert "sha256sum -c" in run, "pwsh's own RUN verifies its tarball"
+    assert run.index("sha256sum -c") < run.index("tar -xzf"), "verified before it is unpacked"
     assert "libicu" in code, ".NET's globalization"
     assert "$PSVersionTable.PSVersion" in code, "the version is asserted, not assumed"
 
@@ -176,16 +193,19 @@ def test_the_image_carries_the_lanes_pwsh_by_its_version_and_hash() -> None:
 def test_the_dockerfile_refuses_a_requirements_file_with_carriage_returns(tmp_path: Path) -> None:
     """A Windows checkout (core.autocrlf) turns requirements.txt CRLF, and its
     sha256 is then not develop's: the image would read as stale forever."""
-    (guard,) = [ln.strip().rstrip("\\").strip() for ln in _code().splitlines()
-                if "$'\\r'" in ln and "requirements.txt" in ln]
-    guard = guard.removeprefix("RUN ").removeprefix("&& ")
-    (tmp_path / "requirements.txt").write_bytes(b"a==1\r\nb==2\r\n")
-    bad = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path,
-                         capture_output=True, text=True)
-    assert bad.returncode != 0 and "CR" in bad.stderr + bad.stdout
-    (tmp_path / "requirements.txt").write_bytes(b"a==1\nb==2\n")
-    good = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path)
-    assert good.returncode == 0
+    # TheHub #63063: each stage that reads requirements.txt (wheels and final) guards it.
+    guards = [ln.strip().rstrip("\\").strip() for ln in _code().splitlines()
+              if "$'\\r'" in ln and "requirements.txt" in ln]
+    assert len(guards) == 2, guards
+    for guard in guards:
+        guard = guard.removeprefix("RUN ").removeprefix("&& ")
+        (tmp_path / "requirements.txt").write_bytes(b"a==1\r\nb==2\r\n")
+        bad = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path,
+                             capture_output=True, text=True)
+        assert bad.returncode != 0 and "CR" in bad.stderr + bad.stdout
+        (tmp_path / "requirements.txt").write_bytes(b"a==1\nb==2\n")
+        good = subprocess.run(["bash", "-o", "pipefail", "-c", guard], cwd=tmp_path)
+        assert good.returncode == 0
 
 
 CONSTRAINTS = DOCKERFILE.parent / "test-constraints.txt"
@@ -197,11 +217,20 @@ def test_every_pip_install_takes_the_constraints_file() -> None:
     digest; the test runner's own stack is exact, from test-constraints.txt."""
     code = " ".join(ln for ln in DOCKERFILE.read_text(encoding="utf-8").splitlines()
                     if not ln.lstrip().startswith("#"))
+    # TheHub #63063: the wheels stage builds under the constraints; the final
+    # stage installs those wheels offline, under the same constraints.
     installs = re.findall(r"pip3? install ([^&]*)", code)
     assert installs, "the image installs TheHub's requirements"
     for args in installs:
         words = [w for w in args.split() if w != "\\"]
-        assert words == ["--no-cache-dir", "-c", "test-constraints.txt", "-r", "requirements.txt"]
+        assert words == ["--no-cache-dir", "--no-index", "--find-links", "/wheels",
+                         "-c", "test-constraints.txt", "-r", "requirements.txt"]
+    builds = re.findall(r"pip3? wheel ([^&\n]*)", _code())
+    assert builds, "the wheels stage builds TheHub's requirements"
+    for args in builds:
+        words = [w for w in args.split() if w != "\\"]
+        assert words == ["--no-cache-dir", "-c", "test-constraints.txt", "-r", "requirements.txt",
+                         "-w", "/wheels"]
     pins = [ln.strip() for ln in CONSTRAINTS.read_text(encoding="utf-8").splitlines()
             if ln.strip() and not ln.lstrip().startswith("#")]
     assert all(re.fullmatch(r"[A-Za-z0-9_.-]+==[0-9][0-9A-Za-z.+-]*", p) for p in pins), pins
@@ -539,3 +568,62 @@ def test_an_unreachable_hub_is_said_and_still_never_fails(tmp_path: Path) -> Non
     r = _run(tmp_path, b"x==2\n", "b" * 64, "http://127.0.0.1:9")
     assert r.returncode == 0
     assert "could not report" in r.stdout.lower()
+
+
+# -- TheHub #63063: the final stage ships only what the tests run -------------------
+TOOLCHAIN = ("build-essential", "gcc", "g++", "binutils", "linux-libc-dev", "libc6-dev",
+             "dpkg-dev", "nodejs", "postgresql-contrib")
+
+
+def test_the_image_is_multi_stage() -> None:
+    assert len(_stages()) >= 2
+
+
+def test_the_final_stage_has_no_toolchain() -> None:
+    final = _stages()[-1]
+    installs = " ".join(re.findall(r"apt-get install[^&]*", final))
+    for pkg in TOOLCHAIN:
+        assert not re.search(rf"(?<![\w-]){re.escape(pkg)}(?![\w-])", installs), (
+            f"{pkg} is installed in the shipped stage")
+
+
+def _lane_node() -> tuple[str, dict[str, str]]:
+    code = _doc_text()
+    version = re.search(r"NODE_VERSION=(\d+\.\d+\.\d+)", code).group(1)  # type: ignore[union-attr]
+    shas = dict(re.findall(r"(amd64|arm64)\) NODE_ARCH=\w+; +NODE_SHA256=([0-9a-f]{64})", code))
+    return version, shas
+
+
+def _doc_text() -> str:
+    return (ROOT / "deploy" / "concourse" / "pipelines" / "thehub.yml").read_text(encoding="utf-8")
+
+
+def test_node_is_the_lanes_pinned_official_binary() -> None:
+    """pr-gates' fetch-node pins the official build by version and sha256; the
+    image carries the same one, checked before it is unpacked."""
+    version, shas = _lane_node()
+    code = _code()
+    assert f"NODE_VERSION={version}" in code
+    for arch, sha in shas.items():
+        assert sha in code, f"the {arch} sha256 of node {version}"
+    # TheHub #63063 review (nit 1): node's own RUN, not pwsh's check.
+    run = _run_holding("NODE_VERSION=")
+    assert "sha256sum -c" in run, "node's own RUN verifies its download"
+    assert run.index("sha256sum -c") < run.index("tarfile"), "checked, then unpacked"
+    assert "nodejs.org/dist/v${NODE_VERSION}" in code
+    assert "COPY --from=node" in _stages()[-1]
+
+
+def test_pip_installs_offline_from_the_built_wheels() -> None:
+    final = _stages()[-1]
+    assert re.search(r"pip install [^\n]*--no-index[^\n]*--find-links[ =]/wheels", final)
+    # Mounted for the install, never COPYed: a COPY keeps the wheels in a layer.
+    assert "--mount=type=bind,from=wheels,source=/wheels,target=/wheels" in final
+    assert "COPY --from=wheels" not in final
+    assert any(re.search(r"pip wheel [^\n]*-c test-constraints\.txt", st) for st in _stages()[:-1])
+
+
+def test_the_smoke_test_creates_every_extension_the_migrations_need() -> None:
+    final = _stages()[-1].replace('\\"', '"')   # the smoke test quotes inside su -c
+    for ext in ('"uuid-ossp"', "pgcrypto", "vector"):
+        assert f"CREATE EXTENSION {ext}" in final, ext

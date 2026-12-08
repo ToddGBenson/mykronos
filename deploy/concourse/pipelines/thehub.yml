@@ -399,8 +399,8 @@ anchors:
   # unit run (62722) is what will use it; nothing does yet.
   thehub_ci: &thehub_ci
     THEHUB_CI_REPOSITORY: mykronos/thehub-ci
-    THEHUB_CI_TAG: 1-p20261203
-    THEHUB_CI_DIGEST: "sha256:1d411d3bd947e044ca0ead2ebfb9358d4955ff943bcc29d53befb1b43f0f51ce"
+    THEHUB_CI_TAG: 1-p20261207
+    THEHUB_CI_DIGEST: "sha256:076c661fc3c08e913fe7b7a15a26843ed9e24629273483844f9515bc76f84745"
     THEHUB_CI_REQUIREMENTS_SHA256: "f555361e5b1b035048618dfa919c3674ffb31377cc807f9e197cbb52935acdf3"
 
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
