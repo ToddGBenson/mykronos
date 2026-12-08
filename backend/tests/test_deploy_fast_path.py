@@ -297,7 +297,9 @@ function docker {{
     if ($global:Current -eq '{SHA}') {{
       $global:Samples++
       if ({breach_at} -gt 0 -and $global:Samples -ge {breach_at}) {{ $health = 'unhealthy' }}
-      if ({superseded_at} -gt 0 -and $global:Samples -ge {superseded_at}) {{ $global:Current = '{OTHER}' }}
+      if ({superseded_at} -gt 0 -and $global:Samples -ge {superseded_at}) {{
+        $global:Current = '{OTHER}'
+      }}
     }}
     return "running|$health|0|false"
   }}
@@ -653,8 +655,9 @@ class TestTheRunningContainersAreTheVerdictsImages:
         r = deploy(tmp_path, world())
 
         assert r["code"] == 0, r["output"]
-        assert f"image inspect -f {{{{.Id}}}} localhost:5000/mykronos-backend@{BACK}" in r["docker"]
-        assert f"image inspect -f {{{{.Id}}}} localhost:5000/mykronos-frontend@{FRONT}" in r["docker"]
+        read_id = "image inspect -f {{.Id}} localhost:5000/"
+        assert f"{read_id}mykronos-backend@{BACK}" in r["docker"]
+        assert f"{read_id}mykronos-frontend@{FRONT}" in r["docker"]
         out = r["output"]
         assert out.index("run the images the verdict digests name") < out.index(
             "Confirmed by stamp and smoke")

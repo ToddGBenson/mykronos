@@ -867,10 +867,17 @@ Describe 'deploy.ps1 -Fast''s own refusals are decided before it runs (TheHub #6
         $from | Should -BeGreaterThan 0
         $to = $deployPs1.IndexOf('if ($Restore) {', $from)
         $to | Should -BeGreaterThan $from
+        # [TheHub #63054, N6] The way back is read under the deploy lock, so
+        # its refusal is pinned from there, up to the deploying ledger line.
+        $wayFrom = $deployPs1.IndexOf('$switchBack = Get-SwitchBackImage')
+        $wayFrom | Should -BeGreaterThan $deployPs1.IndexOf('$deployLock = Enter-MykronosDeployLock')
+        $wayTo = $deployPs1.IndexOf('$deployingNonce = ', $wayFrom)
+        $wayTo | Should -BeGreaterThan $wayFrom
         # Every refusal in the -Fast block, pinned as "kind <= the if that guards
         # it". A new kind, a second refusal of an old kind, or a new condition
         # on an old kind changes this list, so the decision is revisited.
-        $lines = $deployPs1.Substring($from, $to - $from) -split '\r?\n'
+        $lines = @($deployPs1.Substring($from, $to - $from) -split '\r?\n') +
+            @($deployPs1.Substring($wayFrom, $wayTo - $wayFrom) -split '\r?\n')
         $refusals = New-Object System.Collections.Generic.List[string]
         for ($i = 0; $i -lt $lines.Count; $i++) {
             if ($lines[$i] -match 'Stop-BeforeMove -Kind "([a-z_]+)"') {
