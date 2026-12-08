@@ -961,3 +961,107 @@ Describe 'the watcher asks -Fast''s questions before it decides, and logs the an
         $script:WatchPs1Ready | Should -Match 'way_back = \$wayBack'
     }
 }
+
+Describe 'deploy.ps1 -Fast binds the swap to the verdict and says how it ended in one DEPLOY-RESULT line (TheHub #63054)' {
+    BeforeAll {
+        $script:DeployPs1R = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\deploy.ps1') -Raw
+        $script:WatchPs1R = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Watch-AutoDeploy.ps1') -Raw
+        $open = [regex]::Match($script:DeployPs1R, 'if \(\$Fast\) \{\r?\nPush-Location \$here')
+        $close = $script:DeployPs1R.IndexOf('}  # end of: the fast swap')
+        $script:FastBlock = $(if ($open.Success -and $close -gt $open.Index) {
+                $script:DeployPs1R.Substring($open.Index, $close - $open.Index) } else { '' })
+    }
+
+    It 'compares .Image before smoke' {
+        $script:FastBlock | Should -Not -BeNullOrEmpty
+        $up = $script:FastBlock.IndexOf('docker compose --env-file $backendEnv up -d')
+        $bind = $script:FastBlock.IndexOf('Test-SwapImage -Want')
+        $smoke = $script:FastBlock.IndexOf('$smoke = Test-DeploySmoke')
+        $bind | Should -BeGreaterThan $up
+        $bind | Should -BeLessThan $smoke
+        $script:FastBlock | Should -Match 'Invoke-FastSwitchBack -Reason "digest"'
+    }
+
+    It 'every throw path in the -Fast block is preceded by Write-DeployResult' {
+        # A bare `throw` (the rethrow of a settled switch-back) carries the
+        # line its first throw already printed.
+        $throws = @([regex]::Matches($script:FastBlock, 'throw\s*[\("]'))
+        $throws.Count | Should -BeGreaterOrEqual 3
+        $from = 0
+        foreach ($t in $throws) {
+            $script:FastBlock.Substring($from, $t.Index - $from) | Should -Match 'Write-DeployResult -Outcome' -Because "the throw at offset $($t.Index)"
+            $from = $t.Index + $t.Length
+        }
+        $script:FastBlock | Should -Match 'Write-DeployResult -Outcome "held"'
+    }
+
+    It 'prints the line on a pre-move refusal and on any throw nothing else named' {
+        $stop = [regex]::Match($script:DeployPs1R, '(?s)function Stop-BeforeMove \{.*?\n\}').Value
+        $stop | Should -Match 'Write-DeployResult -Outcome "refused" -Kind \$Kind'
+        $stop.IndexOf('Write-DeployResult') | Should -BeLessThan $stop.IndexOf('exit $ExitCode')
+        $script:DeployPs1R | Should -Match 'trap \{\s*Write-DeployResult -Outcome "error"'
+        $script:DeployPs1R | Should -Match 'Write-Host \("DEPLOY-RESULT "'
+    }
+
+    It 'a failed switch-back with healthy new containers is failure, not success_with_warning' {
+        # The fake deploy child: what deploy.ps1 -Fast prints when its
+        # switch-back failed, and its exit. The stack then reads healthy on
+        # the new sha, which before this read as success_with_warning.
+        $child = Join-Path $TestDrive 'fake-deploy-63054.ps1'
+        Set-Content -LiteralPath $child -Encoding ascii -Value @(
+            "Write-Host 'BREACH (smoke): /healthz did not answer'",
+            "Write-Host 'DEPLOY-RESULT {`"outcome`":`"switch_back_failed`",`"kind`":`"smoke`",`"switch_back_ok`":false}'",
+            'exit 1')
+        $log = Join-Path $TestDrive 'fake-deploy-63054.log'
+        $pw = (Get-Process -Id $PID).Path
+        & $pw -NoProfile -NonInteractive -File $child *> $log
+        $code = $LASTEXITCODE
+        $code | Should -Be 1
+        $lines = @(Get-Content -LiteralPath $log)
+        $result = Get-DeployResultLine -Lines $lines
+        $result.outcome | Should -Be 'switch_back_failed'
+        $o = Get-AutoDeployOutcome -Code $code -PreMoveRefusal (Get-PreMoveRefusal -Code $code -Lines $lines) `
+            -DeployResult $result -HealthyOnNew $true -HealthyOnPrevious $false -PreviousKnown $true
+        $o.Result | Should -Be 'failed'
+        $o.Counted | Should -BeTrue
+        $o.Rollback | Should -BeTrue
+        $o.Why | Should -Match 'switch_back_failed'
+    }
+
+    It 'reads each outcome deploy.ps1 names before it looks at health' {
+        $r = { param($o) [pscustomobject]@{ outcome = $o } }
+        $held = Get-AutoDeployOutcome -Code 0 -DeployResult (& $r 'held') -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true
+        $held.Result | Should -Be 'success'
+        $back = Get-AutoDeployOutcome -Code 1 -DeployResult (& $r 'switched_back') -HealthyOnNew $false -HealthyOnPrevious $true -PreviousKnown $true
+        $back.Result | Should -Be 'failed'; $back.Rollback | Should -BeFalse; $back.Counted | Should -BeTrue
+        $gone = Get-AutoDeployOutcome -Code 1 -DeployResult (& $r 'superseded') -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true
+        $gone.Result | Should -Be 'failed'; $gone.Rollback | Should -BeFalse
+        $noTag = Get-AutoDeployOutcome -Code 1 -DeployResult (& $r 'switch_back_failed') -HealthyOnNew $true -HealthyOnPrevious $false -PreviousKnown $false
+        $noTag.Result | Should -Be 'failed'; $noTag.Rollback | Should -BeFalse
+        $refused = Get-AutoDeployOutcome -Code 1 -PreMoveRefusal 'no_way_back' -DeployResult (& $r 'refused') -HealthyOnNew $false -HealthyOnPrevious $true -PreviousKnown $true
+        $refused.Result | Should -Be 'not_attempted'; $refused.Counted | Should -BeFalse
+    }
+
+    It 'infers from health only when the line is absent, as before' {
+        $o = Get-AutoDeployOutcome -Code 1 -DeployResult $null -HealthyOnNew $true -HealthyOnPrevious $false -PreviousKnown $true
+        $o.Result | Should -Be 'success_with_warning'
+        $e = Get-AutoDeployOutcome -Code 1 -DeployResult ([pscustomobject]@{ outcome = 'error' }) -HealthyOnNew $true -HealthyOnPrevious $false -PreviousKnown $true
+        $e.Result | Should -Be 'success_with_warning'
+    }
+
+    It 'reads the last DEPLOY-RESULT line, and nothing from a line that does not parse' {
+        (Get-DeployResultLine -Lines @('x', 'DEPLOY-RESULT {"outcome":"held"}')).outcome | Should -Be 'held'
+        Get-DeployResultLine -Lines @('DEPLOY-RESULT {not json') | Should -BeNullOrEmpty
+        Get-DeployResultLine -Lines @('  see DEPLOY-RESULT {"outcome":"held"} in the docs') | Should -BeNullOrEmpty
+        Get-DeployResultLine -Lines @() | Should -BeNullOrEmpty
+    }
+
+    It 'the watcher reads the line first, and says so when there is none' {
+        $read = $script:WatchPs1R.IndexOf('$deployResult = Get-DeployResultLine -Lines $deployLines')
+        $judge = $script:WatchPs1R.IndexOf('$outcome = Get-AutoDeployOutcome')
+        $read | Should -BeGreaterThan 0
+        $read | Should -BeLessThan $judge
+        $script:WatchPs1R | Should -Match '-DeployResult \$deployResult'
+        $script:WatchPs1R | Should -Match 'no result line'
+    }
+}

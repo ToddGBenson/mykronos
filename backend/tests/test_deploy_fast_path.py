@@ -39,6 +39,12 @@ FRONT = "sha256:" + "f" * 64
 HAND = "sha256:" + "e" * 64
 PREV_BACK = "sha256:" + "1" * 64
 PREV_FRONT = "sha256:" + "2" * 64
+# [TheHub #63054] The local image ids (config digests) the by-digest pulls
+# resolve to: what a container's `.Image` reads, unlike the manifest digests.
+NEW_BACK_ID = "sha256:" + "c" * 64
+NEW_FRONT_ID = "sha256:" + "d" * 64
+HAND_ID = "sha256:" + "9" * 64
+OTHER = "362d21d0" + "a" * 32
 RULE = "=" * 50
 API = "/api/v1/teams/main/pipelines/mykronos/resources/source/versions"
 
@@ -168,6 +174,8 @@ def deploy(
     no_way_back: bool = False, access_lines: list[str] | None = None,
     sleep_throws: bool = False, frontend_lags: bool = False,
     frontend_stays_new: bool = False, registry: str | None = "localhost:5000",
+    running_image: str = NEW_BACK_ID, image_unreadable_after_swap: bool = False,
+    pulled_id_unreadable: bool = False, superseded_at: int = 0, tag_throws: bool = False,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -179,6 +187,11 @@ def deploy(
     `frontend_lags` keeps the frontend container on the previous image.
     `frontend_stays_new` keeps the frontend on the NEW image once the swap
     ran: a switch-back that brings the backend back alone.
+    `running_image` is the image id the backend container runs once the swap
+    ran (TheHub #63054); `image_unreadable_after_swap` makes it unreadable.
+    `pulled_id_unreadable` makes the pulled images' ids unreadable.
+    `superseded_at` puts another sha in the backend at the watch's Nth sample.
+    `tag_throws` makes the first re-tag throw: an error outside the swap.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
@@ -249,18 +262,28 @@ function docker {{
   $a = $args -join ' '
   Add-Content -Path '{calls}' -Value $a
   $global:LASTEXITCODE = 0
+  # TheHub #63054: a container's .Image is the image id of what compose ran.
   if ($a -like 'inspect -f {{{{.Image}}}} mykronos-backend') {{
     if ({ps_bool[no_way_back]}) {{ $global:LASTEXITCODE = 1; return }}
-    return '{PREV_BACK}'
+    if ($global:Current -eq '{RUNNING}') {{ return '{PREV_BACK}' }}
+    if ({ps_bool[image_unreadable_after_swap]}) {{ $global:LASTEXITCODE = 1; return }}
+    return '{running_image}'
   }}
   if ($a -like 'inspect -f {{{{.Image}}}} mykronos-frontend') {{
     if ({ps_bool[no_way_back]}) {{ $global:LASTEXITCODE = 1; return }}
-    if ({ps_bool[frontend_stays_new]} -and $global:Composes -ge 1) {{ return '{FRONT}' }}
-    return '{PREV_FRONT}'
+    if ({ps_bool[frontend_stays_new]} -and $global:Composes -ge 1) {{ return '{NEW_FRONT_ID}' }}
+    if ($global:Current -eq '{RUNNING}') {{ return '{PREV_FRONT}' }}
+    return '{NEW_FRONT_ID}'
+  }}
+  if ($a -like 'image inspect -f {{{{.Id}}}} *') {{
+    if ({ps_bool[pulled_id_unreadable]}) {{ $global:LASTEXITCODE = 1; return }}
+    if ($a -like '*mykronos-backend@*') {{ return '{NEW_BACK_ID}' }}
+    return '{NEW_FRONT_ID}'
   }}
   if ($a -like 'image inspect *') {{
     return @('PATH=/usr/bin', 'MYKRONOS_BUILD_SHA={pulled_stamp}')
   }}
+  if ({ps_bool[tag_throws]} -and $a -like 'tag *') {{ throw 'simulated: docker tag failed' }}
   if ($a -like 'tag * mykronos-backend:latest') {{
     if ($args[1] -like '*@sha256:*') {{ $global:Next = '{tag}' }}
     elseif ($args[1] -eq '{PREV_BACK}') {{ $global:Next = '{RUNNING}' }}
@@ -274,6 +297,7 @@ function docker {{
     if ($global:Current -eq '{SHA}') {{
       $global:Samples++
       if ({breach_at} -gt 0 -and $global:Samples -ge {breach_at}) {{ $health = 'unhealthy' }}
+      if ({superseded_at} -gt 0 -and $global:Samples -ge {superseded_at}) {{ $global:Current = '{OTHER}' }}
     }}
     return "running|$health|0|false"
   }}
@@ -581,3 +605,114 @@ class TestABreachSwitchesBack:
         reasons = [e["reason"] for e in r["ledger"] if e.get("event") == "switch_back"]
         assert reasons == ["error_rate"]
         assert r["running_after"] == RUNNING
+
+
+def result_lines(output: str) -> list[dict[str, Any]]:
+    """Every DEPLOY-RESULT line the run printed, parsed (TheHub #63054)."""
+    return [json.loads(ln.split(" ", 1)[1]) for ln in output.splitlines()
+            if ln.startswith("DEPLOY-RESULT ")]
+
+
+class TestTheRunningContainersAreTheVerdictsImages:
+    """TheHub #63054 AC1 (N1): after the swap and before the smoke, each
+    container's `.Image` is the id of the image pulled by its verdict digest."""
+
+    def test_a_container_on_another_image_switches_back_before_the_smoke(
+        self, tmp_path: Path,
+    ) -> None:
+        r = deploy(tmp_path, world(), running_image=HAND_ID)
+
+        assert r["code"] == 3, r["output"]
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert [(e["reason"], e["ok"]) for e in switch] == [("digest", True)]
+        assert "mykronos-backend" in switch[0]["detail"] and HAND_ID in switch[0]["detail"]
+        assert not [c for c in r["docker"] if "RestartCount" in c], "no watch after a digest breach"
+        assert r["running_after"] == RUNNING
+
+    def test_an_image_id_that_cannot_be_read_switches_back(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), image_unreadable_after_swap=True)
+
+        assert r["code"] == 3, r["output"]
+        switch = [e for e in r["ledger"] if e.get("event") == "switch_back"]
+        assert [e["reason"] for e in switch] == ["digest"]
+        assert "could not be read" in switch[0]["detail"]
+
+    def test_a_pulled_image_whose_id_cannot_be_read_is_never_tagged(
+        self, tmp_path: Path,
+    ) -> None:
+        r = deploy(tmp_path, world(), pulled_id_unreadable=True)
+
+        assert r["code"] == 3, r["output"]
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=image_mismatch" in r["output"]
+        assert [c.split(" ", 1)[0] for c in moved(r["docker"])] == ["pull", "pull"]
+        assert r["running_after"] == RUNNING
+
+    def test_the_check_reads_the_image_ids_not_the_manifest_digests(
+        self, tmp_path: Path,
+    ) -> None:
+        r = deploy(tmp_path, world())
+
+        assert r["code"] == 0, r["output"]
+        assert f"image inspect -f {{{{.Id}}}} localhost:5000/mykronos-backend@{BACK}" in r["docker"]
+        assert f"image inspect -f {{{{.Id}}}} localhost:5000/mykronos-frontend@{FRONT}" in r["docker"]
+        out = r["output"]
+        assert out.index("run the images the verdict digests name") < out.index(
+            "Confirmed by stamp and smoke")
+
+
+class TestOneDeployResultLine:
+    """TheHub #63054 AC2 (N5): exactly one DEPLOY-RESULT line on every exit."""
+
+    @pytest.mark.parametrize(
+        ("kw", "outcome", "running", "back_ok", "kind"),
+        [
+            ({}, "held", SHA, None, None),
+            ({"start": False}, "staged", RUNNING, None, None),
+            ({"no_way_back": True}, "refused", RUNNING, None, "no_way_back"),
+            ({"tag": SHA[:12]}, "refused", RUNNING, None, "usage"),
+            ({"breach_at": 5}, "switched_back", RUNNING, True, "unhealthy"),
+            ({"running_image": HAND_ID}, "switched_back", RUNNING, True, "digest"),
+            ({"breach_at": 5, "frontend_stays_new": True}, "switch_back_failed", RUNNING, False,
+             "unhealthy"),
+            ({"superseded_at": 3}, "superseded", OTHER, None, None),
+            ({"tag_throws": True}, "error", RUNNING, None, None),
+        ],
+        ids=["held", "staged", "refused-no-way-back", "refused-usage", "switched-back",
+             "switched-back-digest", "switch-back-failed", "superseded", "error"],
+    )
+    def test_every_exit_prints_exactly_one(
+        self, tmp_path: Path, kw: dict[str, Any], outcome: str, running: str,
+        back_ok: bool | None, kind: str | None,
+    ) -> None:
+        r = deploy(tmp_path, world(), **kw)
+
+        results = result_lines(r["output"])
+        assert len(results) == 1, r["output"]
+        got = results[0]
+        assert got["outcome"] == outcome
+        assert got["running_sha"] == running
+        assert "frontend_sha" in got
+        assert got["switch_back_ok"] is back_ok
+        assert got["kind"] == kind
+        assert (r["code"] == 0) == (outcome in ("held", "staged")), r["output"]
+
+    def test_without_fast_there_is_no_result_line(self, tmp_path: Path) -> None:
+        r = deploy(tmp_path, world(), fast=False, start=False)
+
+        assert r["code"] == 0, r["output"]
+        assert result_lines(r["output"]) == []
+
+
+def test_way_back_is_read_under_the_lock() -> None:
+    """TheHub #63054 AC3 (N6): what the fast path switches back to, and the sha
+    the deploying line records as replaced, are read once the deploy lock is
+    held. Read before it, a deploy that shipped during the gate's wait would be
+    the one this run's switch-back forgets."""
+    code = "\n".join(
+        ln for ln in (HERE / "deploy.ps1").read_text(encoding="utf-8").splitlines()
+        if not ln.lstrip().startswith("#")
+    )
+    lock = code.index("$deployLock = Enter-MykronosDeployLock")
+    assert lock < code.index("$previousSha = Get-RunningBuildSha")
+    assert lock < code.index("Get-SwitchBackImage")
+    assert lock < code.index("$previousFrontendSha = Get-ContainerStamp")
