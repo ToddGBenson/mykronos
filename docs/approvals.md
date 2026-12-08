@@ -113,6 +113,22 @@ Edits that don't change the base do nothing, and a replayed delivery finds
 nothing left to do. If that read fails, the delivery still gets a 200 and the
 next pass catches the retarget.
 
+Every live request is checked on each pass, whether or not the listing shows
+its pull request (TheHub #62714). One the listing doesn't show (past its cap
+of 1,000, or the listing failed) has its pull request read on its own, at most
+30 a repository a pass, those read longest ago first. A pull request that has
+closed or merged has its requests retired with no base check: `superseded`
+with reason `pull_request_closed` or `pull_request_merged`, audited as
+`approval.retired`. An approval retired this way takes its green off the
+commit, as a head move does. One that has moved on has the requests for its
+earlier heads retired, and the one at its head is held to its base. No
+approval is left green on a pass that couldn't check it: if GitHub doesn't
+list the open pull requests, or doesn't answer the read of one, or the pass
+has read its 30 and the listing was cut off, the check is held in progress
+with the reason, titled "Held: MyKronos could not check this approval on this
+pass". The publish step, a webhook and a decision leave it held; the next
+pass that lists the pull requests and holds it to its base puts it back.
+
 It also covers one pull request (TheHub #62711). GitHub keeps the check run on
 the commit, so every pull request whose head is that commit reads it, whatever
 branch it merges into. An approval is posted as success only while every other

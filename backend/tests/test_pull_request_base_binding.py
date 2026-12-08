@@ -27,6 +27,7 @@ from mykronos.db.models import ApprovalEvent, ApprovalRequest, ApprovalStamp, Au
 from mykronos.github.client import (
     Comparison,
     GitHubError,
+    OpenPullRequests,
     PullRequest,
     PullRequestFile,
     RestGitHubClient,
@@ -52,6 +53,7 @@ def required(client, admin_auth, github) -> None:
         "required_status_checks": {"checks": [{"context": pull_requests.CHECK_NAME}]}
     }
     pull_requests._first_seen.clear()
+    pull_requests._last_read.clear()
 
 
 def _open(github, base: str, *, draft: bool = False) -> None:
@@ -887,3 +889,257 @@ class TestTheClientReadsTheBase:
 
         assert asyncio.run(client.get_branch_sha(REPO, SIDE)) == TIP
         assert seen == [("GET", f"/repos/{REPO}/git/ref/heads/feat/stack")]
+
+
+#: Another pull request's head, approved beside #7's (TheHub #62714).
+OTHER = "9" * 40
+
+
+def _approve_pr(client, admin_auth, github, number: int, sha: str) -> dict[str, Any]:
+    """Pull request `number` open at `sha` into main, approved, its check green."""
+    body = _ask(client, admin_auth, github, number, sha)
+    assert _decide(client, admin_auth, body).json()["state"] == "approved"
+    assert _checks(github, sha)[-1]["conclusion"] == "success"
+    return body
+
+
+def _ask(client, admin_auth, github, number: int, sha: str) -> dict[str, Any]:
+    """Pull request `number` open at `sha` into main, with a pending request."""
+    repo = github.repos[REPO]
+    repo.pull_requests = [p for p in repo.pull_requests if p.number != number]
+    repo.pull_requests.append(
+        PullRequest(
+            number=number,
+            url=f"https://github.test/{REPO}/pull/{number}",
+            head_branch=f"feat/{number}",
+            title="Another change",
+            head_sha=sha,
+            base_branch=MAIN,
+        )
+    )
+    repo.comparisons[(MAIN, sha)] = Comparison(
+        files=[
+            PullRequestFile(
+                filename="docs/b.md", status="modified", additions=1, deletions=1, patch="@@ +y"
+            )
+        ],
+        merge_base_sha=MAIN_BASE,
+    )
+    body: dict[str, Any] = _request(client, _agent(client, admin_auth), number=number).json()
+    assert body["tier"] == "routine", body
+    return body
+
+
+def _listing_fails(monkeypatch, github) -> None:
+    """GitHub does not answer the listing of open pull requests."""
+
+    async def down(*args: Any, **kwargs: Any) -> Any:
+        raise GitHubError("pulls -> 502", status=502)
+
+    monkeypatch.setattr(github, "list_all_open_pull_requests", down)
+
+
+def _listing_capped(monkeypatch, github, shown: list[int]) -> None:
+    """The listing stops at its cap with only `shown` on it: every page full."""
+
+    async def capped(repo: str, **kwargs: Any) -> OpenPullRequests:
+        pulls = [p for p in github.repos[repo].pull_requests if p.number in shown]
+        return OpenPullRequests(pulls, complete=False)
+
+    monkeypatch.setattr(github, "list_all_open_pull_requests", capped)
+
+
+def _reads(github) -> list[str]:
+    """The pull requests read one by one, in order."""
+    return [arg for name, arg in github.calls if name == "get_pull_request"]
+
+
+def _fails_times(monkeypatch, owner: Any, name: str, exc: Exception, times: int) -> list[int]:
+    real = getattr(owner, name)
+    calls: list[int] = []
+
+    async def wrapped(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) <= times:
+            raise exc
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, wrapped)
+    return calls
+
+
+class TestEveryLiveRequestIsChecked:
+    """TheHub #62714: every pending or approved request is held to its base
+    each pass, whether or not the listing shows its pull request. One the
+    listing does not show is read on its own; one whose pull request closed
+    or merged is retired; and no approval stays green on a pass that could
+    not check it."""
+
+    def test_an_approved_pr_past_the_listing_cap_is_rebound(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """G2 (AC1): #7 is past the pages the pass lists. Retargeted, its
+        approval is voided and the platform asks again, as for a listed one."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _listing_capped(monkeypatch, github, [])
+        github.calls.clear()
+
+        opened = _poll(client, utcnow())
+
+        assert f"{REPO}#7" in _reads(github)
+        assert _state(client, old["id"]) == "superseded"
+        assert len(opened) == 1
+        assert [r["tier"] for r in _pending(client, admin_auth)] == ["governance"]
+        assert _checks(github)[-1]["conclusion"] is None
+
+    def test_a_failed_listing_still_rebinds_live_requests(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """G1 (AC1): GitHub does not list the open pull requests. A
+        retargeted approval is still voided: its pull request is read alone."""
+        old = _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN)
+        _diff(github, MAIN, DOCS_AND_POLICY, MAIN_BASE)
+        _listing_fails(monkeypatch, github)
+
+        opened = _poll(client, utcnow())
+
+        assert _state(client, old["id"]) == "superseded"
+        assert len(opened) == 1
+        assert _checks(github)[-1]["conclusion"] is None
+
+    def test_a_failed_listing_holds_every_green_approval(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC2: with no listing, whether another pull request shares a head
+        is not known, so no approval of the repository is left green. Each
+        is held with the reason, the publish step does not undo it, and the
+        next pass that lists puts it back."""
+        seven = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        nine = _approve_pr(client, admin_auth, github, 9, OTHER)
+
+        with monkeypatch.context() as down:
+            _listing_fails(down, github)
+            _poll(client, utcnow())
+            for sha in (SHA, OTHER):
+                latest = _checks(github, sha)[-1]
+                assert latest["conclusion"] is None, sha
+                assert "did not list" in latest["summary"], latest["summary"]
+            _publish_due(client)
+            assert [_checks(github, sha)[-1]["conclusion"] for sha in (SHA, OTHER)] == [
+                None,
+                None,
+            ]
+
+        _poll(client, utcnow())
+
+        assert [_checks(github, sha)[-1]["conclusion"] for sha in (SHA, OTHER)] == [
+            "success",
+            "success",
+        ]
+        assert _state(client, seven["id"]) == _state(client, nine["id"]) == "approved"
+
+    def test_a_failed_read_holds_the_approval(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """AC2: past the cap, and GitHub does not answer the read of #7."""
+        _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        _listing_capped(monkeypatch, github, [])
+        _fails_once(
+            monkeypatch, github, "get_pull_request", GitHubError("pulls/7 -> 502", status=502)
+        )
+
+        _poll(client, utcnow())
+
+        latest = _checks(github)[-1]
+        assert latest["conclusion"] is None
+        assert "did not answer" in latest["summary"], latest["summary"]
+
+    @pytest.mark.parametrize(
+        ("merged", "reason"), [(True, "pull_request_merged"), (False, "pull_request_closed")]
+    )
+    def test_a_live_request_for_a_merged_or_closed_pr_is_retired(
+        self, client, admin_auth, github, merged: bool, reason: str
+    ) -> None:
+        """AC3: #7 approved, #9 pending, and both leave the open list. Each
+        is retired on its chain and audited, with no base check, and the
+        commit #7's approval leaves is no longer green."""
+        seven = _approved(client, admin_auth, github, MAIN, MAIN_BASE)
+        nine = _ask(client, admin_auth, github, 9, OTHER)
+        for pr in github.repos[REPO].pull_requests:
+            pr.state, pr.merged = "closed", merged
+        github.calls.clear()
+
+        _poll(client, utcnow())
+
+        for body, payload in (
+            (seven, {"reason": reason, "clears_check": True}),
+            (nine, {"reason": reason}),
+        ):
+            assert _state(client, body["id"]) == "superseded"
+            assert _events(client, body["id"])[-1] == ("superseded", payload)
+            assert ("approval.retired", {"reason": reason}) in _audit(client, body["id"])
+        assert sorted(_reads(github)) == [f"{REPO}#7", f"{REPO}#9"]
+        assert not [c for c in github.calls if c[0] in ("compare", "get_branch_sha")], "no rebind"
+        assert _checks(github, SHA)[-1]["conclusion"] is None
+        assert "#7" in _checks(github, SHA)[-1]["title"]
+
+        _poll(client, utcnow())
+        assert len(_reads(github)) == 2, "retired, so not read again"
+
+    def test_unlisted_reads_are_bounded(self, client, admin_auth, github, monkeypatch) -> None:
+        """AC6 and AC4: past the cap, a pass reads at most `UNLISTED_READS`
+        pull requests one by one. One past that is held until it is read,
+        and each is read within two passes."""
+        monkeypatch.setattr(pull_requests, "UNLISTED_READS", 2, raising=False)
+        heads = {7: SHA, 8: "8" * 40, 9: OTHER}
+        for number, sha in heads.items():
+            _approve_pr(client, admin_auth, github, number, sha)
+        _listing_capped(monkeypatch, github, [])
+        github.calls.clear()
+
+        _poll(client, utcnow())
+
+        first = _reads(github)
+        assert len(first) == 2, first
+        [left] = set(heads) - {int(r.rpartition("#")[2]) for r in first}
+        latest = _checks(github, heads[left])[-1]
+        assert latest["conclusion"] is None
+        assert "read on a later pass" in latest["summary"], latest["summary"]
+
+        github.calls.clear()
+        _poll(client, utcnow())
+
+        assert len(_reads(github)) == 2
+        assert f"{REPO}#{left}" in _reads(github), "read on the next pass"
+
+    def test_p3_persistent_propose_error_starves_the_retry(
+        self, client, admin_auth, github, monkeypatch
+    ) -> None:
+        """The #1289 reviewer's probe p3, as written: propose keeps raising
+        GitHubError; the check post failed in pass 1. Pass 2: does
+        request_missing raise (so the job never reaches publish_due)?"""
+        _approved(client, admin_auth, github, SIDE, SIDE_BASE)
+        _open(github, MAIN)
+        _diff(github, MAIN, DOCS, MAIN_BASE)
+        _fails_times(
+            monkeypatch, pull_requests, "propose", GitHubError("compare -> 500", status=500), 99
+        )
+        _fails_times(
+            monkeypatch, github, "create_check_run", GitHubError("cr -> 502", status=502), 2
+        )
+        now = utcnow()
+        assert _poll(client, now) == []
+        _publish_due(client)  # pass 1's publish step: fails a second time
+        assert _checks(github)[-1]["conclusion"] == "success"
+        raised = None
+        try:
+            _poll(client, now + timedelta(minutes=2))
+        except GitHubError as exc:
+            raised = exc
+        print("P3 request_missing raised:", repr(raised))
+        assert raised is None, (
+            "request_missing propagates propose's GitHubError; publish_due is skipped"
+        )
