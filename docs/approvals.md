@@ -242,9 +242,15 @@ POST /api/agents/credentials     {"family", "purpose": "verifier", "ttl_hours"}
 
 It is deny-by-default (TheHub #62766). It may make the GETs in
 `mykronos.gate.AGENT_READ` (the approvals and their evidence and chain, risk
-acceptances, the briefings, triage, a finding, and a repository's findings,
-open findings, scan health and risk acceptances, and `whoami`) and nothing
-else. Every other request is a 403 before routing, whatever else it carries:
+acceptances, the briefings, triage, a finding, a repository's findings,
+open findings, scan health and risk acceptances, the agent scorecard, and
+`whoami`) and nothing else. The scorecard, `GET /api/agent/scorecard`, is
+there because it is the record a delegation rests on (spec 36 §6): a
+Verifier checking a delegation's story reads the numbers the operator reads.
+It is counts per model family and instance, never an approver's rationale,
+a requester's statement or a reviewer's note (TheHub #63161). Of
+`/api/agent`, it is the only path listed. The `security-champion` and
+`delivery` purposes read the same list alone at the perimeter. Every other request is a 403 before routing, whatever else it carries:
 alone, beside the perimeter token, on an exempt path, or on a host with no
 gate. It is served as a viewer, so raw output is withheld, and it cannot
 approve, decide, disposition, accept a risk, or mint. Alone it reads from the
