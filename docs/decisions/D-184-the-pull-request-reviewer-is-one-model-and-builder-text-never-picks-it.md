@@ -30,9 +30,13 @@ made only of merge commits counted as complete.
   the change's own names no builder model; when a trailer names Claude with
   no model in it (`Claude Code`, a bare `Claude`); when the change is only
   merge commits; when GitHub listed fewer commits than the pull request has;
-  and when the evidence predates this rule. A merge commit needs no name of
-  its own beside a named commit, and a commit Dependabot signed, verified by
-  GitHub, needs none at all.
+  and when the evidence predates this rule; and when a trailer or `Built-by:`
+  line is over 500 characters or a name over 80. A merge commit needs no name
+  of its own beside a named commit. A commit needs none at all when GitHub
+  names `dependabot[bot]` as its author, verified its signature, and either
+  committed it itself (`web-flow`) or the pull request is Dependabot's own:
+  the author login is read from an email the signature does not cover.
+  Any Fable, whatever version the name gives, is the reviewer's own model.
 - Leaving a name out never does better than writing one: an unknown builder
   gets a person, not the reviewer. That is the line #62417's auto-review
   draws the other way (an unknown builder gets the stronger model), and it
@@ -81,7 +85,10 @@ another model's name is not caught: the platform cannot see which model wrote
 a commit (spec 34 §1.2). It is why the reviewer model must be one no builder
 is dispatched with. Today builders are dispatched as Sonnet or Opus and Fable
 reviews, so that holds by the dispatcher's practice, not by anything this
-repository can check.
+repository can check. A merge commit is excused from naming a model whatever
+it contains, so a conflict-resolving merge can carry code its author's model
+wrote beside one honestly named commit: the same residual, by omission
+instead of a false name.
 
 **D-167, amended.** D-167 still pins `reviewer_model` to one exact id in every
 place this repository configures it. `pull_request_reviewer_model` is a second

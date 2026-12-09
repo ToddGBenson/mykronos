@@ -45,9 +45,20 @@
   short, or evidence from before the rule: each sends the request to a person.
   Omission never does better than naming the reviewer's model.
 - **A builder poses as Dependabot.** A Dependabot commit needs no trailer.
-  **Control:** only when GitHub reports `dependabot[bot]` as the author and
-  verified the signature. A commit an agent pushes to a Dependabot branch is
-  neither, and must name its model.
+  **Control:** only when GitHub reports `dependabot[bot]` as the author,
+  verified the signature, and either committed it itself (`web-flow`) or the
+  pull request was opened by `dependabot[bot]`. The author login alone is
+  not enough: GitHub resolves it from the author email, which the signature
+  does not cover, so a commit with Dependabot's email signed by another
+  committer would read as Dependabot's (S1 of the #1322 review). Such a
+  commit on someone else's pull request must name its model.
+- **A builder blocks the event loop with a long line (B1 of the #1322
+  review).** **Control:** trailers and `Built-by:` lines are read by string
+  comparison, linear in the text; a line over 500 characters or a name over
+  80 names no model and goes to a person (tested: a 40,000-character line
+  reads in under 50 ms).
+- **A merge commit carries unnamed code.** A merge is excused from naming a
+  model. **Residual:** recorded in D-184.
 - **An agent other than the platform reviewer approves.** **Control:**
   unchanged: every agent-approvable `pull_request_merge` tier needs
   `fresh_context`, which only a platform-started reviewer carries. New: even
@@ -101,6 +112,10 @@
   direction; the operator runs the script.
 - **A builder makes its own pull request wait for a person** by naming the
   reviewer's model. Only its own, and only delayed: a person decides.
+- **A pull request that goes to a person stalled the shadow sweep (B2 of
+  the #1322 review).** **Control:** the refusal is a plain `ApprovalError`
+  (409 at the route, not 503), and the sweep's limit counts reviews started,
+  so it skips such a request and reviews the next.
 - **A refusal is never a dead end.** A refused `decide` leaves the request
   pending for a person; a refused carry leaves the new head's request pending
   for an ordinary decision (the 12-01 review's B4).

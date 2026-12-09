@@ -418,6 +418,9 @@ class CommitInfo:
     #: excuse a commit Dependabot signed from naming a model (TheHub #62418).
     author_login: str = ""
     verified: bool = False
+    #: The GitHub login of the committer: `web-flow` when GitHub itself
+    #: committed it (S1 of the #1322 review).
+    committer_login: str = ""
 
 
 @dataclass(frozen=True)
@@ -2126,6 +2129,7 @@ class RestGitHubClient:
                     str(p.get("sha", "")) for p in c.get("parents") or [] if isinstance(p, dict)
                 ),
                 author_login=str((c.get("author") or {}).get("login") or ""),
+                committer_login=str((c.get("committer") or {}).get("login") or ""),
                 verified=(
                     ((c.get("commit") or {}).get("verification") or {}).get("verified") is True
                 ),

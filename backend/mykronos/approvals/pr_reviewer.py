@@ -48,13 +48,22 @@ RULES = (PER_PR, PERSON)
 #: none of these ("Claude Code", a bare "Claude") names no model.
 FAMILIES = ("opus", "sonnet", "haiku", "fable")
 
-_TRAILER = re.compile(r"(?i)^\s*co-authored-by:\s*(.+?)\s*<[^>]*>\s*$")
-_BUILT_BY = re.compile(r"(?im)^[ \t]*built[- ]by:[ \t]*(\S.*?)[ \t]*$")
+#: Read by string comparison, never a pattern with overlapping quantifiers:
+#: the text is the builder's, and a quadratic pattern on a 40,000-character
+#: line blocked the event loop for seconds (B1 of the #1322 review).
+_TRAILER_PREFIXES = ("co-authored-by:",)
+_BUILT_BY_PREFIXES = ("built-by:", "built by:")
+#: A trailer or Built-by line longer than this, or a name longer than
+#: `MAX_NAME`, names no model: the change goes to a person.
+MAX_LINE = 500
+MAX_NAME = 80
 _AGENT_WORD = re.compile(r"(?i)\b(claude|anthropic)\b")
 #: Authors whose commits carry no model trailer, when GitHub verified the
-#: commit's signature. A push to their branch by anyone else is unverified
-#: or another author, and must name its model like any other commit.
+#: commit's signature and either GitHub committed it (`web-flow`) or the
+#: pull request is the bot's own. The author login is read from the email,
+#: which the signature does not cover (S1 of the #1322 review).
 BOT_AUTHORS = frozenset({"dependabot[bot]"})
+GITHUB_COMMITTER = "web-flow"
 
 
 def current_settings() -> Any:
@@ -76,10 +85,10 @@ def model_keys(name: str) -> list[str]:
         if token not in FAMILIES:
             continue
         version: list[str] = []
-        for following in tokens[i + 1 :]:
+        for following in tokens[i + 1 : i + 4]:
             if not following.isdigit():
                 break
-            version.append(following)
+            version.append(str(int(following[:6])))  # '05' is 5
         keys.append("-".join([token, *version]))
     return keys
 
@@ -90,6 +99,41 @@ def same_model(a: str, b: str) -> bool:
     ta, tb = a.split("-"), b.split("-")
     n = min(len(ta), len(tb))
     return bool(a) and bool(b) and ta[:n] == tb[:n]
+
+
+def _field(line: str, prefixes: tuple[str, ...], *, email: bool) -> tuple[str | None, str]:
+    """(the value of a trailer-like line, or None; what is wrong with it, or "")."""
+    stripped = line.strip()
+    lowered = stripped[:20].lower()
+    prefix = next((p for p in prefixes if lowered.startswith(p)), None)
+    if prefix is None:
+        return None, ""
+    if len(stripped) > MAX_LINE:
+        return None, f"a {prefix[:-1]} line over {MAX_LINE} characters"
+    value = stripped[len(prefix) :].strip()
+    if email:
+        if not value.endswith(">") or "<" not in value:
+            return None, ""
+        value = value.rpartition("<")[0].strip()
+    if not value:
+        return None, ""
+    if len(value) > MAX_NAME:
+        return None, f"a name over {MAX_NAME} characters"
+    return value, ""
+
+
+def _read(
+    text: str, prefixes: tuple[str, ...], *, email: bool
+) -> tuple[list[str], str]:
+    """Every value `text` gives under `prefixes`, and the first problem."""
+    values: list[str] = []
+    problem = ""
+    for line in text.splitlines():
+        value, wrong = _field(line, prefixes, email=email)
+        if value is not None:
+            values.append(value)
+        problem = problem or wrong
+    return values, problem
 
 
 def _names(values: Iterable[str]) -> tuple[set[str], set[str]]:
@@ -105,7 +149,9 @@ def _names(values: Iterable[str]) -> tuple[set[str], set[str]]:
     return named, unnamed
 
 
-def builders(commits: Iterable[Any], body: str | None, *, truncated: bool) -> dict[str, Any]:
+def builders(
+    commits: Iterable[Any], body: str | None, *, truncated: bool, pr_author: str = ""
+) -> dict[str, Any]:
     """What the change says built it, as evidence fields.
 
     `builder_models` is every model named; `builder_models_complete` is
@@ -118,10 +164,12 @@ def builders(commits: Iterable[Any], body: str | None, *, truncated: bool) -> di
     own = 0
     for commit in commits:
         sha = str(getattr(commit, "sha", ""))[:12]
-        message = str(getattr(commit, "message", "") or "")
-        found, unnamed = _names(
-            m.group(1) for line in message.splitlines() if (m := _TRAILER.match(line.rstrip("\r")))
+        values, problem = _read(
+            str(getattr(commit, "message", "") or ""), _TRAILER_PREFIXES, email=True
         )
+        if problem and not gap:
+            gap = f"commit {sha} has {problem}"
+        found, unnamed = _names(values)
         names |= found
         if unnamed and not gap:
             gap = f"commit {sha} names {sorted(unnamed)[0]!r}, which is no model"
@@ -131,13 +179,19 @@ def builders(commits: Iterable[Any], body: str | None, *, truncated: bool) -> di
         if found:
             continue
         signed = getattr(commit, "verified", False) is True
-        if signed and getattr(commit, "author_login", "") in BOT_AUTHORS:
+        committed = (
+            getattr(commit, "committer_login", "") == GITHUB_COMMITTER or pr_author in BOT_AUTHORS
+        )
+        if signed and committed and getattr(commit, "author_login", "") in BOT_AUTHORS:
             continue
         if not gap:
             gap = f"commit {sha} names no builder model"
     if not own and not gap:
         gap = "the pull request has no commit of its own, only merges"
-    found, unnamed = _names(m.group(1) for m in _BUILT_BY.finditer(body or ""))
+    values, problem = _read(body or "", _BUILT_BY_PREFIXES, email=False)
+    if problem and not gap:
+        gap = f"the description has {problem}"
+    found, unnamed = _names(values)
     names |= found
     if unnamed and not gap:
         gap = f"the description's Built-by names {sorted(unnamed)[0]!r}, which is no model"
@@ -180,8 +234,10 @@ def pick(settings: Any, evidence: Mapping[str, Any]) -> tuple[str | None, str]:
         gap = str(evidence.get("builder_models_gap") or "not every commit names its builder model")
         return None, f"the change does not name every builder ({gap})"
     named = [str(n) for n in evidence.get("builder_models") or []]
-    own = model_keys(model)
-    clash = [n for n in named if any(same_model(k, o) for k in model_keys(n) for o in own)]
+    # Any version of the reviewer's family is the reviewer's own (a nit of
+    # the #1322 review: 'Fable 4' or 'Fable 05.2' must not slip past).
+    own = {k.split("-")[0] for k in model_keys(model)}
+    clash = [n for n in named if any(k.split("-")[0] in own for k in model_keys(n))]
     if clash:
         return None, f"the change names {', '.join(clash)}, the reviewer's own model"
     return model, f"rule {PER_PR}; the change names {', '.join(named) or 'no model (a signed bot)'}"

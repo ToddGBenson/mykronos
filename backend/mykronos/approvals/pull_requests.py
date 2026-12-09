@@ -210,7 +210,7 @@ async def snapshot(
     # TheHub #62418 (D-184): what the change says built it. Claims, read only
     # to take the agent reviewer away (`pr_reviewer`).
     builders = pr_reviewer.builders(
-        comparison.commits, pr.body, truncated=comparison.commits_truncated
+        comparison.commits, pr.body, truncated=comparison.commits_truncated, pr_author=pr.author
     )
     classes = [f["class"] for f in files]
     if incomplete or not classes:
@@ -1888,6 +1888,28 @@ def _reviewer_refusal(session: Any, from_id: str, evidence: Mapping[str, Any]) -
     return f"no decision approved {from_id} or the approvals it was carried from"
 
 
+#: On a carried request's chain: the reviewer rule refused the carry, and why
+#: (S3 of the #1322 review).
+CARRY_REFUSED = "carry_refused"
+
+
+def _reviewer_allows(
+    session: Any, request_id: str, from_id: str, evidence: Mapping[str, Any]
+) -> bool:
+    """Whether the reviewer rule lets `from_id` carry to `request_id`; a
+    refusal is written on `request_id`'s chain and logged, with its reason."""
+    refused = _reviewer_refusal(session, from_id, evidence)
+    if refused is None:
+        return True
+    reason = f"the reviewer rule (D-184) refuses the carry: {refused}"
+    _append_event(
+        session, request_id, CARRY_REFUSED, "platform",
+        {CARRIED_FROM: from_id, "reason": reason[:2000]},
+    )
+    logger.info("Not carrying %s to %s: %s", from_id, request_id, reason)
+    return False
+
+
 def _paths(files: list[PullRequestFile]) -> set[str]:
     return {p for f in files for p in (f.filename, f.previous_filename) if p}
 
@@ -1994,7 +2016,8 @@ async def carry(
             f"Opened by the platform to carry approval {from_id} from "
             f"{str(evidence.get('head_sha'))[:12]}: when it was opened, {how}. If it is "
             "still pending, the carry did not hold (the base moved meanwhile, a rejection "
-            "came in, or the tier differs) and it needs an ordinary decision."
+            "came in, the tier differs, or the reviewer rule of D-184 does not count the "
+            "approval at this head; its chain says which) and it needs an ordinary decision."
         ),
     )
     snap = dict(request.evidence or {})
@@ -2008,7 +2031,7 @@ async def carry(
             and snap.get("merge_base_sha") == merge_base
             and snap.get("change_class") == evidence.get("change_class")
             and _blocked(session, repo, pr.number, pr.head_sha, from_id) is None
-            and _reviewer_refusal(session, from_id, snap) is None
+            and _reviewer_allows(session, row.id, from_id, snap)
         ):
             row.state = "approved"
             row.decided_at = utcnow()

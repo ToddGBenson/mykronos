@@ -465,7 +465,9 @@ def run_review(
 
         chosen, why = pr_reviewer.pick(settings, req["evidence"] or {})
         if chosen is None:
-            raise ReviewerUnavailableError(
+            # A decision about this request, not an outage: 409, and the
+            # shadow sweep moves on to the next request (B2 of the #1322 review).
+            raise ApprovalError(
                 f"No agent reviewer may review this pull request: {why}. "
                 "The request stays pending for a person."
             )
@@ -652,7 +654,12 @@ def shadow_sweep(
         actor="job:shadow-reviews", role=Role.VIEWER, kind=ActorKind.AUTOMATION
     )
     outcomes: list[ReviewOutcome] = []
-    for request_id in pending[: max(0, limit)]:
+    # `limit` counts reviews started, not requests looked at: a request the
+    # platform refuses to review (a pull request that goes to a person) costs
+    # nothing and must not hold the queue (B2 of the #1322 review).
+    for request_id in pending:
+        if len(outcomes) >= max(0, limit):
+            break
         try:
             outcomes.append(
                 run_review(
