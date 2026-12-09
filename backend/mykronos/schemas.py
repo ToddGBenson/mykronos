@@ -1071,7 +1071,10 @@ class CheckRunReport(BaseModel):
     #: tomorrow, and a check run on the wrong commit is worse than none.
     commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     job: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-    phase: Literal["start", "end"]
+    #: TheHub #62730: `release` gives up this report's `claim` (below) and
+    #: changes nothing on GitHub. pr-gates sends it when a build is aborted,
+    #: so the head is not held until the lease runs out.
+    phase: Literal["start", "end", "release"]
     #: `cancelled` is a lane that could not run to a verdict at all -- the
     #: uploader install failing during a GitHub outage (TheHub #61007) -- so
     #: the check says "nothing was judged" rather than "this commit failed".
@@ -1102,6 +1105,23 @@ class CheckRunReport(BaseModel):
             "cannot close, so no heading, link, image, mention or HTML in it is "
             "rendered. Null, empty, or only spaces, tabs and newlines means no "
             "detail."
+        ),
+    )
+
+    #: TheHub #62730: the run asking to judge this commit, so that two builds
+    #: running at once never judge one commit twice.
+    claim: str | None = Field(
+        default=None,
+        min_length=8,
+        max_length=100,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:+-]*$",
+        description=(
+            "With phase `start`: the run asking to judge this commit, a name unique to "
+            "that run. The answer's `claim` is `granted` when no other run holds the "
+            "commit (or its hold is older than the lease) and `held` when another run "
+            "does; a `held` start changes nothing. With phase `release`: give the claim "
+            "up, if this run still holds it. Any `end` gives up whatever claim the "
+            "commit has. Not accepted with `end`."
         ),
     )
 
@@ -1152,6 +1172,10 @@ class CheckRunReport(BaseModel):
             raise ValueError(
                 "detail is accepted only with phase 'end': a start has no result to describe"
             )
+        if self.phase == "release" and (self.claim is None or self.conclusion is not None):
+            raise ValueError("a release names the claim it gives up, and has no conclusion")
+        if self.phase == "end" and self.claim is not None:
+            raise ValueError("an end gives up any claim on the commit; it names none")
         return self
 
 
@@ -1163,6 +1187,10 @@ class CheckRunAccepted(BaseModel):
     conclusion: str | None
     #: created | updated | unchanged
     outcome: str
+    #: TheHub #62730: `granted` or `held`. The route leaves it out of the body
+    #: when None, so a client that never sends `claim` gets exactly the body it
+    #: always did.
+    claim: str | None = None
 
 
 class HealthResponse(BaseModel):

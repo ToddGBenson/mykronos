@@ -80,6 +80,11 @@ MAX_LANES = 3
 # trivy scan and demo redeploy run here, went back to `dast` for that).
 REMOTE_LANES = {"linux-suites", "linux-pr"}
 REMOTE_TAG = "linux"
+# [TheHub #62730] Remote jobs bounded by `max_in_flight` instead of a serial
+# group: pr-gates runs two builds at once (a serial group forces one). Each
+# counts as that many remote lanes, and like a remote-lane job runs nothing
+# heavy on this host. gate-smoke keeps `linux-pr`.
+REMOTE_PARALLEL = {"pr-gates": 2}
 # Host steps a remote-lane job may run: reports, picks, exports, the image
 # fetch and the verdict checks. Each is capped at 15 minutes.
 LIGHT_HOST_TASKS = {
@@ -292,6 +297,12 @@ def test_every_heavy_job_is_still_in_exactly_one_lane() -> None:
     for name, job in _jobs().items():
         if name in UNSERIALISED:
             continue
+        if name in REMOTE_PARALLEL:
+            assert not job.get("serial_groups") and not job.get("serial"), name
+            assert job.get("max_in_flight") == REMOTE_PARALLEL[name], (
+                f"{name} must be bounded at {REMOTE_PARALLEL[name]} builds in flight"
+            )
+            continue
         lanes = [g for g in job.get("serial_groups") or [] if g != MEMORY_GROUP]
         assert len(lanes) == 1, f"{name} has serial lanes {lanes}; expected exactly one"
 
@@ -317,7 +328,7 @@ def test_a_remote_lane_runs_nothing_heavy_on_this_host() -> None:
     """Otherwise a job in a remote lane escapes every host lane (MAX_LANES)."""
     escaped = []
     for name, job in _jobs().items():
-        if not set(job.get("serial_groups") or []) & REMOTE_LANES:
+        if not set(job.get("serial_groups") or []) & REMOTE_LANES and name not in REMOTE_PARALLEL:
             continue
         for task in _plan_tasks(job.get("plan")):
             if REMOTE_TAG in (task.get("tags") or []):

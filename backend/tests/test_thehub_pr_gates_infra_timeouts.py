@@ -134,7 +134,8 @@ def test_only_on_failure_can_post_failure() -> None:
     for hook in ("on_error", "on_abort", "on_success"):
         for step in _hook_steps(hook):
             if step.get("task") == CHECK:
-                assert step["params"]["CONCLUSION"] != "failure", hook
+                # [TheHub #62730] on_abort's claim release carries no conclusion.
+                assert step["params"].get("CONCLUSION") != "failure", hook
 
 
 # -- A3: the check is posted before the Hub report --------------------------

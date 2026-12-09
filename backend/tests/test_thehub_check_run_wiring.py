@@ -157,7 +157,8 @@ def test_the_report_is_never_retried_and_always_bounded() -> None:
     reporters = _reporters(_doc()["jobs"])
     # 20 since TheHub#349 took `deploy-demo`'s two failure reports out; 23
     # since `pr-gates` (TheHub #61102): its failure, error and success reports.
-    assert len(reporters) == 23
+    # 24 since TheHub #62730: pr-gates' on_abort releases its claim.
+    assert len(reporters) == 24
     for step in reporters:
         assert "attempts" not in step
         assert step.get("timeout")

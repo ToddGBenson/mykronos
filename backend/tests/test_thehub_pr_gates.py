@@ -60,10 +60,11 @@ def _hooks() -> list[dict[str, Any]]:
 
 
 def test_it_runs_on_a_clock_because_no_resource_sees_a_pull_request() -> None:
+    """[TheHub #62730] Every 2m30s, not 10m: test_thehub_pr_gates_throughput.py."""
     plan = _job()["plan"]
-    assert plan[0] == {"get": "ten-minutes", "trigger": True, "attempts": 3}
-    timer = next(r for r in _doc()["resources"] if r["name"] == "ten-minutes")
-    assert timer["type"] == "time" and timer["source"]["interval"] == "10m"
+    assert plan[0] == {"get": "pr-tick", "trigger": True, "attempts": 3}
+    timer = next(r for r in _doc()["resources"] if r["name"] == "pr-tick")
+    assert timer["type"] == "time" and timer["source"]["interval"] == "2m30s"
 
 
 def test_the_code_under_review_gets_no_credential() -> None:
@@ -94,7 +95,8 @@ def test_the_live_definition_is_not_named_pipelines() -> None:
 
 def test_every_report_is_about_the_pull_request_head() -> None:
     reports = [s for s in _hooks() if s.get("task") in ("report-to-hub", "report-check-run")]
-    assert len(reports) == 6
+    # [TheHub #62730] Seven: on_abort's claim release is the seventh.
+    assert len(reports) == 7
     for step in reports + [_job()["plan"][-1]]:
         assert step.get("input_mapping") == {"source": "pr"}, step.get("task")
 
@@ -131,14 +133,34 @@ def _pick_script() -> str:
 
 
 class _Mykronos(BaseHTTPRequestHandler):
+    """`answers` per sha, and [TheHub #62730] MyKronos's claim: the first
+    `claim` to start a sha holds it, any other is answered `held` and changes
+    nothing, and a `release` by the holder gives it up. A sha whose answer is
+    `completed` had an end, which gave any claim up. An answer that sets its
+    own `claim` (a stale or live claim of a run not in this test) wins."""
+
     answers: dict[str, dict[str, Any]] = {}
     posted: list[dict[str, Any]] = []
+    claims: dict[str, str] = {}
 
     def do_POST(self) -> None:  # noqa: N802 - http.server's name
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        type(self).posted.append({"path": self.path, "auth": self.headers["Authorization"], **body})
+        cls = type(self)
+        cls.posted.append({"path": self.path, "auth": self.headers["Authorization"], **body})
+        sha, claim = body["commit_sha"], body.get("claim")
         created = {"outcome": "created", "status": "in_progress", "conclusion": None}
-        answer = type(self).answers.get(body["commit_sha"], created)
+        answer = dict(cls.answers.get(sha, created))
+        if body["phase"] == "release":
+            if cls.claims.get(sha) == claim:
+                del cls.claims[sha]
+        elif body["phase"] == "start" and claim is not None and "claim" not in answer:
+            if answer.get("status") == "completed":
+                cls.claims.pop(sha, None)
+            holder = cls.claims.setdefault(sha, claim)
+            answer["claim"] = "granted" if holder == claim else "held"
+            if holder != claim:
+                answer = {"outcome": "unchanged", "status": "in_progress",
+                          "conclusion": None, "claim": "held"}
         data = json.dumps({"name": "Concourse / thehub", "check_run_id": "1", **answer}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -152,7 +174,7 @@ class _Mykronos(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def mykronos():
-    _Mykronos.answers, _Mykronos.posted = {}, []
+    _Mykronos.answers, _Mykronos.posted, _Mykronos.claims = {}, [], {}
     server = HTTPServer(("127.0.0.1", 0), _Mykronos)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -195,7 +217,7 @@ def _pick(tmp_path: Path, url: str, times: dict[str, int] | None = TIMES,
         (tmp_path / "times").write_text("".join(f"{s} {t}\n" for s, t in times.items()),
                                         encoding="utf-8")
     env = {**os.environ, "PR_REFS": str(tmp_path / "refs"), "PR_PICK": str(tmp_path / "pick"),
-           "PR_TIMES": str(tmp_path / "times"),
+           "PR_TIMES": str(tmp_path / "times"), "PR_CLAIM": str(tmp_path / "claim"),
            "THEHUB_BRANCH": "develop", "MYKRONOS_URL": url, "MYKRONOS_TOKEN": "tok",
            "REPO_FULL_NAME": "ToddGBenson/TheHub"}
     r = subprocess.run([sys.executable, "-I", "-c", _pick_script()], env=env, cwd=tmp_path,
@@ -210,11 +232,15 @@ def test_the_longest_waiting_open_same_repo_head_is_judged_first(tmp_path, mykro
 
     assert pick == f"12 {OPEN_HEAD}\n"
     assert [p["commit_sha"] for p in server.posted] == [OPEN_HEAD]
+    # [TheHub #62730] The start claims the head, in the run's own name.
+    claim = server.posted[0].pop("claim")
+    assert re.fullmatch(r"pr-gates\.\d{8}T\d{6}Z\.[0-9a-f]{12}", claim)
     assert server.posted[0] == {
         "path": "/api/ingest/check-runs", "auth": "Bearer tok",
         "repo_full_name": "ToddGBenson/TheHub", "commit_sha": OPEN_HEAD,
         "job": "pr-gates", "phase": "start", "conclusion": None,
     }
+    assert (tmp_path / "claim").read_text(encoding="utf-8") == claim + "\n"
     assert "#14" in out and "fork" in out
 
 
@@ -241,9 +267,12 @@ def test_a_judged_head_is_remembered_and_not_asked_again(tmp_path, mykronos) -> 
     assert pick == f"10 {OLDER_HEAD}\n"
 
     server.posted.clear()
-    pick, _ = _pick(tmp_path, url)
-    assert pick == f"10 {OLDER_HEAD}\n"
+    pick, out = _pick(tmp_path, url)
     assert [p["commit_sha"] for p in server.posted] == [OLDER_HEAD]
+    # [TheHub #62730] #10 is still in progress under the previous run's
+    # claim, so this run leaves it to that one (test_a_stale_claim_is_resumed
+    # covers a run that died).
+    assert pick == "" and "being judged by another run" in out
 
 
 def test_a_head_that_could_not_be_judged_is_judged_again(tmp_path, mykronos) -> None:
@@ -254,11 +283,90 @@ def test_a_head_that_could_not_be_judged_is_judged_again(tmp_path, mykronos) -> 
     assert pick == f"12 {OPEN_HEAD}\n"
 
 
-def test_a_run_that_died_mid_judgement_is_resumed(tmp_path, mykronos) -> None:
+def test_a_stale_claim_is_resumed(tmp_path, mykronos) -> None:
+    """[TheHub #62730] A run that died mid-judgement left the check in progress
+    and a claim older than the lease: MyKronos grants it to this run, which
+    judges the head again."""
     url, server = mykronos
-    server.answers = {OPEN_HEAD: _unchanged("in_progress", None)}
+    server.answers = {OPEN_HEAD: {**_unchanged("in_progress", None), "claim": "granted"}}
     pick, _ = _pick(tmp_path, url)
     assert pick == f"12 {OPEN_HEAD}\n"
+
+
+def test_a_live_claim_is_skipped(tmp_path, mykronos) -> None:
+    """[TheHub #62730] The other build is judging #12: this one takes #10, and
+    does not remember #12, so it is asked again if that build dies."""
+    url, server = mykronos
+    server.answers = {OPEN_HEAD: {**_unchanged("in_progress", None), "claim": "held"}}
+    pick, out = _pick(tmp_path, url)
+    assert pick == f"10 {OLDER_HEAD}\n"
+    assert "being judged by another run" in out
+    assert OPEN_HEAD not in (tmp_path / "memo" / "judged").read_text(encoding="utf-8")
+
+
+def test_two_concurrent_picks_never_claim_the_same_head(tmp_path, mykronos) -> None:
+    """[TheHub #62730] Two builds in flight, each with its own copy of the
+    memo (a task cache is per build), pick at the same moment."""
+    url, server = mykronos
+    results: dict[str, str] = {}
+
+    def run(name: str) -> None:
+        (tmp_path / name).mkdir()
+        results[name] = _pick(tmp_path / name, url)[0]
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=90)
+    assert sorted(results.values()) == sorted([f"12 {OPEN_HEAD}\n", f"10 {OLDER_HEAD}\n"])
+
+
+def test_a_granted_head_that_needs_no_judgement_is_released(tmp_path, mykronos) -> None:
+    """[TheHub #62730] Granted, then found already judged: the claim goes
+    back at once, so no other run waits out the lease on it."""
+    url, server = mykronos
+    server.answers = {OPEN_HEAD: _unchanged("completed", "success")}
+    pick, _ = _pick(tmp_path, url)
+    assert pick == f"10 {OLDER_HEAD}\n"
+    released = [p for p in server.posted if p["phase"] == "release"]
+    assert [p["commit_sha"] for p in released] == [OPEN_HEAD]
+    assert OPEN_HEAD not in server.claims and server.claims[OLDER_HEAD] == released[0]["claim"]
+
+
+def test_an_old_mykronos_that_refuses_the_claim_is_judged_unclaimed(tmp_path) -> None:
+    """A MyKronos older than #62730 answers `claim` with a 422 (extra=forbid).
+    The pick judges as a single build always did, rather than going red."""
+
+    class Old(BaseHTTPRequestHandler):
+        posted: list[dict[str, Any]] = []
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server's name
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            type(self).posted.append(body)
+            code, answer = (422, {"detail": "extra"}) if "claim" in body else (
+                200, {"name": "n", "check_run_id": "1", "outcome": "created",
+                      "status": "in_progress", "conclusion": None})
+            data = json.dumps(answer).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Old)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        pick, out = _pick(tmp_path, f"http://127.0.0.1:{server.server_port}")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert pick == f"12 {OPEN_HEAD}\n"
+    assert "judges unclaimed" in out
+    assert (tmp_path / "claim").read_text(encoding="utf-8") == ""
 
 
 # -- oldest first (TheHub #62599) ---------------------------------------------
@@ -367,6 +475,8 @@ def test_the_head_times_block_reads_each_open_heads_committer_time(tmp_path) -> 
     times = dict(line.split() for line in (work / "times").read_text().splitlines())
     assert times == {older: "1764000100", newer: "1764000700"}
     assert FORK_HEAD not in (work / "open-heads").read_text()
+    # [TheHub #62730] #9 is closed (no merge ref) though its head is a branch tip.
+    assert "refs/pull/9/" not in (work / "open-heads").read_text()
 
     # A fetch that fails leaves no times and does not fail the pick.
     env["REPO_URI"] = (tmp_path / "missing").as_uri()
@@ -374,6 +484,91 @@ def test_the_head_times_block_reads_each_open_heads_committer_time(tmp_path) -> 
                        capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
     assert (work / "times").read_text() == ""
+
+
+def _times_harness(tmp_path: Path) -> tuple[Any, Path, Path, str, str]:
+    """A TheHub-shaped repository served over file://: develop, two open pull
+    requests (#10 on feat/older, #12 on feat/newer) and a work directory
+    holding the pick's `ls-remote` snapshot of it."""
+    src = tmp_path / "src"
+
+    def g(*args: str, when: str | None = None) -> str:
+        env = {**os.environ}
+        if when:
+            env.update(GIT_COMMITTER_DATE=when, GIT_AUTHOR_DATE=when)
+        return subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True,
+                              check=True, env=env).stdout.strip()
+
+    src.mkdir()
+    g("init", "-q", "-b", "develop")
+    g("config", "user.email", "b@example.test")
+    g("config", "user.name", "b")
+    g("config", "uploadpack.allowFilter", "true")
+    g("config", "uploadpack.allowAnySHA1InWant", "true")
+    g("commit", "-q", "--allow-empty", "-m", "base", when="@1764000000 +0000")
+    g("checkout", "-q", "-b", "feat/older")
+    g("commit", "-q", "--allow-empty", "-m", "older", when="@1764000100 +0000")
+    older = g("rev-parse", "HEAD")
+    g("checkout", "-q", "-b", "feat/newer", "develop")
+    g("commit", "-q", "--allow-empty", "-m", "newer", when="@1764000700 +0000")
+    newer = g("rev-parse", "HEAD")
+    for n, sha in ((10, older), (12, newer)):
+        g("update-ref", f"refs/pull/{n}/head", sha)
+        g("update-ref", f"refs/pull/{n}/merge", sha)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "refs").write_text(g("show-ref").replace(" ", "\t") + "\n", encoding="utf-8")
+    return g, src, work, older, newer
+
+
+def _run_times_block(src: Path, work: Path) -> subprocess.CompletedProcess[str]:
+    block = _times_block().replace("/tmp/", work.as_posix() + "/")
+    env = {**os.environ, "REPO_URI": src.as_uri(), "ssh_cmd": ""}
+    return subprocess.run([shutil.which("bash") or "bash", "-euo", "pipefail", "-c", block],
+                          env=env, cwd=work, capture_output=True, text=True, timeout=120)
+
+
+def test_head_times_log_never_lazy_fetches(tmp_path) -> None:
+    """[TheHub #62730, #1253 review] #10 is pushed to between `ls-remote` and
+    the times fetch: the fetch brings the new commit, and the head the
+    snapshot names is not in the scratch repository. `git log` must not fetch
+    it from the promisor remote (no deploy key, outside the 120 s timeout): it
+    has no time, and the pick orders it after the dated heads."""
+    if not (shutil.which("git") and shutil.which("bash")):
+        pytest.skip("git and bash are required")
+    g, src, work, older, newer = _times_harness(tmp_path)
+    g("checkout", "-q", "feat/older")
+    g("update-ref", "refs/keep/older", older)  # still served, if anything asked
+    g("commit", "-q", "--allow-empty", "-m", "pushed again", when="@1764000900 +0000")
+    g("update-ref", "refs/pull/10/head", g("rev-parse", "HEAD"))
+
+    r = _run_times_block(src, work)
+    assert r.returncode == 0, r.stdout + r.stderr
+    times = dict(line.split() for line in (work / "times").read_text().splitlines())
+    assert times == {newer: "1764000700"}, "the moved head was lazily fetched"
+
+
+def test_the_head_times_log_is_told_never_to_lazy_fetch() -> None:
+    """The static twin: the variable on the very command, not the job."""
+    assert 'GIT_NO_LAZY_FETCH=1 git -C /tmp/dates log -1 --format=%ct "$sha"' in _times_block()
+
+
+def test_fetch_list_excludes_closed_prs(tmp_path) -> None:
+    """[TheHub #62730, #1253 review] A closed pull request (no merge ref) whose
+    head is still a branch tip is not fetched for a time: the `(m in merge)`
+    half of the open-heads filter, which no test held."""
+    if not (shutil.which("git") and shutil.which("bash")):
+        pytest.skip("git and bash are required")
+    g, src, work, older, newer = _times_harness(tmp_path)
+    # #12 is closed: GitHub drops its merge ref; feat/newer stays a branch tip.
+    g("update-ref", "-d", "refs/pull/12/merge")
+    (work / "refs").write_text(g("show-ref").replace(" ", "\t") + "\n", encoding="utf-8")
+
+    r = _run_times_block(src, work)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (work / "open-heads").read_text().split() == ["refs/pull/10/head", older]
+    assert dict(line.split() for line in (work / "times").read_text().splitlines()) == {
+        older: "1764000100"}
 
 
 def test_the_fetch_is_by_the_sha_the_check_was_started_on() -> None:
@@ -438,10 +633,14 @@ def test_a_tick_that_judged_nothing_files_nothing_in_thehub(tmp_path) -> None:
 # -- what stays from the integration tier's time (TheHub #61110, #61636) -----
 
 
-def test_it_runs_in_the_remote_pr_lane() -> None:
-    """Since TheHub #61760 on the remote `linux` workers in its own lane,
-    `linux-pr` (with gate-smoke), so it holds no host lane."""
-    assert set(_job()["serial_groups"]) == {"linux-pr"}
+def test_it_runs_two_builds_at_once_and_gate_smoke_keeps_the_pr_lane() -> None:
+    """Since TheHub #61760 on the remote `linux` workers, holding no host lane.
+    [TheHub #62730] Two builds in flight, not the `linux-pr` serial group
+    (which forces one); gate-smoke keeps that lane to itself."""
+    assert "serial_groups" not in _job()
+    assert _job()["max_in_flight"] == 2
+    smoke = next(j for j in _doc()["jobs"] if j["name"] == "gate-smoke")
+    assert smoke["serial_groups"] == ["linux-pr"]
 
 
 def test_the_report_hooks_downgrade_an_infra_marker() -> None:
