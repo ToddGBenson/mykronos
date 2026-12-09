@@ -2,11 +2,13 @@
 pre-baked image (TheHub #62689).
 
 Measured 2026-12-09 from Concourse build logs, ranked by worker minutes a
-day: thehub/sast (166 s of installs a build, 5.5 builds a day),
-thehub/dependencies (147 s, 4.5 a day) and mykronos/sast (220 s, 2.2 a day)
-were the three most expensive lanes after thehub/unit, which 62438/62722
-own. Their tasks ran apt for git/curl/jq, pip for semgrep and the mykronos
-uploader, and curl for osv-scanner and syft, every build.
+day: thehub/sast (166 s of installs a build, 5.5 builds a day, 15 min/day),
+thehub/dependencies (147 s, 4.5 a day, 11 min/day) and thehub/containers
+(77 s, 4.6 a day, 6 min/day). thehub/unit (62438/62722 own it) and
+mykronos/sast (its semgrep task runs on a `linux` remote worker, which
+cannot reach the local registry) are left out. Their tasks ran apt for
+git/curl/jq, pip for semgrep and the mykronos uploader, and curl for
+osv-scanner and syft, every build.
 
 They now run on ONE image, `mykronos/ci-scan`, from the local registry and
 pinned by digest:
@@ -14,7 +16,7 @@ pinned by digest:
   AC2  no task in those lanes runs apt, apk, pip or a release download at
        run time, over the rendered pipelines (anchors expanded, hooks
        walked); each task that did runs on the ci-scan resource, pinned by
-       digest, one pin in both pipelines and the compose recipe;
+       digest, one pin in the pipeline and the compose recipe;
        image-refresh rebuilds it and the containers lane scans it.
 
 PSScriptAnalyzer's `Install-Module` from the PowerShell Gallery (the
@@ -41,8 +43,9 @@ DOCKERFILE = ROOT / "deploy" / "images" / "ci-scan" / "Dockerfile"
 LANES = {
     ("thehub", "sast"): {"semgrep", "upload-psscriptanalyzer"},
     ("thehub", "dependencies"): {"osv-scanner", "sbom-and-evidence"},
-    ("mykronos", "sast"): {"semgrep", "upload-psscriptanalyzer", "upload-semgrep"},
+    ("thehub", "containers"): {"upload"},
 }
+PIPELINE_NAMES = ("thehub",)
 #: Runs `Install-Module` on the pwsh image: not apt/apk/pip, a follow-up.
 NOT_CONVERTED = {"psscriptanalyzer"}
 
@@ -123,7 +126,8 @@ def _resource(pipeline: str) -> dict[str, Any]:
 @pytest.mark.parametrize(("pipeline", "job"), sorted(LANES))
 def test_the_inventory_still_finds_every_converted_task(pipeline: str, job: str) -> None:
     names = {t["task"] for t in _tasks(pipeline, job)}
-    assert LANES[(pipeline, job)] <= names, f"{pipeline}/{job}: missing {LANES[(pipeline, job)] - names}"
+    want = LANES[(pipeline, job)]
+    assert want <= names, f"{pipeline}/{job}: missing {want - names}"
 
 
 @pytest.mark.parametrize(("pipeline", "job"), sorted(LANES))
@@ -151,7 +155,7 @@ def test_every_converted_task_runs_on_the_ci_scan_resource(pipeline: str, job: s
     assert RESOURCE in gets, f"{pipeline}/{job} never fetches `{RESOURCE}`"
 
 
-@pytest.mark.parametrize("pipeline", ["mykronos", "thehub"])
+@pytest.mark.parametrize("pipeline", PIPELINE_NAMES)
 def test_the_resource_is_the_local_registry_pinned_by_digest(pipeline: str) -> None:
     res = _resource(pipeline)
     assert res["type"] == "registry-image"
@@ -165,11 +169,23 @@ def test_the_resource_is_the_local_registry_pinned_by_digest(pipeline: str) -> N
 
 def _pins() -> set[tuple[str, str]]:
     return {(str(_resource(p)["source"]["tag"]), _resource(p)["version"]["digest"])
-            for p in ("mykronos", "thehub")}
+            for p in PIPELINE_NAMES}
 
 
-def test_both_pipelines_pin_one_image() -> None:
+def test_one_image_is_pinned() -> None:
     assert len(_pins()) == 1, f"more than one ci-scan pinned: {sorted(_pins())}"
+
+
+def test_no_remote_linux_task_runs_on_it() -> None:
+    """A `linux` worker cannot reach the local registry, so the image is for
+    host tasks only (test_concourse_worker_tags.py holds the general rule)."""
+    offenders = sorted(
+        f"{p}/{job}/{t['task']}"
+        for p in ("mykronos", "thehub", "personal-soc")
+        for job in (j["name"] for j in _doc(p)["jobs"])
+        for t in _tasks(p, job) if t.get("image") == RESOURCE and "linux" in (t.get("tags") or [])
+    )
+    assert not offenders, offenders
 
 
 def test_the_pin_is_what_delivery_pushed_not_the_placeholder() -> None:
@@ -220,7 +236,8 @@ def test_the_image_bakes_the_uploader_at_the_pipelines_ref() -> None:
     text = DOCKERFILE.read_text(encoding="utf-8")
     assert re.search(r"(?m)^FROM \$\{BASE_IMAGE\}$", text)
     refs = {
-        name: yaml.safe_load((ROOT / f"deploy/concourse/vars/{name}.yml").read_text())["mykronos-ref"]
+        name: yaml.safe_load((
+            ROOT / f"deploy/concourse/vars/{name}.yml").read_text())["mykronos-ref"]
         for name in ("mykronos", "thehub")
     }
     assert len(set(refs.values())) == 1, refs
@@ -234,8 +251,11 @@ def _anchor(pipeline: str) -> str:
     return str(_doc(pipeline)["anchors"]["check_baked_uploader"])
 
 
-def test_the_ref_check_is_one_text_in_both_pipelines() -> None:
-    assert _anchor("mykronos") == _anchor("thehub")
+def test_the_ref_check_refuses_a_stale_image_as_infrastructure() -> None:
+    text = _anchor("thehub")
+    assert "/usr/local/share/ci-scan/mykronos-ref" in text
+    assert re.search(r'\[ "\$baked" = "\$\{MYKRONOS_REF\}" \]', text)
+    assert "INFRASTRUCTURE, NOT A VERDICT" in text and text.rstrip().endswith("exit 75")
 
 
 @pytest.mark.parametrize(("pipeline", "job"), sorted(LANES))
@@ -260,7 +280,7 @@ def test_a_task_on_ci_scan_calls_no_pip() -> None:
     pip = re.compile(r"(?<![\w.-])pip3?(?![\w-])")
     offenders = sorted(
         f"{p}/{job}/{t['task']}"
-        for p in ("mykronos", "thehub") for job in (j["name"] for j in _doc(p)["jobs"])
+        for p in PIPELINE_NAMES for job in (j["name"] for j in _doc(p)["jobs"])
         for t in _tasks(p, job) if t.get("image") == RESOURCE and pip.search(_script(t))
     )
     assert not offenders, offenders

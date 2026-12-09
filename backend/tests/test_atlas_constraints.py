@@ -390,8 +390,11 @@ def test_the_sbom_scan_shares_the_declared_scans_upload() -> None:
     assert "/tmp/results/osv-sbom.sarif" in osv
     # Generated SBOM preferred, committed environment SBOM second.
     assert osv.index("/tmp/sbom/generated.cdx.json") < osv.index("docs/sbom/latest-python.cdx.json")
-    # Syft is checksummed where it now runs.
-    assert "sha256sum -c -" in osv[osv.index("syft.tar.gz") :]
+    # Syft is baked into the ci-scan image (TheHub #62689), checksummed there.
+    assert "syft scan dir:." in osv and "syft.tar.gz" not in osv
+    image = PIPELINE.parents[2] / "images" / "ci-scan" / "Dockerfile"
+    dockerfile = image.read_text(encoding="utf-8")
+    assert "sha256sum -c -" in dockerfile[dockerfile.index("syft.tar.gz") :]
     # One upload, one tool tag: a second osv-scanner ScanRun per commit would
     # halve the reconcile guarantee (B-051).
     uploads = [s for s in scripts.values() if "python -m mykronos.upload" in s]

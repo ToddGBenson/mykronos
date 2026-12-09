@@ -724,12 +724,12 @@ services:
       args: { MYKRONOS_REF: v18 }
     profiles: [ci-tools]
 
-  # [TheHub #62689] The judging toolchain of thehub/sast, thehub/dependencies
-  # and mykronos/sast, baked (deploy/images/ci-scan), not a service: the
-  # profile keeps `up` from starting it. The recipe is how image-refresh
+  # [TheHub #62689] The toolchain of thehub/sast, thehub/dependencies and
+  # thehub/containers' upload, baked (deploy/images/ci-scan), not a service:
+  # the profile keeps `up` from starting it. The recipe is how image-refresh
   # rebuilds it and the containers lane scans it; the tag and digest are the
-  # `ci-scan` resource's in both pipelines, and test_ci_scan_image.py holds
-  # the three to one value and MYKRONOS_REF to the pipelines' mykronos-ref.
+  # `ci-scan` resource's in thehub.yml, and test_ci_scan_image.py holds the
+  # two to one value and MYKRONOS_REF to the pipelines' mykronos-ref.
   ci-scan:
     image: ${REGISTRY:-localhost:5000}/mykronos/ci-scan:1-p20261209@sha256:0000000000000000000000000000000000000000000000000000000000000000
     x-mykronos-role: tool

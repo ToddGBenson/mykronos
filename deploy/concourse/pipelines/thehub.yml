@@ -138,13 +138,14 @@ resources:
       branch: ((thehub-branch))
       private_key: ((source-deploy-key))
 
-  # [TheHub #62689] The judging toolchain of sast and dependencies, baked:
-  # git, curl, jq, semgrep, osv-scanner, syft and the mykronos uploader at
-  # ((mykronos-ref)) (deploy/images/ci-scan). Pinned by digest here, in the
-  # other pipeline and on the `ci-scan` recipe in docker-compose.yml, which
-  # is how image-refresh rebuilds it and the containers lane scans it;
-  # backend/tests/test_ci_scan_image.py holds the three to one value. A
-  # `get` on this host, like `python`, so a [linux] task gets it streamed.
+  # [TheHub #62689] The toolchain of sast, dependencies and the containers
+  # upload, baked: git, curl, jq, semgrep, osv-scanner, syft and the mykronos
+  # uploader at ((mykronos-ref)) (deploy/images/ci-scan). Pinned by digest
+  # here and on the `ci-scan` recipe in docker-compose.yml, which is how
+  # image-refresh rebuilds it and the containers lane scans it;
+  # backend/tests/test_ci_scan_image.py holds the two to one value. Never
+  # for a `linux` remote task: that host cannot reach this registry
+  # (test_concourse_worker_tags.py), so only host tasks run on it.
   - name: ci-scan
     type: registry-image
     icon: shield-search
@@ -588,7 +589,7 @@ anchors:
   # refuses to go on when that is not the pipeline's MYKRONOS_REF: a stale
   # image is an outage, never a scan run with an older uploader. It exits 75
   # and leaves infra/reason exactly as the installer does when GitHub is
-  # down. Identical in every pipeline file; test_ci_scan_image.py holds it.
+  # down. test_ci_scan_image.py holds where it runs.
   check_baked_uploader: &check_baked_uploader |
     set -u
     baked="$(cat /usr/local/share/ci-scan/mykronos-ref 2>/dev/null || true)"
@@ -6738,7 +6739,7 @@ jobs:
         attempts: *retry_fetch
         trigger: true
         passed: [build]
-      - get: python
+      - get: ci-scan
         attempts: *retry_fetch
       - get: trivy
         attempts: *retry_fetch
@@ -6976,7 +6977,7 @@ jobs:
           task: upload
           container_limits: {cpu: 512}
           timeout: 10m
-          image: python
+          image: ci-scan
           params: *mykronos_env
           config:
             platform: linux
@@ -6987,12 +6988,8 @@ jobs:
                 - -ec
                 - |
                   set -euo pipefail
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  apt-get update -qq && apt-get install -y -qq git >/dev/null
-                  bash -c "$MYKRONOS_INSTALL_UPLOADER"
+                  # git and the uploader are baked into ci-scan (TheHub #62689).
+                  bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                   python -c "import json,importlib.metadata as m;t=m.distribution('mykronos').read_text('direct_url.json');print('mykronos uploader @', json.loads(t).get('vcs_info',{}).get('commit_id','unknown')[:12] if t else '(local install)')" || echo "mykronos uploader @ (could not resolve)"
                   # TheHub #60929: stamp the thehub image's report with the
                   # build SHA it records, so the adapter reports an image that

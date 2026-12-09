@@ -342,9 +342,10 @@ def test_every_apt_task_forces_ipv4_first() -> None:
         + " -- discovery broke, so a green result here means nothing. "
         f"Found: {inspected}"
     )
-    assert sum(inspected.values()) >= 50, (
+    # TheHub #62689: 51 -> 46, five scripts moved to the pre-baked ci-scan image.
+    assert sum(inspected.values()) >= 45, (
         f"Only {sum(inspected.values())} apt-running scripts were found, against "
-        "51 since TheHub #62389. A drop that large is discovery breaking, not "
+        "46 since TheHub #62689. A drop that large is discovery breaking, not "
         f"lanes being removed. Found: {inspected}"
     )
 

@@ -1,10 +1,10 @@
-# The judging toolchain of the three lanes that paid most for installing it
-# at run time (TheHub #62689): thehub/sast, thehub/dependencies and
-# mykronos/sast. Measured from Concourse build logs on 2026-12-09, those
-# lanes spent 166 s, 147 s and 220 s of every build on apt, pip and
-# release downloads before (and between) their scans: about 34 minutes of
-# worker time a day between them. The record is in the pull request that
-# added this file.
+# The toolchain of the three lanes that paid most for installing it at run
+# time (TheHub #62689): thehub/sast, thehub/dependencies and thehub/containers
+# (its upload). Measured from Concourse build logs on 2026-12-09, those lanes
+# spent 166 s, 147 s and 77 s of every build on apt, pip and release
+# downloads: about 32 minutes of worker time a day between them. The record
+# is in the pull request that added this file. Host tasks only: a `linux`
+# remote worker cannot reach the local registry this is pinned in.
 #
 # What is baked, and what the tasks used to fetch each run:
 #   git, curl, jq           apt-get update && apt-get install, every task

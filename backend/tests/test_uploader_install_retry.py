@@ -49,7 +49,11 @@ PARAM = "MYKRONOS_INSTALL_UPLOADER"
 # linux-3 holding no token, and `report-dast` on this host installs and uploads.
 # thehub.yml 18 -> 17 in TheHub #62655: derive-estate-images runs on the
 # ci-tools image, which carries mykronos.estate_images, and installs nothing.
-CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 17, "personal-soc.yml": 7}
+# thehub.yml 17 -> 12 in TheHub #62689: sast's semgrep and
+# upload-psscriptanalyzer, dependencies' osv-scanner and sbom-and-evidence and
+# containers' upload run on the ci-scan image, which carries the uploader, and
+# check its baked ref instead of installing it.
+CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 12, "personal-soc.yml": 7}
 
 #: The only tasks that may declare `infra`, and why each is safe: each runs
 #: before anything in its job reaches a verdict, so a failed install there means
