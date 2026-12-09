@@ -269,15 +269,24 @@ POST /api/agents/credentials     {"family", "purpose": "verifier", "ttl_hours"}
 
 It is deny-by-default (TheHub #62766). It may make the GETs in
 `mykronos.gate.AGENT_READ` (the approvals and their evidence and chain, risk
-acceptances, the briefings, triage, a finding, and a repository's findings,
-open findings, scan health and risk acceptances, and `whoami`) and nothing
-else. Every other request is a 403 before routing, whatever else it carries:
-alone, beside the perimeter token, on an exempt path, or on a host with no
-gate. It is served as a viewer, so raw output is withheld, and it cannot
-approve, decide, disposition, accept a risk, or mint. Alone it reads from the
-host directly; through the tunnel the perimeter token is still wanted. Every
-refused request is in the audit log as `verifier.refused`, or as
-`perimeter.agent_refused` where the perimeter refused it first.
+acceptances, the briefings, triage, a finding, a repository's findings,
+open findings, scan health and risk acceptances, the agent scorecard, and
+`whoami`) and nothing else. Every other request is a 403 before routing,
+whatever else it carries: alone, beside the perimeter token, on an exempt
+path, or on a host with no gate. It is served as a viewer, so raw output is
+withheld, and it cannot approve, decide, disposition, accept a risk, or mint.
+Alone it reads from the host directly; through the tunnel the perimeter token
+is still wanted. Every refused request is in the audit log as
+`verifier.refused`, or as `perimeter.agent_refused` where the perimeter
+refused it first.
+
+The agent scorecard, `GET /api/agent/scorecard`, is on that list because it
+is the record a delegation rests on (spec 36 §6): an agent checking whether a
+delegate's work is trusted reads the numbers the operator reads. It is counts
+per model family and instance, never an approver's rationale, a requester's
+statement or a reviewer's note. It is the only path under `/api/agent` on the
+list (TheHub #63161). A `security-champion` or `delivery` credential reads
+the same list on its own at the perimeter (TheHub #61954).
 
 Mint guesses nothing about a purpose, because a near miss of `verifier` would
 be issued as an agent that may write. A purpose must be printable ASCII: an

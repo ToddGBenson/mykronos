@@ -11,6 +11,7 @@ version: "agent-purposes-v1.0"
 # if an entry names a route it does not serve.
 route_groups:
   agent-read:                    # what gate.AGENT_READ admits today, as route keys
+    - "GET /api/agent/scorecard"   # TheHub #63161: the record a delegation rests on; counts only
     - "GET /api/agents/whoami"
     - "GET /api/approvals"
     - "GET /api/approvals/delegations"

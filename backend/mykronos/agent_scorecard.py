@@ -32,6 +32,7 @@ Gathering (`gather`) is separate from computing (`compute`), the split
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -42,6 +43,7 @@ from sqlalchemy import select
 
 from mykronos.approvals.engine import retired_after_approval
 from mykronos.approvals.policy import ApprovalPolicy
+from mykronos.daily_briefing import _error as _failure_kind
 from mykronos.db.models import (
     AgentCredential,
     ApprovalDecision,
@@ -49,6 +51,8 @@ from mykronos.db.models import (
     AuditLogEntry,
     TriageState,
 )
+
+logger = logging.getLogger(__name__)
 
 #: Metric states. See the module docstring.
 COMPUTED = "computed"
@@ -804,7 +808,11 @@ def _read(label: str, unknown: list[tuple[str, str]], fn: Any) -> Any:
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001 - reported as unknown, not as none
-        unknown.append((label, f"{type(exc).__name__}: {exc}"[:300]))
+        # The reader is told the kind of failure, never its text, which can
+        # carry a query, a table, a connection target or a path
+        # (`daily_briefing._error`). The text goes to the server's log.
+        logger.warning("Scorecard source %r could not be read", label, exc_info=True)
+        unknown.append((label, _failure_kind(exc)))
         return None
 
 

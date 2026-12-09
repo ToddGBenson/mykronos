@@ -124,6 +124,9 @@ OTHER_GETS = [f"{m} {p}" for m, p in SERVED if m == "GET" and f"{m} {p}" not in 
 #: here on purpose, because adding one widens what a verifier may read.
 READ_ROUTES = frozenset(
     {
+        # [TheHub #63161] The record a delegation rests on: counts, never a
+        # rationale or a note (test_agent_read_scorecard.py pins its keys).
+        "GET /api/agent/scorecard",
         "GET /api/agents/whoami",
         "GET /api/approvals",
         "GET /api/approvals/delegations",

@@ -156,7 +156,8 @@ route_groups:
   agent-read:                    # what gate.AGENT_READ admits today, as route keys
     - "GET /api/agents/whoami"
     - "GET /api/approvals"
-    # ... the 21 routes test_verifier_purpose.py pins as READ_ROUTES
+    # ... the routes test_verifier_purpose.py pins as READ_ROUTES
+    # (21 when this was decided; 22 since TheHub #63161 added GET /api/agent/scorecard)
   review-requests:
     - "POST /api/approvals/pull-requests"
   sub-agents:
