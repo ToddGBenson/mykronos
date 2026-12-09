@@ -588,17 +588,27 @@ anchors:
   # installing it. The image records the ref it was built from, and this
   # refuses to go on when that is not the pipeline's MYKRONOS_REF: a stale
   # image is an outage, never a scan run with an older uploader. It exits 75
-  # and leaves infra/reason exactly as the installer does when GitHub is
-  # down. test_ci_scan_image.py holds where it runs.
+  # and writes infra/reason as the installer does when GitHub is down, so the
+  # job reports `errored`, not `failed`. Only a task that declares `infra`
+  # gets that, and only the first task of a job may (a marker after a real
+  # failing scan would launder it): sast's semgrep and dependencies'
+  # osv-scanner run this check FIRST and declare it. The later tasks (sast's
+  # upload-psscriptanalyzer, sbom-and-evidence, containers' upload, which
+  # follows trivy) declare none and say so: their check reports failure.
+  # test_ci_scan_image.py holds where it runs.
   check_baked_uploader: &check_baked_uploader |
     set -u
     baked="$(cat /usr/local/share/ci-scan/mykronos-ref 2>/dev/null || true)"
     if [ -n "$baked" ] && [ "$baked" = "${MYKRONOS_REF}" ]; then exit 0; fi
     reason="INFRASTRUCTURE, NOT A VERDICT: the ci-scan image carries the mykronos uploader at '${baked:-nothing}', not this pipeline's ${MYKRONOS_REF}, so nothing on this commit was judged. Rebuild and pin ci-scan at ${MYKRONOS_REF} (deploy/images/ci-scan, TheHub #62689)."
     echo "::error:: ${reason}" >&2
+    wrote_infra=0
     for dir in infra ../infra; do
-      if [ -d "$dir" ]; then printf '%s\n' "$reason" > "$dir/reason"; break; fi
+      if [ -d "$dir" ]; then printf '%s\n' "$reason" > "$dir/reason"; wrote_infra=1; break; fi
     done
+    if [ "$wrote_infra" -eq 0 ]; then
+      echo "::error:: this task declares no infra output, so the check reports failure, not cancelled. Nothing was judged either way." >&2
+    fi
     exit 75
 
   # -- A `linux` step that never ran (operator decision 2026-11-16) ------
@@ -6205,12 +6215,16 @@ jobs:
         config:
           platform: linux
           inputs: [{ name: source }]
+          # TheHub #62689: a stale ci-scan image is infrastructure, checked
+          # before anything is scanned, so this task may say so.
+          outputs: [{ name: infra }]
           run:
             path: bash
             args:
               - -ec
               - |
                 set -uo pipefail
+                bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                 cd source
                 mkdir -p /tmp/results
 
@@ -6249,7 +6263,6 @@ jobs:
                   exit "$rc"
                 fi
 
-                bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                 python -c "import json,importlib.metadata as m;t=m.distribution('mykronos').read_text('direct_url.json');print('mykronos uploader @', json.loads(t).get('vcs_info',{}).get('commit_id','unknown')[:12] if t else '(local install)')" || echo "mykronos uploader @ (could not resolve)"
                 MYKRONOS_JOB=sast python -m mykronos.upload \
                   --capability sast --tool semgrep \
@@ -6388,13 +6401,15 @@ jobs:
         config:
           platform: linux
           inputs: [{ name: source }]
-          outputs: [{ name: evidence }, { name: sbom-out }]
+          # TheHub #62689: `infra`, as the ci-scan check runs before any scan.
+          outputs: [{ name: evidence }, { name: sbom-out }, { name: infra }]
           run:
             path: bash
             args:
               - -ec
               - |
                 set -uo pipefail
+                bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                 cd source
                 mkdir -p /tmp/results
 
@@ -6553,7 +6568,6 @@ jobs:
                 # ScanRun's `failure` status is what says the picture is
                 # incomplete.
 
-                bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                 python -c "import json,importlib.metadata as m;t=m.distribution('mykronos').read_text('direct_url.json');print('mykronos uploader @', json.loads(t).get('vcs_info',{}).get('commit_id','unknown')[:12] if t else '(local install)')" || echo "mykronos uploader @ (could not resolve)"
                 MYKRONOS_JOB=dependencies python -m mykronos.upload \
                   --capability atlas --tool osv-scanner \

@@ -26,7 +26,9 @@ left for the follow-up list on the pull request.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -251,17 +253,109 @@ def _anchor(pipeline: str) -> str:
     return str(_doc(pipeline)["anchors"]["check_baked_uploader"])
 
 
-def test_the_ref_check_refuses_a_stale_image_as_infrastructure() -> None:
-    text = _anchor("thehub")
-    assert "/usr/local/share/ci-scan/mykronos-ref" in text
-    assert re.search(r'\[ "\$baked" = "\$\{MYKRONOS_REF\}" \]', text)
-    assert "INFRASTRUCTURE, NOT A VERDICT" in text and text.rstrip().endswith("exit 75")
+CHECK = 'bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"'
+REF_FILE = "/usr/local/share/ci-scan/mykronos-ref"
+
+#: The first ci-scan task of each job: it checks before anything is scanned,
+#: so it declares `infra` and a stale image reads `errored`. The rest follow a
+#: verdict (a marker there would launder a real failure) and declare none.
+INFRA_DECLARERS = {("thehub", "sast", "semgrep"), ("thehub", "dependencies", "osv-scanner")}
+
+
+def _run_check(
+    tmp_path: Path, baked: str | None, with_infra: bool
+) -> subprocess.CompletedProcess[str]:
+    ref_file = tmp_path / "mykronos-ref"
+    if baked is not None:
+        ref_file.write_text(baked + "\n", encoding="utf-8")
+    script = _anchor("thehub").replace(REF_FILE, ref_file.as_posix())
+    assert script != _anchor("thehub"), "the check no longer reads the image's ref file"
+    if with_infra:
+        (tmp_path / "infra").mkdir()
+    return subprocess.run(
+        ["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={**os.environ, "MYKRONOS_REF": "v18"},
+    )
+
+
+def test_a_matching_ref_passes_and_marks_nothing(tmp_path: Path) -> None:
+    r = _run_check(tmp_path, "v18", with_infra=True)
+    assert r.returncode == 0, r.stderr
+    assert not (tmp_path / "infra" / "reason").exists()
+
+
+@pytest.mark.parametrize("baked", ["v17", "", None])
+def test_a_stale_or_missing_ref_is_infrastructure_with_the_marker(
+    tmp_path: Path, baked: str | None
+) -> None:
+    r = _run_check(tmp_path, baked, with_infra=True)
+    assert r.returncode == 75
+    reason = (tmp_path / "infra" / "reason").read_text(encoding="utf-8")
+    assert reason.startswith("INFRASTRUCTURE, NOT A VERDICT") and "v18" in reason
+
+
+def test_without_the_infra_output_it_says_the_check_reports_failure(tmp_path: Path) -> None:
+    r = _run_check(tmp_path, "v17", with_infra=False)
+    assert r.returncode == 75
+    assert "declares no infra output" in r.stderr
+
+
+def test_only_the_first_ci_scan_task_of_a_job_declares_infra_and_it_checks_first() -> None:
+    declared = set()
+    for pipeline, job in LANES:
+        plan = _job(pipeline, job)["plan"]
+        for task in _tasks(pipeline, job):
+            outputs = (task.get("config") or {}).get("outputs") or []
+            if task.get("image") == RESOURCE and any(o.get("name") == "infra" for o in outputs):
+                declared.add((pipeline, job, task["task"]))
+                commands = [ln.strip() for ln in _script(task).splitlines()
+                            if ln.strip() and not ln.strip().startswith(("set ", "-"))]
+                assert commands[0] == CHECK, f"{job}/{task['task']} scans before it checks"
+                index = next(i for i, s in enumerate(plan) if s.get("task") == task["task"])
+                for step in plan[:index]:
+                    assert "get" in step or step.get("task") == "preflight", (
+                        f"{job}: {step} runs before {task['task']}"
+                    )
+    assert declared == INFRA_DECLARERS
+
+
+def test_every_python_package_in_the_image_is_pinned_and_hashed() -> None:
+    script = _instructions(DOCKERFILE.read_text(encoding="utf-8"))
+    for line in re.findall(r"pip\s+install\b[^&]*", script):
+        assert "--require-hashes" in line or "--no-deps" in line, line
+    for name in ("semgrep-requirements.txt", "uploader-requirements.txt"):
+        text = (DOCKERFILE.parent / name).read_text(encoding="utf-8")
+        assert f"-r /tmp/ci-scan/{name}" in script, name
+        blocks = re.split(r"\n(?=[A-Za-z0-9])", text)
+        pins = [b for b in blocks if re.match(r"[A-Za-z0-9][\w.-]*==", b)]
+        assert len(pins) > 10, name
+        for block in pins:
+            assert "--hash=sha256:" in block, f"{name}: {block.splitlines()[0]} has no hash"
+    semgrep = (DOCKERFILE.parent / "semgrep-requirements.txt").read_text(encoding="utf-8")
+    assert re.search(r"(?m)^semgrep==1\.97\.0 ", semgrep)
+    assert re.search(r"(?m)^setuptools==(7[89]|80)\.", semgrep), "setuptools must stay below 81"
+
+
+def test_the_uploader_lock_is_the_backend_lock_at_the_ref() -> None:
+    """Byte for byte `git show <ref>:backend/requirements.txt`, when the tag is
+    here to read; otherwise at least the same compile header."""
+    ref = str(_compose_service()["x-mykronos-build"]["args"]["MYKRONOS_REF"])
+    ours = (DOCKERFILE.parent / "uploader-requirements.txt").read_bytes()
+    assert ours.startswith(b"# This file was autogenerated by uv")
+    assert b"--python-version 3.13 --python-platform x86_64-manylinux_2_28" in ours.split(b"\n")[1]
+    shown = subprocess.run(
+        ["git", "-C", str(ROOT), "show", f"{ref}:backend/requirements.txt"],
+        capture_output=True, timeout=30,
+    )
+    if shown.returncode != 0:
+        pytest.skip(f"tag {ref} is not in this clone")
+    assert shown.stdout.replace(b"\r\n", b"\n") == ours.replace(b"\r\n", b"\n")
 
 
 @pytest.mark.parametrize(("pipeline", "job"), sorted(LANES))
 def test_every_uploader_run_on_ci_scan_checks_the_baked_ref_first(pipeline: str, job: str) -> None:
     """A stale image is an outage, never a scan run with an older uploader."""
-    check = 'bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"'
+    check = CHECK
     for task in _tasks(pipeline, job):
         if task.get("image") != RESOURCE:
             continue
@@ -318,7 +412,9 @@ def _all_text() -> str:
 def test_the_baked_versions_are_the_ones_the_other_lanes_still_pin(what: str, pattern: str) -> None:
     """One version of each scanner in the estate: a bump in a lane that still
     downloads it must bump the image too, or two lanes judge differently."""
-    baked = set(re.findall(pattern, DOCKERFILE.read_text(encoding="utf-8")))
+    image = DOCKERFILE.read_text(encoding="utf-8") + (
+        DOCKERFILE.parent / "semgrep-requirements.txt").read_text(encoding="utf-8")
+    baked = set(re.findall(pattern, image))
     assert len(baked) == 1, f"{what}: the Dockerfile pins {baked}"
     elsewhere = set(re.findall(pattern, _all_text()))
     assert elsewhere <= baked, f"{what}: the pipelines pin {elsewhere}, the image {baked}"

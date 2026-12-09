@@ -134,6 +134,14 @@ SUPERSEDED_TASKS = {
     ("thehub.yml", job, "superseded") for job in ("unit", "build", "containers", "container-tiers")
 }
 
+#: TheHub #62689: tasks on the ci-scan image that check its baked uploader ref
+#: as their first command, before anything in the job is scanned, so a stale
+#: image is infrastructure. test_ci_scan_image.py holds the order.
+CI_SCAN_CHECK_TASKS = {
+    ("thehub.yml", "sast", "semgrep"),
+    ("thehub.yml", "dependencies", "osv-scanner"),
+}
+
 
 def _text(name: str) -> str:
     return (PIPELINES / name).read_text(encoding="utf-8")
@@ -349,6 +357,7 @@ def test_only_tasks_before_any_verdict_declare_infra() -> None:
     }
     assert declared == (
         INFRA_TASKS | OOM_TASKS | LINUX_ABSENT_TASKS | HOST_CHECK_TASKS | SUPERSEDED_TASKS
+        | CI_SCAN_CHECK_TASKS
     )
 
 

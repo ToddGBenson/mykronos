@@ -22,15 +22,27 @@
 # The image records the mykronos ref it was built from at
 # /usr/local/share/ci-scan/mykronos-ref, and every task on it refuses to run
 # when that is not the pipeline's MYKRONOS_REF (as ci-tools does, #62700):
-# a ref bump is a rebuild. pip goes once the last install is done (the
-# ci-tools reason: pip's vendored setuptools, msgpack and urllib3 were HIGHs
-# the containers lane gated on), and no task on this image calls it.
+# a ref bump is a rebuild.
 #
-# Built, pushed and pinned like ci-tools (deploy/images/ci-tools/README.md,
-# with ci-scan for ci-tools): the `ci-scan` x-mykronos-build recipe in
-# deploy/concourse/docker-compose.yml is what image-refresh rebuilds and what
-# the containers lane scans. Nothing secret goes in: the tasks bring their
-# credentials as params at run time.
+# Every Python package is pinned and hashed (pip --require-hashes):
+#   semgrep-requirements.txt   semgrep's tree, compiled from semgrep.in
+#   uploader-requirements.txt  the uploader's tree: backend/requirements.txt
+#                              at MYKRONOS_REF, byte for byte (the reviewed
+#                              lock the backend image ships); the uploader
+#                              itself goes on with --no-deps
+# so an image-refresh installs the same versions, and a change is a diff.
+#
+# pip goes once the last install is done, for the ci-tools reason: pip's
+# vendored setuptools, msgpack and urllib3 were HIGHs the containers lane
+# gated on. That is defence in depth for the scan, NOT the control against a
+# run-time install: ensurepip, venv and curl remain in the image, and pip
+# comes back offline in seconds. The control is the pipeline text, held by
+# test_ci_scan_image.py (no task on this image installs or calls pip).
+#
+# Build, push and pin: README.md beside this file. The `ci-scan`
+# x-mykronos-build recipe in deploy/concourse/docker-compose.yml is what
+# image-refresh rebuilds and what the containers lane scans. Nothing secret
+# goes in: the tasks bring their credentials as params at run time.
 #
 # checkov:skip=CKV_DOCKER_2: No HEALTHCHECK: a task image, never a service.
 # checkov:skip=CKV_DOCKER_3: Concourse runs a task as root in its container whatever the image's USER, so a USER line would not change how any task runs.
@@ -63,14 +75,20 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && osv-scanner --version && syft version
 # semgrep in a venv of its own. setuptools stays in it, held below 81:
 # semgrep's opentelemetry imports pkg_resources at load, which 81 removed.
+COPY semgrep-requirements.txt uploader-requirements.txt /tmp/ci-scan/
 RUN python -m venv /opt/semgrep \
-    && /opt/semgrep/bin/pip install --no-cache-dir "setuptools>=78.1.1,<81" semgrep==1.97.0 \
+    && /opt/semgrep/bin/pip install --no-cache-dir --require-hashes \
+       -r /tmp/ci-scan/semgrep-requirements.txt \
     && /opt/semgrep/bin/python -m pip uninstall --yes pip \
     && ln -s /opt/semgrep/bin/semgrep /usr/local/bin/semgrep \
     && semgrep --version
-# The uploader at the pipelines' ref, then pip goes, and the build proves it.
-RUN pip install --no-cache-dir \
+# The uploader at the pipelines' ref, its tree from the hashed lock, then pip
+# goes, and the build proves it.
+RUN pip install --no-cache-dir --require-hashes -r /tmp/ci-scan/uploader-requirements.txt \
+    && pip install --no-cache-dir --no-deps \
        "mykronos @ git+https://github.com/ToddGBenson/mykronos@${MYKRONOS_REF}#subdirectory=backend" \
+    && pip check \
+    && rm -rf /tmp/ci-scan \
     && python -m pip uninstall --yes pip \
     && ! python -m pip --version \
     && python -c "import mykronos.upload, mykronos.reachability" \
