@@ -35,7 +35,9 @@
        (job:pull-request-requests opens one ~10 minutes after first seeing it).
     3. decides: reviewer runs first, then your one batch prompt.
     4. merges approved PRs in order once `independent-review` is green on the
-       head, with `gh pr merge --squash --match-head-commit`, and
+       head and its binding names the approved record and the pull request's
+       live number, head, base and merge base (TheHub #62418), with
+       `gh pr merge --squash --match-head-commit`, and
        fast-forwards local main. A PR the previous merge made conflict goes to
        the next round.
 
@@ -319,6 +321,28 @@ function Wait-IndependentReview([string] $Sha) {
   } while ((Get-Date) -lt $deadline)
   return 'timeout'
 }
+function Get-MergeRefusal($Pr, [string] $Sha, [string] $RequestId) {
+  <# Why the approval may not merge this pull request as it is now, or '' (TheHub #62418).
+     The newest `independent-review` run on the head ends with a binding block:
+     the record, its state, the pull request number, head, base ref and full
+     merge base. It must name the record approved here, and every field must
+     equal the live pull request: its base, and the merge base GitHub computes
+     against that base now. No run, no block or any difference refuses. #>
+  $j = gh api "repos/$Repo/commits/$Sha/check-runs?check_name=independent-review&per_page=100"
+  if ($LASTEXITCODE -ne 0) { return 'GitHub did not list the independent-review runs' }
+  $runs = @((($j -join "`n") | ConvertFrom-Json).check_runs | Sort-Object id)
+  if ($runs.Count -eq 0) { return 'no independent-review run on the head' }
+  $base = "$($Pr.baseRefName)"
+  $basePath = [uri]::EscapeDataString($base).Replace('%2F', '/')
+  $mb = gh api "repos/$Repo/compare/$basePath...$Sha" --jq '.merge_base_commit.sha'
+  if ($LASTEXITCODE -ne 0) { return "GitHub did not compare the head with $base" }
+  $r = Invoke-Helper 'binding' @{
+    summary = "$($runs[-1].output.summary)"; request_id = $RequestId; repo = $Repo
+    number = [int] $Pr.number; head_sha = $Sha; base_ref = $base
+    merge_base_sha = (($mb | ForEach-Object { "$_" }) -join '').Trim()
+  }
+  return "$($r.refusal)"
+}
 function Update-LocalMain {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Script-internal helper: a fast-forward-only update of local main, run once after real merges. The script''s own -DryRun is the preview switch.')]
   param()
@@ -555,6 +579,10 @@ while ($remaining.Count -gt 0 -and $round -lt $MaxRounds) {
     if (Test-Conflict $p.headRefName) { Log "  #${n}: the merge before it made it conflict; main is merged into it next round" 'Yellow'; continue }
     $c = Wait-IndependentReview $sha
     if ($c -ne 'success') { Drop $n "skipped: independent-review on $($sha.Substring(0, 8)) is $c"; continue }
+    # A green check is on a commit; the approval is of one pull request, base
+    # and merge base (TheHub #62418). Compared with GitHub's answer just now.
+    $why = Get-MergeRefusal -Pr $p -Sha $sha -RequestId ($reqs[$n].id)
+    if ($why) { Drop $n "skipped: the approval does not cover #$n as it is now: $why"; continue }
     $out = gh pr merge $n --repo $Repo --squash --match-head-commit $sha 2>&1
     if ($LASTEXITCODE -ne 0) { Drop $n "skipped: gh pr merge failed: $(($out | ForEach-Object { "$_" }) -join ' ')"; continue }
     $results["#$n"] = "merged at $($sha.Substring(0, 8))"

@@ -29,6 +29,11 @@ separation lives here instead:
   check shows an approval as green only while every open pull request at that
   head holds an approval of its own there; otherwise it is held in progress,
   naming the one that has none.
+- **...and says so to whoever reads it** (TheHub #62418). The check's
+  summary ends with a JSON binding: the record, its state, the pull request
+  number, head, base ref and full merge base. A consumer that merges on the
+  check compares every field with the live pull request and refuses on any
+  mismatch (`binding_mismatch`), instead of trusting a green on a commit.
 
 The check run is the stamp: it names the requesting and approving principals
 and the record, which is what an audit cites instead of the GitHub account.
@@ -36,9 +41,10 @@ and the record, which is what an audit cites instead of the GitHub account.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any
@@ -63,7 +69,7 @@ from mykronos.db.models import (
     RepoOnboarding,
 )
 from mykronos.github import GitHubClient, GitHubError, PullRequest
-from mykronos.github.client import Comparison, OpenPullRequests
+from mykronos.github.client import Comparison, OpenPullRequests, PullRequestFile
 from mykronos.github.factory import GitHubClientFactory
 from mykronos.schemas import utcnow
 
@@ -304,9 +310,21 @@ def _summary(session: Any, policy: ApprovalPolicy, request: ApprovalRequest) -> 
             .order_by(ApprovalDecision.created_at)
         ).scalars()
     )
+    carried = session.execute(
+        select(ApprovalEvent.payload).where(
+            ApprovalEvent.request_id == request.id, ApprovalEvent.event == CARRIED_FROM
+        )
+    ).scalar_one_or_none()
+    approved_by = (
+        decisions[-1].approver
+        if decisions
+        else f"carry from {carried['request_id']}, the same change"
+        if carried
+        else "unknown"
+    )
     titles = {
         "pending": f"Waiting for an independent approval ({request.tier})",
-        "approved": f"Approved by {decisions[-1].approver if decisions else 'unknown'}",
+        "approved": f"Approved by {approved_by}",
         "rejected": "Rejected",
         "expired": "Expired without a decision",
     }
@@ -737,6 +755,103 @@ async def publish_unavailable(
     )
 
 
+# -- The binding the check carries (TheHub #62418) ------------------------------
+
+#: Names the JSON block at the end of every `independent-review` summary. In
+#: the summary rather than `external_id`: any reader of the check run gets it
+#: from the same API call, with no MyKronos credential, and a person reading
+#: the check sees what a merge tool compares. It is only as trustworthy as
+#: the check's author: a consumer accepts it from the platform App alone.
+BINDING_SCHEMA = "mykronos.independent-review.binding/1"
+_BINDING_BLOCK = re.compile(r"```json\n(\{[^`]*\})\n```")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+#: The most of a summary GitHub is sent: the client keeps the first 60,000
+#: characters (`create_check_run`). `_post` clips the body, not the block.
+SUMMARY_LIMIT = 60_000
+
+
+def binding_of(request_id: str, evidence: Mapping[str, Any], state: str) -> dict[str, Any]:
+    """What a check posted for this request at this state is bound to."""
+    return {
+        "schema": BINDING_SCHEMA,
+        "request_id": request_id,
+        "state": state,
+        "repo": str(evidence.get("repo") or ""),
+        "pull_request": int(evidence.get("number") or 0),
+        "head_sha": str(evidence.get("head_sha") or ""),
+        "base_ref": str(evidence.get("base_branch") or ""),
+        "merge_base_sha": str(evidence.get("merge_base_sha") or ""),
+    }
+
+
+def binding_block(binding: Mapping[str, Any]) -> str:
+    """The binding as the summary's last lines. A backtick (a branch may be
+    named with one) is written as its JSON escape, so it cannot end the fence."""
+    return (
+        "\n\n**Binding** (a merge tool compares every field with the live pull request "
+        "and refuses on any mismatch):\n\n```json\n"
+        + json.dumps(dict(binding), sort_keys=True).replace("`", "\\u0060")
+        + "\n```"
+    )
+
+
+def read_binding(summary: str) -> dict[str, Any] | None:
+    """The binding a check's summary ends with, or None."""
+    for block in reversed(_BINDING_BLOCK.findall(summary or "")):
+        try:
+            found = json.loads(block)
+        except ValueError:
+            continue
+        if isinstance(found, dict) and found.get("schema") == BINDING_SCHEMA:
+            return found
+    return None
+
+
+def binding_mismatch(
+    binding: Mapping[str, Any] | None,
+    *,
+    repo: str,
+    number: int,
+    head_sha: str,
+    base_ref: str,
+    merge_base_sha: str,
+) -> str | None:
+    """Why `binding` does not let the live pull request merge, or None.
+
+    Every field is compared with what the caller read from GitHub just now;
+    anything missing refuses. A merge base must be a full sha on both sides:
+    twelve characters name a commit for a person, not for a gate."""
+    if not binding or binding.get("schema") != BINDING_SCHEMA:
+        return "the check carries no binding"
+    if binding.get("state") != "approved":
+        return f"the binding is {binding.get('state')!r}, not approved"
+    if str(binding.get("repo") or "").casefold() != repo.casefold():
+        return f"the approval is for repository {binding.get('repo')!r}, not {repo!r}"
+    if binding.get("pull_request") != number:
+        return f"the approval is for pull request #{binding.get('pull_request')}, not #{number}"
+    if binding.get("head_sha") != head_sha:
+        return f"the approval is of head {binding.get('head_sha')!r}, not {head_sha!r}"
+    if binding.get("base_ref") != base_ref:
+        return f"the approval is against base {binding.get('base_ref')!r}, not {base_ref!r}"
+    bound = str(binding.get("merge_base_sha") or "")
+    if not (_FULL_SHA.match(bound) and _FULL_SHA.match(merge_base_sha or "")):
+        return "the merge base is not a full sha on both sides"
+    if bound != merge_base_sha:
+        return f"the approval is from merge base {bound}, the pull request is now {merge_base_sha}"
+    return None
+
+
+def bound_mismatch(db: Any, request_id: str, **live: Any) -> str | None:
+    """`binding_mismatch` for a request as the platform holds it."""
+    with db.session() as session:
+        request = session.get(ApprovalRequest, request_id)
+        if request is None or request.duty != DUTY:
+            return f"no pull request approval {request_id}"
+        binding = binding_of(request_id, dict(request.evidence or {}), str(request.state))
+    return binding_mismatch(binding, **live)
+
+
 async def _post(
     db: Any,
     github_factory: GitHubClientFactory,
@@ -748,6 +863,15 @@ async def _post(
     title: str,
     summary: str,
 ) -> ApprovalStamp:
+    with db.session() as session:
+        request = session.get(ApprovalRequest, request_id)
+        evidence = dict(request.evidence or {}) if request is not None else {}
+    block = binding_block(binding_of(request_id, evidence, state))
+    if len(summary) + len(block) > SUMMARY_LIMIT:
+        # GitHub's cut would take the block, which is last: clip the body.
+        cut = "\n\n(Summary cut to fit GitHub's limit.)"
+        summary = summary[: SUMMARY_LIMIT - len(block) - len(cut)] + cut
+    summary += block
     stamp = ApprovalStamp(
         request_id=request_id,
         target=f"github_check:{repo}@{sha}",
@@ -1472,6 +1596,215 @@ async def rebind(
     return []
 
 
+# -- Carrying an approval to a new head (TheHub #62418) --------------------------
+#
+# A review stands across a merge of the base when the change is unchanged
+# (operator decision 2026-11-14). The platform decides that from its own
+# reading of GitHub, never from anything the requester says, and only into a
+# request of the new head's own, bound to the live base: a retarget or a
+# moved merge base then voids it as it voids any other (`rebind`). It never
+# carries over a rejection a reviewer gave since (`_blocked`).
+
+#: The chain events linking a carried approval and the one it came from.
+CARRIED_FROM = "carried_from"
+CARRIED_TO = "carried_to"
+
+
+def _newest_approved(db: Any, refs: Collection[str]) -> tuple[str, dict[str, Any]] | None:
+    """(id, evidence) of the newest approved request among `refs`."""
+    with db.session() as session:
+        row = (
+            session.execute(
+                select(ApprovalRequest)
+                .where(
+                    ApprovalRequest.duty == DUTY,
+                    ApprovalRequest.state == "approved",
+                    ApprovalRequest.subject_ref.in_(list(refs)),
+                )
+                .order_by(ApprovalRequest.created_at.desc())
+            )
+            .scalars()
+            .first()
+        )
+        return None if row is None else (str(row.id), dict(row.evidence or {}))
+
+
+def _blocked(session: Any, repo: str, number: int, head: str, from_id: str) -> str | None:
+    """Why a rejection stops carrying approval `from_id` to `head`, or None.
+
+    A carry repeats an approval with no reviewer acting, so it never repeats
+    one over a reviewer's later word (B1 of the #1319 review): a rejection
+    of `head` itself, however old, refuses, and so does a rejection of any
+    head of the pull request decided once `from_id` had been asked for. A
+    rejection from before then is the ordinary path (BLOCK, fix, approve)
+    and does not."""
+    since = session.execute(
+        select(ApprovalRequest.created_at).where(ApprovalRequest.id == from_id)
+    ).scalar_one_or_none()
+    here = subject_ref(repo, number, head).lower()
+    for request_id, ref, decided in session.execute(
+        select(ApprovalRequest.id, ApprovalRequest.subject_ref, ApprovalRequest.decided_at)
+        .where(
+            ApprovalRequest.duty == DUTY,
+            ApprovalRequest.state == "rejected",
+            func.lower(ApprovalRequest.subject_ref).startswith(
+                f"{repo}#{number}@".lower(), autoescape=True
+            ),
+        )
+        .order_by(ApprovalRequest.created_at)
+    ).all():
+        if str(ref).lower() == here:
+            return f"{request_id} rejected this head"
+        if since is None or decided is None or decided >= since:
+            return f"{request_id} rejected {ref} after approval {from_id} was asked for"
+    return None
+
+
+def _paths(files: list[PullRequestFile]) -> set[str]:
+    return {p for f in files for p in (f.filename, f.previous_filename) if p}
+
+
+def _change(files: list[PullRequestFile]) -> list[tuple[str, ...]] | None:
+    """The change, file by file with its patch; None when a patch is missing."""
+    if any(f.patch is None for f in files):
+        return None
+    return sorted((f.filename, f.status, f.previous_filename or "", f.patch or "") for f in files)
+
+
+async def _carry_refusal(
+    github: GitHubClient, repo: str, base: str, evidence: dict[str, Any], head: str
+) -> tuple[str | None, str]:
+    """(why `head` may not carry the approval in `evidence`, or None; the
+    merge base `head` has with `base`).
+
+    It carries only when the approval was against the live base, `head`
+    descends from the approved head, the base moved only forward, nothing
+    the base changed since the approved merge base touches a file the pull
+    request changes (else a merge that kept the pull request's copy of such
+    a file would pass, B3 of the 12-01 review), and the diff against the new
+    merge base is the approved one, patch for patch. A listing GitHub cut
+    short, or a patch it did not render, refuses."""
+    old = str(evidence.get("head_sha") or "")
+    was = str(evidence.get("merge_base_sha") or "")
+    if evidence.get("base_branch") != base:
+        return f"approved against {evidence.get('base_branch')!r}, now merging into {base!r}", ""
+    if not old or not was:
+        return "the approval names no head or merge base", ""
+    after = await github.compare(repo, base, head)
+    now = after.merge_base_sha
+    if not now:
+        return "GitHub named no merge base for the new head", ""
+    step = await github.compare(repo, old, head)
+    before = await github.compare(repo, was, old)
+    moved = await github.compare(repo, was, now) if now != was else Comparison(files=[])
+    if any(c.truncated for c in (after, step, before, moved)):
+        return "GitHub cut a listing short", now
+    if step.status != "ahead":
+        return "the new head does not descend from the approved one", now
+    if now != was and moved.status != "ahead":
+        return "the base did not only move forward", now
+    touched = sorted(_paths(moved.files) & _paths(before.files))
+    if touched:
+        return "the base changed a file this pull request changes: " + ", ".join(touched[:5]), now
+    approved = _change(before.files)
+    if approved is None or approved != _change(after.files):
+        return "the diff against the new merge base is not the approved one", now
+    return None, now
+
+
+async def carry(
+    db: Any,
+    policy: ApprovalPolicy,
+    github_factory: GitHubClientFactory,
+    github: GitHubClient,
+    repo: str,
+    pr: PullRequest,
+    from_id: str,
+    evidence: dict[str, Any],
+) -> str | None:
+    """Carry approval `from_id` (its `evidence`) to `pr`'s new head; the id of
+    the request opened for that head, or None when it does not carry.
+
+    The new head gets a request of its own, read from GitHub like any other
+    (`propose`), and is approved on its chain as carried, naming the approval
+    it came from and the binding it was carried to. If that request's
+    reading disagrees with the one the carry was decided on (the base moved
+    in between), a rejection has come in since (`_blocked`), or its tier is
+    not the approved one's, it stays pending for an ordinary decision. A
+    carry that is refused opens nothing, so the head goes the ordinary way:
+    asked about, reviewed, decided (B4). A rejection refuses it before
+    GitHub is asked anything, and is checked again as it is approved."""
+    with db.session() as session:
+        blocked = _blocked(session, repo, pr.number, pr.head_sha, from_id)
+    if blocked is not None:
+        logger.info("Not carrying %s to %s: %s", from_id, pr.head_sha, blocked)
+        return None
+    base = pr.base_branch or str((await github.get_repo(repo)).get("default_branch") or "main")
+    refused, merge_base = await _carry_refusal(github, repo, base, evidence, pr.head_sha)
+    if refused is not None:
+        logger.info("Not carrying %s to %s: %s", from_id, pr.head_sha, refused)
+        return None
+    how = (
+        f"the new head merges {base} into the approved change, and the diff against "
+        "the new merge base is the approved one"
+        if merge_base != evidence.get("merge_base_sha")
+        else f"the new head descends from the approved one, its merge base with {base} "
+        "did not move, and the diff is the approved one"
+    )
+    request = await propose(
+        db,
+        policy,
+        github,
+        requested_by=AUTO_REQUESTER,
+        repo=repo,
+        number=pr.number,
+        statement=(
+            f"Opened by the platform to carry approval {from_id} from "
+            f"{str(evidence.get('head_sha'))[:12]}: when it was opened, {how}. If it is "
+            "still pending, the carry did not hold (the base moved meanwhile, a rejection "
+            "came in, or the tier differs) and it needs an ordinary decision."
+        ),
+    )
+    snap = dict(request.evidence or {})
+    with db.session() as session:
+        row = session.get(ApprovalRequest, request.id)
+        if (
+            row is not None
+            and row.state == "pending"
+            and snap.get("head_sha") == pr.head_sha
+            and snap.get("base_branch") == base
+            and snap.get("merge_base_sha") == merge_base
+            and snap.get("change_class") == evidence.get("change_class")
+            and _blocked(session, repo, pr.number, pr.head_sha, from_id) is None
+        ):
+            row.state = "approved"
+            row.decided_at = utcnow()
+            binding = {
+                "request_id": from_id,
+                "head_sha": str(evidence.get("head_sha") or ""),
+                "previous_merge_base_sha": str(evidence.get("merge_base_sha") or ""),
+                "pull_request": pr.number,
+                "base_ref": base,
+                "merge_base_sha": merge_base,
+            }
+            _append_event(session, row.id, CARRIED_FROM, "platform", binding)
+            _append_event(session, row.id, "approved", "platform", {CARRIED_FROM: from_id})
+            _append_event(
+                session, from_id, CARRIED_TO, "platform",
+                {"request_id": row.id, "head_sha": pr.head_sha},
+            )
+            db.audit(
+                session,
+                actor="platform",
+                action="approval.carried",
+                entity_type="approval_request",
+                entity_id=row.id,
+                carried_from=from_id,
+            )
+    await publish(db, policy, github_factory, request.id)
+    return str(request.id)
+
+
 async def on_retarget(
     db: Any,
     policy: ApprovalPolicy,
@@ -1616,9 +1949,22 @@ async def request_missing(
             ref = subject_ref(repo, pr.number, pr.head_sha)
             earlier = {r for r in asked if r.startswith(f"{repo}#{pr.number}@")} - {ref}
             if earlier:
+                before = _newest_approved(db, earlier)
                 for request_id in await _supersede(db, github_factory, earlier, pr.head_sha):
                     logger.info("Superseded %s: the pull request is now %s", request_id, ref)
                 asked -= earlier
+                if before is not None and ref not in asked and not pr.draft:
+                    try:
+                        carried = await carry(
+                            db, policy, github_factory, github, repo, pr, *before
+                        )
+                    except Exception as exc:  # noqa: BLE001 - not carried is the ordinary path
+                        logger.warning("Could not carry %s to %s: %s", before[0], ref, exc)
+                        carried = None
+                    if carried is not None:
+                        asked.add(ref)
+                        opened.append(carried)
+                        continue
             if ref in asked:
                 # Drafts too: an approval retargeted while in draft must not
                 # be green when the pull request comes out of it.
@@ -1929,6 +2275,8 @@ async def on_head(
 ) -> dict[str, list[str]]:
     """`_hold_shared_heads` for one pull request now, on GitHub saying it was
     opened, reopened or pushed to (TheHub #62711), instead of on the next pass.
+    A live request at the head it now names is first held to its base
+    (`rebind`, TheHub #62418).
 
     As for a retarget (`on_retarget`), the delivery is only the trigger: the
     pull request is read from GitHub again. GitHub errors propagate, holding
@@ -1940,9 +2288,22 @@ async def on_head(
     pr = await github.get_pull_request(repo, number)
     if pr is None or pr.merged or pr.state != "open" or not pr.head_sha:
         return {"held": []}
+    ref = subject_ref(repo, number, pr.head_sha)
+    with db.session() as session:
+        live = session.execute(
+            select(ApprovalRequest.id).where(
+                ApprovalRequest.duty == DUTY,
+                ApprovalRequest.subject_ref == ref,
+                ApprovalRequest.state.in_(LIVE),
+            )
+        ).first()
+    # A head pushed back to an approved commit after a retarget (F1 in the
+    # #1262 review): its request is held to the live base now, as a
+    # retarget's delivery holds it, not on the next pass (TheHub #62418).
+    opened = await rebind(db, policy, github_factory, github, repo, pr, {}) if live else []
     approved = _approved_at(db, pr.head_sha)
-    if subject_ref(repo, number, pr.head_sha).casefold() in approved:
-        return {"held": []}
+    if ref.casefold() in approved:
+        return {"held": [], "opened": opened}
     held: list[str] = []
     for ref, request_id in approved.items():
         parsed = _parse_ref(ref)
@@ -1956,4 +2317,4 @@ async def on_head(
         )
         if stamp is not None and stamp.state == HELD:
             held.append(request_id)
-    return {"held": held}
+    return {"held": held, "opened": opened}

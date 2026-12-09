@@ -25,7 +25,7 @@ from mykronos.db.models import (
     ApprovalStamp,
     AuditLogEntry,
 )
-from mykronos.github.client import FakeGitHubClient, PullRequest
+from mykronos.github.client import FakeGitHubClient, PullRequest, _fake_sha
 from mykronos.schemas import utcnow
 from tests.conftest import REPO
 from tests.po_support import onboard
@@ -52,6 +52,9 @@ def pr_request(
         "number": number,
         "title": "Tighten the parser",
         "head_sha": head,
+        # Bound as `snapshot` binds it, to what the fake compares (TheHub #62418).
+        "base_branch": "main",
+        "merge_base_sha": _fake_sha(f"{repo}:main:merge-base"),
         "change_class": tier,
         "files": [{"path": "backend/x.py", "class": tier, "patch": "+x"}],
     }
@@ -353,7 +356,8 @@ class TestReadyToMerge:
         assert client.get(QUEUE, headers=admin_auth).status_code == 200
         assert client.get(f"{QUEUE}/{pending}", headers=admin_auth).status_code == 200
         assert snapshot() == before
-        assert {name for name, _ in github.calls} <= {"get_pull_request"}
+        # Reads only: the pull request, and its base and merge base (TheHub #62418).
+        assert {name for name, _ in github.calls} <= {"get_pull_request", "get_repo", "compare"}
 
 
 class TestReviewPacket:

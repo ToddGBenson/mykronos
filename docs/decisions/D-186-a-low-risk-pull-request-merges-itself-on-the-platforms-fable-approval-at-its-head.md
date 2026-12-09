@@ -400,9 +400,11 @@ reviewers can read the same request. Three things close the race:
     post. So the lane also reads Concourse's own build record for that sha,
     and needs both to agree.
 
-`carry()` (D-184) may keep an approval valid across a clean merge of the base
-into the PR. That is the only way an approval outlives a push, and it already
-requires the base binding. A carried approval does not carry its
+`carry()` (TheHub #62418: [`../approvals.md`](../approvals.md), threat model
+[`../threat-models/2026-12-08-62418-review-binding.md`](../threat-models/2026-12-08-62418-review-binding.md))
+may keep an approval valid across a clean merge of the base into the PR,
+never over a later rejection. That is the only way an approval outlives a
+push, and it requires the base binding. A carried approval does not carry its
 classification: rule 5 re-reads the list at the base branch's tip before every
 merge call.
 
