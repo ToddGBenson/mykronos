@@ -86,6 +86,18 @@ def dedicated_route(duty: str) -> str | None:
     return _DEDICATED_ROUTES.get(duty)
 
 
+#: duty -> why an agent's approval of this request does not count, or None.
+#: Asked in `decide` after the independence rules, for an agent's `approve`
+#: only: a rejection by any agent stands. `pull_request_merge` registers
+#: the reviewer rule here (D-184, TheHub #62418).
+AgentApprovalCheck = Callable[[ApprovalRequest, Principal], str | None]
+_AGENT_APPROVAL_CHECKS: dict[str, AgentApprovalCheck] = {}
+
+
+def register_agent_approval_check(duty: str, check: AgentApprovalCheck) -> None:
+    _AGENT_APPROVAL_CHECKS[duty] = check
+
+
 #: A rationale is what an audit reads to learn why something was allowed.
 #: `...` was recorded as the reason for a governance approval on 2026-09-27.
 MIN_RATIONALE_CHARS = 20
@@ -626,6 +638,11 @@ def decide(
         )
         if violations:
             raise ApprovalError("Not independent of the requester: " + " ".join(violations))
+        check = _AGENT_APPROVAL_CHECKS.get(request.duty)
+        if check is not None and approver.is_agent and verdict == "approve":
+            refused = check(request, approver)
+            if refused:
+                raise ApprovalError("Not independent of the builder: " + refused)
         if allowed_same and verdict == "approve":
             ready_at = request.created_at + timedelta(hours=tier.cooling_off_hours)
             if now < ready_at:

@@ -19,7 +19,7 @@ from sqlalchemy import select
 
 from mykronos import reviewer_key
 from mykronos.adminauth import HumanDep, PrincipalDep
-from mykronos.approvals import pull_requests, reviewer, sampling
+from mykronos.approvals import pr_reviewer, pull_requests, reviewer, sampling
 from mykronos.approvals.engine import (
     ApprovalError,
     create_request,
@@ -437,12 +437,16 @@ async def shadow_reviews(request: Request, principal: PrincipalDep) -> dict[str,
 
     `model` is the model the running reviewer uses, which is the family a
     delegation must name for its approvals to count (TheHub #61547).
+    `pull_request_model` is the one it uses for pull requests instead (D-184),
+    or null when no agent reviews them: a `pull_request_merge` delegation
+    names that one.
     """
     report = await asyncio.to_thread(
         reviewer.shadow_report, request.app.state.db, _policy(request)
     )
     report["mode"] = reviewer.mode(request.app.state.settings)
     report["model"] = reviewer.reviewer_family(request.app.state.settings)
+    report["pull_request_model"] = pr_reviewer.pull_request_model(request.app.state.settings)
     return report
 
 

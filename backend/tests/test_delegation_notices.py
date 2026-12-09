@@ -29,6 +29,9 @@ from tests.test_daily_briefing import _get, _section, gathered  # noqa: F401 - f
 NOW = datetime(2026, 11, 18, 12, 0)
 RUNS = "claude-opus-5-5"
 OLD = "claude-opus-5"
+#: The model the routes' reviewer runs for pull requests (D-184): a
+#: `pull_request_merge` delegation must name it, not `RUNS`.
+PR_RUNS = "claude-fable-5-2"
 DUTY = "pull_request_merge"
 
 
@@ -83,7 +86,10 @@ class TestTheReviewerIsNotCovered:
         assert RUNS in notice.what
 
     def test_it_agrees_with_the_preflight_409(self, db, settings) -> None:
-        """The notice and the refusal read the same rule, so they cannot disagree."""
+        """The notice and the refusal read the same rule, so they cannot disagree.
+
+        On a pull request the reviewer runs the pull request model (D-184),
+        and the notice is told so through `duty_models`, as the routes do."""
         policy = load_policy(settings.approval_policy_path)
         req = {
             "duty": DUTY,
@@ -91,18 +97,29 @@ class TestTheReviewerIsNotCovered:
             "requested_by": "agent:claude-sonnet-5:builder",
             "requester_kind": "agent",
             "requester_provenance": {"family": "claude-sonnet-5", "instance": "b"},
+            "evidence": {
+                "builder_models": ["Claude Sonnet 4.6"],
+                "builder_models_complete": True,
+                "builder_models_gap": "",
+            },
         }
-        _grant(db, families=[OLD], expires_at=utcnow() + timedelta(days=30))
+        models = {DUTY: PR_RUNS}
+        _grant(db, families=[RUNS], expires_at=utcnow() + timedelta(days=30))
         moment = utcnow()
 
-        assert delegation_notices.notices(db, now=moment, reviewer_model=RUNS)
+        assert delegation_notices.notices(
+            db, now=moment, reviewer_model=RUNS, duty_models=models
+        )
         with pytest.raises(engine.ApprovalError, match="No active delegation"):
-            reviewer._preflight(db, policy, req, RUNS)
+            reviewer._preflight(db, policy, req, PR_RUNS)
 
-        _grant(db, families=[RUNS], expires_at=utcnow() + timedelta(days=30))
+        _grant(db, families=[PR_RUNS], expires_at=utcnow() + timedelta(days=30))
 
-        assert delegation_notices.notices(db, now=moment, reviewer_model=RUNS) == []
-        reviewer._preflight(db, policy, req, RUNS)  # no 409
+        assert (
+            delegation_notices.notices(db, now=moment, reviewer_model=RUNS, duty_models=models)
+            == []
+        )
+        reviewer._preflight(db, policy, req, PR_RUNS)  # no 409
 
     def test_only_the_tiers_nothing_else_covers_are_named(self, db) -> None:
         _grant(db, families=[OLD], expires_at=NOW + timedelta(days=30))
@@ -290,7 +307,7 @@ class TestTheWorkQueue:
 
         items = [i for i in body["items"] if i["kind"] == "delegation_attention"]
         assert [i["item_id"] for i in items] == [f"delegation_attention:{delegation_id}"]
-        assert OLD in items[0]["summary"] and RUNS in items[0]["summary"]
+        assert OLD in items[0]["summary"] and PR_RUNS in items[0]["summary"]
 
 
 class TestTheDailyBriefing:
@@ -303,7 +320,7 @@ class TestTheDailyBriefing:
 
         lines = [line for line in section["lines"] if delegation_id[:8] in line["what"]]
         assert len(lines) == 1
-        assert OLD in lines[0]["what"] and RUNS in lines[0]["what"]
+        assert OLD in lines[0]["what"] and PR_RUNS in lines[0]["what"]
         assert lines[0]["work"] == "decision"
         assert section["data"]["delegations"] == [
             f"/api/approvals/delegations/{delegation_id}/stats"

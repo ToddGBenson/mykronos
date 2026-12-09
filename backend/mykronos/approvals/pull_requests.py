@@ -39,6 +39,11 @@ separation lives here instead:
   or carries an approval onto it. Only a named requester asks again there,
   citing the rejection by its record (`cites_rejection`), and the new
   request's evidence says whose rejection it reopens and when.
+- **...and by a model other than the builder's** (D-184, TheHub #62418).
+  The evidence records what the change says built it; an agent's approval
+  counts only from the model `pr_reviewer.pick` names for it, which builder
+  text can take away but never choose. A carry repeats only an approval
+  that would count now.
 
 The check run is the stamp: it names the requesting and approving principals
 and the record, which is what an audit cites instead of the GitHub account.
@@ -58,12 +63,14 @@ from typing import Any
 from sqlalchemy import func, select
 
 from mykronos.adminauth import ActorKind, Principal, Role
+from mykronos.approvals import pr_reviewer
 from mykronos.approvals.engine import (
     ApprovalError,
     Subject,
     _append_event,
     create_request,
     register_adapter,
+    register_agent_approval_check,
     register_dedicated_route,
 )
 from mykronos.approvals.policy import ApprovalPolicy, Duty
@@ -200,6 +207,11 @@ async def snapshot(
     # GitHub's `changed_files` shares `base.sha`'s staleness, so it cannot
     # say the listing is short; the comparison's own cap can.
     incomplete = comparison.truncated
+    # TheHub #62418 (D-184): what the change says built it. Claims, read only
+    # to take the agent reviewer away (`pr_reviewer`).
+    builders = pr_reviewer.builders(
+        comparison.commits, pr.body, truncated=comparison.commits_truncated, pr_author=pr.author
+    )
     classes = [f["class"] for f in files]
     if incomplete or not classes:
         # Files nobody saw are not assumed routine, and an empty listing is
@@ -220,6 +232,7 @@ async def snapshot(
         "change_class": _most_restrictive(duty, classes),
         "files_listed": len(listed),
         "files_listing_incomplete": incomplete,
+        **builders,
         "files": files,
     }
 
@@ -432,6 +445,16 @@ async def propose(
 
 register_adapter(DUTY, _adapter)
 register_dedicated_route(DUTY, ROUTE)
+
+
+def _agent_approval_check(request: ApprovalRequest, approver: Principal) -> str | None:
+    """`engine.decide`'s question for this duty: the reviewer rule (D-184)."""
+    return pr_reviewer.approval_refusal(
+        pr_reviewer.current_settings(), dict(request.evidence or {}), approver.provenance
+    )
+
+
+register_agent_approval_check(DUTY, _agent_approval_check)
 
 
 # -- The stamp: the independent-review check run --------------------------------
@@ -1819,6 +1842,74 @@ def _blocked(session: Any, repo: str, number: int, head: str, from_id: str) -> s
     return None
 
 
+#: How far back a carry follows a chain of carries to the approval's decision.
+CARRY_CHAIN_LIMIT = 64
+
+
+def _reviewer_refusal(session: Any, from_id: str, evidence: Mapping[str, Any]) -> str | None:
+    """Why the approval carried from `from_id` would not count on `evidence`
+    under the reviewer rule now (D-184), or None.
+
+    A carried request has no decision of its own, so the chain of carries is
+    followed back to the request a decision approved. A person's approval
+    carries as it did; an agent's only if `pr_reviewer.approval_refusal`
+    accepts that agent for the new head's evidence: an approval recorded
+    before the rule, or by a model the rule no longer picks, is asked again."""
+    seen: set[str] = set()
+    current: str | None = from_id
+    while current and current not in seen and len(seen) < CARRY_CHAIN_LIMIT:
+        seen.add(current)
+        decisions = list(
+            session.execute(
+                select(ApprovalDecision).where(
+                    ApprovalDecision.request_id == current,
+                    ApprovalDecision.verdict == "approve",
+                )
+            ).scalars()
+        )
+        if decisions:
+            settings = pr_reviewer.current_settings()
+            for decision in decisions:
+                if decision.approver_kind != ActorKind.AGENT.value:
+                    continue
+                refused = pr_reviewer.approval_refusal(
+                    settings, evidence, decision.approver_provenance or {}
+                )
+                if refused:
+                    return f"approval {current} by {decision.approver}: {refused}"
+            return None
+        payload = session.execute(
+            select(ApprovalEvent.payload)
+            .where(ApprovalEvent.request_id == current, ApprovalEvent.event == CARRIED_FROM)
+            .order_by(ApprovalEvent.seq.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        current = str((payload or {}).get("request_id") or "") or None
+    return f"no decision approved {from_id} or the approvals it was carried from"
+
+
+#: On a carried request's chain: the reviewer rule refused the carry, and why
+#: (S3 of the #1322 review).
+CARRY_REFUSED = "carry_refused"
+
+
+def _reviewer_allows(
+    session: Any, request_id: str, from_id: str, evidence: Mapping[str, Any]
+) -> bool:
+    """Whether the reviewer rule lets `from_id` carry to `request_id`; a
+    refusal is written on `request_id`'s chain and logged, with its reason."""
+    refused = _reviewer_refusal(session, from_id, evidence)
+    if refused is None:
+        return True
+    reason = f"the reviewer rule (D-184) refuses the carry: {refused}"
+    _append_event(
+        session, request_id, CARRY_REFUSED, "platform",
+        {CARRIED_FROM: from_id, "reason": reason[:2000]},
+    )
+    logger.info("Not carrying %s to %s: %s", from_id, request_id, reason)
+    return False
+
+
 def _paths(files: list[PullRequestFile]) -> set[str]:
     return {p for f in files for p in (f.filename, f.previous_filename) if p}
 
@@ -1888,8 +1979,10 @@ async def carry(
     (`propose`), and is approved on its chain as carried, naming the approval
     it came from and the binding it was carried to. If that request's
     reading disagrees with the one the carry was decided on (the base moved
-    in between), a rejection has come in since (`_blocked`), or its tier is
-    not the approved one's, it stays pending for an ordinary decision. A
+    in between), a rejection has come in since (`_blocked`), its tier is
+    not the approved one's, or the approval would not count on it under the
+    reviewer rule (`_reviewer_refusal`, D-184), it stays pending for an
+    ordinary decision. A
     carry that is refused opens nothing, so the head goes the ordinary way:
     asked about, reviewed, decided (B4), except a head that was itself
     rejected, which stays rejected until someone asks again by name
@@ -1923,7 +2016,8 @@ async def carry(
             f"Opened by the platform to carry approval {from_id} from "
             f"{str(evidence.get('head_sha'))[:12]}: when it was opened, {how}. If it is "
             "still pending, the carry did not hold (the base moved meanwhile, a rejection "
-            "came in, or the tier differs) and it needs an ordinary decision."
+            "came in, the tier differs, or the reviewer rule of D-184 does not count the "
+            "approval at this head; its chain says which) and it needs an ordinary decision."
         ),
     )
     snap = dict(request.evidence or {})
@@ -1937,6 +2031,7 @@ async def carry(
             and snap.get("merge_base_sha") == merge_base
             and snap.get("change_class") == evidence.get("change_class")
             and _blocked(session, repo, pr.number, pr.head_sha, from_id) is None
+            and _reviewer_allows(session, row.id, from_id, snap)
         ):
             row.state = "approved"
             row.decided_at = utcnow()

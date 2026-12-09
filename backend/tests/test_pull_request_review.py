@@ -20,13 +20,14 @@ from mykronos.approvals import pull_requests, reviewer
 from mykronos.approvals.policy import cached_policy
 from mykronos.config import Settings
 from mykronos.db.models import ApprovalEvent, ApprovalRequest, ApprovalStamp, Delegation
-from mykronos.github.client import PullRequest, PullRequestFile
+from mykronos.github.client import CommitInfo, PullRequest, PullRequestFile
 from mykronos.schemas import utcnow
 from tests.conftest import REPO
 from tests.test_onboarding import onboard
 
 SHA = "a" * 40
 NEXT_SHA = "b" * 40
+BUILT = "A change\n\nCo-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>"
 
 
 def _bearer(token: str) -> dict[str, str]:
@@ -58,6 +59,8 @@ def _open_pr(github, paths: list[str], *, number: int = 7, sha: str = SHA, **kw:
         )
         for p in paths
     ]
+    # One commit naming its builder, so the reviewer rule (D-184) can pick.
+    repo.pull_request_commits[number] = [CommitInfo(sha=sha, message=BUILT)]
 
 
 def _request(client, auth, number: int = 7, statement: str = ""):
@@ -318,7 +321,8 @@ class TestTheIndependentReviewer:
                     grant_request_id="test",
                     duty=pull_requests.DUTY,
                     tiers=["routine"],
-                    approver_families=["claude-opus-5-5"],
+                    # D-184: pull requests are reviewed by the pull request model.
+                    approver_families=["claude-fable-5-2"],
                     sampling=0.0,
                     expires_at=utcnow() + timedelta(days=1),
                 )
@@ -357,7 +361,8 @@ class TestTheIndependentReviewer:
         latest = _checks(github)[-1]
         assert latest["conclusion"] == "success"
         assert "platform-started" in latest["summary"]
-        assert "model `claude-opus-5-5`" in latest["summary"]
+        assert "model `claude-fable-5-2`" in latest["summary"]
+        assert seen[0]["model"] == "claude-fable-5-2"
 
 
 class TestARefusedKeyConcludesTheCheck:

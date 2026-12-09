@@ -26,6 +26,14 @@ from mykronos.schemas import utcnow
 
 RUNS = "claude-opus-5-5"
 OLD = "claude-opus-5"
+#: D-184: a pull request is reviewed by the pull request model, and only
+#: when its evidence names a builder for every commit, none of them it.
+PR_RUNS = "claude-fable-5-2"
+BUILT = {
+    "builder_models": ["Claude Sonnet 4.6"],
+    "builder_models_complete": True,
+    "builder_models_gap": "",
+}
 RATIONALE = "Checked the premise and the scope against the evidence bundle."
 BUILDER = {"family": "claude-sonnet-5", "instance": "builder-1", "lineage": []}
 
@@ -68,14 +76,21 @@ def _grant(
         )
 
 
-def _request(db: Any, *, duty: str, tier: str, provenance: dict[str, Any]) -> str:
+def _request(
+    db: Any,
+    *,
+    duty: str,
+    tier: str,
+    provenance: dict[str, Any],
+    built: dict[str, Any] | None = None,
+) -> str:
     now = utcnow()
     with db.session() as session:
         row = ApprovalRequest(
             duty=duty,
             tier=tier,
             subject_ref="subject-1",
-            evidence={"what": "a frozen bundle"},
+            evidence={"what": "a frozen bundle", **(BUILT if built is None else built)},
             evidence_digest="d" * 64,
             requester_statement="Please review.",
             requested_by=f"agent:{provenance['family']}:{provenance['instance']}",
@@ -90,16 +105,16 @@ def _request(db: Any, *, duty: str, tier: str, provenance: dict[str, Any]) -> st
         return str(row.id)
 
 
-def _preflight_refuses(db: Any, policy: Any, request_id: str) -> str | None:
+def _preflight_refuses(db: Any, policy: Any, request_id: str, runs: str = RUNS) -> str | None:
     try:
-        reviewer._preflight(db, policy, reviewer._load(db, request_id), RUNS)
+        reviewer._preflight(db, policy, reviewer._load(db, request_id), runs)
     except engine.ApprovalError as exc:
         return str(exc)
     return None
 
 
-def _decide_refuses(db: Any, policy: Any, request_id: str) -> str | None:
-    approver = reviewer._mint_reviewer(db, request_id=request_id, family=RUNS, started_by="test")
+def _decide_refuses(db: Any, policy: Any, request_id: str, runs: str = RUNS) -> str | None:
+    approver = reviewer._mint_reviewer(db, request_id=request_id, family=runs, started_by="test")
     try:
         engine.decide(
             db,
@@ -126,16 +141,16 @@ SCOPED = {"approver_purposes": ["security-champion"]}
 CASES: list[tuple[str, str, str, list[dict[str, Any]], dict[str, Any], bool]] = [
     ("no-delegation", PRM, "routine", [], BUILDER, True),
     ("another-family", PRM, "routine", [{"families": [OLD]}], BUILDER, True),
-    ("covered", PRM, "routine", [{"families": [RUNS]}], BUILDER, False),
+    ("covered", PRM, "routine", [{"families": [PR_RUNS]}], BUILDER, False),
     # The case the preflight let through: the review ran, then `decide` refused.
-    ("purpose-scoped-only", PRM, "routine", [{"families": [RUNS], "constraints": SCOPED}],
+    ("purpose-scoped-only", PRM, "routine", [{"families": [PR_RUNS], "constraints": SCOPED}],
      BUILDER, True),
     ("purpose-scoped-and-family-only", PRM, "routine",
-     [{"families": [RUNS], "constraints": SCOPED}, {"families": [RUNS]}], BUILDER, False),
-    ("another-tier", PRM, "routine", [{"families": [RUNS], "tiers": ["production"]}],
+     [{"families": [PR_RUNS], "constraints": SCOPED}, {"families": [PR_RUNS]}], BUILDER, False),
+    ("another-tier", PRM, "routine", [{"families": [PR_RUNS], "tiers": ["production"]}],
      BUILDER, True),
-    ("revoked", PRM, "routine", [{"families": [RUNS], "revoked": True}], BUILDER, True),
-    ("human-only-tier", PRM, "governance", [{"families": [RUNS], "tiers": ["governance"]}],
+    ("revoked", PRM, "routine", [{"families": [PR_RUNS], "revoked": True}], BUILDER, True),
+    ("human-only-tier", PRM, "governance", [{"families": [PR_RUNS], "tiers": ["governance"]}],
      BUILDER, True),
     # risk_acceptance high requires different_family, read by vendor lineage:
     # Sonnet and Opus are both `anthropic`, so both refuse ...
@@ -171,12 +186,41 @@ def test_the_preflight_refuses_exactly_when_decide_would(
             revoked=grant.get("revoked", False),
         )
     request_id = _request(db, duty=duty, tier=tier, provenance=provenance)
+    runs = PR_RUNS if duty == PRM else RUNS
 
-    preflight = _preflight_refuses(db, policy, request_id)
-    decision = _decide_refuses(db, policy, request_id)
+    preflight = _preflight_refuses(db, policy, request_id, runs)
+    decision = _decide_refuses(db, policy, request_id, runs)
 
     assert (decision is not None) is refused, decision
     assert (preflight is not None) is (decision is not None), (preflight, decision)
+
+
+#: D-184 (TheHub #62418): (id, reviewer family, delegated family, builders).
+#: Each is delegated, so only the reviewer rule can refuse it, and both the
+#: preflight and `decide` must.
+RULE_CASES: list[tuple[str, str, dict[str, Any]]] = [
+    ("the-default-reviewer-on-a-pull-request", RUNS, BUILT),
+    ("the-change-names-the-reviewer", PR_RUNS,
+     {**BUILT, "builder_models": ["Claude Fable 5.2"]}),
+    ("a-commit-names-no-builder", PR_RUNS,
+     {**BUILT, "builder_models_complete": False, "builder_models_gap": "commit x names none"}),
+    ("evidence-from-before-the-rule", PR_RUNS, {}),
+]
+
+
+@pytest.mark.parametrize(("runs", "built"), [c[1:] for c in RULE_CASES],
+                         ids=[c[0] for c in RULE_CASES])
+def test_the_reviewer_rule_refuses_in_both(
+    db: Any, policy: Any, runs: str, built: dict[str, Any]
+) -> None:
+    _grant(db, duty=PRM, tiers=["production", "routine"], families=[runs])
+    request_id = _request(db, duty=PRM, tier="routine", provenance=BUILDER, built=built)
+
+    preflight = _preflight_refuses(db, policy, request_id, runs)
+    decision = _decide_refuses(db, policy, request_id, runs)
+
+    assert decision is not None and "Not independent of the builder" in decision
+    assert preflight is not None and "Not independent of the builder" in preflight
 
 
 def test_a_purpose_scoped_refusal_says_why(db: Any, policy: Any) -> None:

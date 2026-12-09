@@ -27,7 +27,7 @@ from sqlalchemy import or_, select
 from mykronos import agent_work, briefing, briefing_sources, playbooks, read_coverage
 from mykronos import risk_acceptance as ra
 from mykronos.adminauth import Principal, PrincipalDep
-from mykronos.approvals import delegation_notices, reviewer
+from mykronos.approvals import delegation_notices, pr_reviewer, reviewer
 from mykronos.approvals.engine import retired_after_approval
 from mykronos.dashboard import DashboardQueries
 from mykronos.db.models import (
@@ -381,6 +381,7 @@ def _delegations(db: Any, settings: Any) -> list[delegation_notices.DelegationNo
             now=utcnow(),
             reviewer_model=reviewer.reviewer_family(settings),
             reviewer_mode=reviewer.mode(settings),
+            duty_models={"pull_request_merge": pr_reviewer.pull_request_model(settings)},
         )
     except Exception:  # noqa: BLE001 - reported in `unknown`
         logger.debug("Could not read delegations for the work queue")

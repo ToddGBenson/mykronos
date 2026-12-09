@@ -4741,6 +4741,9 @@ export interface paths {
          *
          *     `model` is the model the running reviewer uses, which is the family a
          *     delegation must name for its approvals to count (TheHub #61547).
+         *     `pull_request_model` is the one it uses for pull requests instead (D-184),
+         *     or null when no agent reviews them: a `pull_request_merge` delegation
+         *     names that one.
          */
         get: operations["shadow_reviews_api_approvals_shadow_reviews_get"];
         put?: never;
