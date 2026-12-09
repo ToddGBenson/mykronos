@@ -20,6 +20,15 @@ command in its header) and `uploader-requirements.txt` (exactly
 
 By hand (the first pin, or a ref bump), Delivery does this on the Concourse
 host, under the docker test lock, in a mykronos checkout at the reviewed head.
+Every container carries the lock owner's label and the host caps
+(`--cpus 2 --memory 2g`; the build itself up to 3g), with the memory floors
+checked first.
+
+On the Concourse host (Windows, Git Bash), Git Bash rewrites `/tmp/...`,
+`/src` and `/var/run/...` in `-v` and `-w` into Windows paths, so a
+bind-mount `docker run` goes in the operator's pwsh script with pwsh-native
+paths (or, in Git Bash, `MSYS_NO_PATHCONV=1` before each such command). The
+`sh` below is the shape, not a script to paste into Git Bash.
 
 ## 1. Build
 
@@ -28,7 +37,7 @@ BASE=$(python3 -c "import yaml; print(yaml.safe_load(open('deploy/concourse/dock
 REF=$(python3 -c "import yaml; print(yaml.safe_load(open('deploy/concourse/vars/thehub.yml'))['mykronos-ref'])")
 DAY=$(date -u +%Y%m%d)
 IMAGE="localhost:5000/mykronos/ci-scan:1-p$DAY"
-docker build --provenance=false \
+docker build --provenance=false --label "docker-test-lock.owner=<you>" \
   --build-arg BASE_IMAGE="$BASE" --build-arg APT_REFRESH="$DAY" --build-arg MYKRONOS_REF="$REF" \
   -t "$IMAGE" deploy/images/ci-scan 2>&1 | tee ci-scan-build.log
 ```
@@ -43,12 +52,15 @@ tail -n 20 ci-scan-build.log
 # b. semgrep scans inside the image, with a local rule and no network
 mkdir -p /tmp/ci-scan-probe && printf 'import os\nos.system(input())\n' > /tmp/ci-scan-probe/a.py
 printf 'rules:\n- id: probe\n  pattern: os.system(...)\n  message: probe\n  languages: [python]\n  severity: WARNING\n' > /tmp/ci-scan-probe/rule.yml
-docker run --rm --network none --cpus 2 --memory 2g -v /tmp/ci-scan-probe:/src -w /src "$IMAGE" \
+OWNER=docker-test-lock.owner=<you>
+MSYS_NO_PATHCONV=1 docker run --rm --label "$OWNER" --network none --cpus 2 --memory 2g \
+  -v /tmp/ci-scan-probe:/src -w /src "$IMAGE" \
   semgrep scan --config rule.yml --metrics off --error .   # exit 1 with one finding is the pass
-docker run --rm --network none "$IMAGE" cat /usr/local/share/ci-scan/mykronos-ref   # prints $REF
+MSYS_NO_PATHCONV=1 docker run --rm --label "$OWNER" --network none --cpus 2 --memory 2g "$IMAGE" cat /usr/local/share/ci-scan/mykronos-ref   # prints $REF
 # c. the HIGH and CRITICAL count, the number the containers lane will see
 #    (trivy at the tag thehub.yml's `trivy` resource pins; 0.58.1 today)
-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 \
+MSYS_NO_PATHCONV=1 docker run --rm --label "$OWNER" --cpus 2 --memory 2g \
+  -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 \
   image --severity HIGH,CRITICAL --format json "$IMAGE" \
   | python3 -c "import json,sys; r=json.load(sys.stdin).get('Results') or []; print(sum(len(x.get('Vulnerabilities') or []) for x in r), 'HIGH/CRITICAL')"
 ```
