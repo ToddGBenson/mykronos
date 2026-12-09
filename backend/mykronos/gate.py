@@ -136,12 +136,16 @@ AGENT_READ_PURPOSES = frozenset({"security-champion", "delivery", VERIFIER_PURPO
 
 #: [TheHub #61954] The GETs such a credential may make without the token.
 #: Reads of approvals, risk acceptances, findings, lane health and the
-#: briefing, and `whoami`. Not the credential listing, the OpenAPI map, a raw
-#: record or scan output, or anything under an admin path. Anchored, like
-#: `EXEMPT`, so an entry never opens a neighbour.
+#: briefing, and `whoami`. [TheHub #63161] And the agent scorecard, the
+#: record a delegation rests on (spec 36 §6): counts per model family and
+#: instance, never a rationale or a note. Not the credential listing, the
+#: OpenAPI map, a raw record or scan output, the rest of `/api/agent`, or
+#: anything under an admin path. Anchored, like `EXEMPT`, so an entry never
+#: opens a neighbour.
 AGENT_READ = re.compile(
     r"""^(
-        /api/agents/whoami
+        /api/agent/scorecard
+      | /api/agents/whoami
       | /api/approvals
       | /api/approvals/(delegations|samples|shadow-reviews)
       | /api/approvals/delegations/[^/]+/stats
