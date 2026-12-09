@@ -64,11 +64,36 @@ Legacy row-level acceptances migrate as proposed records:
 
 ## Pull requests
 
-`POST /api/approvals/pull-requests` with `{repo, number, statement}`. The
+`POST /api/approvals/pull-requests` with `{repo, number, statement}`, and
+`cites_rejection` only to ask again at a head a reviewer rejected (below). The
 platform reads the diff itself, computes the tier from the files touched
 (`change_classes` in the policy), and posts an `independent-review` check run
 on the head commit: in progress, then success or failure. The approval covers
 that commit only; a new push needs a new request.
+
+**A rejection stands at its head** (TheHub #63158). A reviewer's rejection is
+an answer, not a question to put again. Nothing the platform does on its own
+asks about a rejected head again: the job below never opens a request there,
+however many passes run; a void there (a retarget, a moved merge base) isn't
+replaced by a new request, and the check is failed with the void's reason
+instead; and no approval is carried onto it. Until something changes, the
+check stays the rejection's: failure, titled "Rejected", naming the record and
+the decision, and saying how to go on. Push a change and the new head is asked
+about as usual. Or ask again at the same commit under your own name, as a
+person or an agent but never an automation, by sending
+`"cites_rejection": "<id>"` with the id of the newest rejection of that head.
+Without it the request is refused with 409, and the refusal names the
+rejection, who made it and when. A citation of anything else is refused too:
+an older rejection that a newer one has answered, another head's or another
+pull request's rejection, a record that isn't a rejection, or a citation at a
+head nobody rejected. The platform takes only the id from you. It reads who
+rejected and when from its own records and freezes them into the new
+request's evidence (`cites_rejection: {request_id, rejected_by, decided_at}`),
+so the approver decides against them and the check names them. A head once
+rejected stays that way for the platform even after a cited request there is
+approved: if that approval is later voided, asking again cites the rejection
+again. A carry and the job read the same rejection (`_rejection_of`), so they
+agree on which heads it covers.
 
 It also covers one diff: the head against its merge base with the branch it
 merges into (`base_branch`, `merge_base_sha` and the branch's tip `base_sha` in
@@ -173,7 +198,8 @@ head then gets a request of its own, bound to the live base and merge base,
 approved on its chain with a `carried_from` event (and `carried_to` on the
 old one, audit `approval.carried`). A retarget or a moved merge base voids it
 like any other. A refused carry opens nothing: the head is asked about after
-the usual ten minutes and decided as usual.
+the usual ten minutes and decided as usual, unless the head itself was
+rejected, in which case it stays rejected (above).
 
 The check's summary names the requesting and approving principals. That is
 the record an audit cites, because every GitHub action reads as one shared
@@ -186,7 +212,8 @@ requires `independent-review`, and of each repository in the
 requires no check but whose merge waits on the approval at the head. The compose file does
 not pass that setting, so the deployed stack reads its default. A
 non-draft head that nobody has asked about for ten minutes gets a request,
-filed as the job, which only asks: it never decides. When a pull request moves
+filed as the job, which only asks: it never decides. A head with a rejection
+counts as asked, for good (above). When a pull request moves
 to a new head, every live request for an earlier head, pending or approved,
 becomes `superseded` with reason `head_moved`, whoever filed it, and leaves
 the pending list (TheHub #62714). An approved one keeps its decisions on the

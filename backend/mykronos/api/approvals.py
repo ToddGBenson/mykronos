@@ -328,6 +328,14 @@ class PullRequestIn(BaseModel):
         max_length=4000,
         description="The requester's own account of the change, labelled as a claim.",
     )
+    cites_rejection: str | None = Field(
+        default=None,
+        max_length=36,
+        description="Only to ask again at a head a reviewer rejected: the id of the "
+        "newest rejection of that head. Without it such a request is refused (409), and "
+        "so is any other id; the platform records who rejected and when in the evidence "
+        "(TheHub #63158).",
+    )
 
 
 async def _stamp(request: Request, request_id: str) -> None:
@@ -359,6 +367,7 @@ async def request_pull_request(
             repo=body.repo,
             number=body.number,
             statement=body.statement,
+            cites_rejection=body.cites_rejection,
         )
     except ApprovalError as exc:
         raise _refused(exc) from exc
