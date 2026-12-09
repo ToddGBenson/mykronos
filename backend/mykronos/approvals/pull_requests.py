@@ -34,6 +34,11 @@ separation lives here instead:
   number, head, base ref and full merge base. A consumer that merges on the
   check compares every field with the live pull request and refuses on any
   mismatch (`binding_mismatch`), instead of trusting a green on a commit.
+- **A rejection stands** (TheHub #63158). A reviewer's BLOCK is an answer,
+  not a question to put again: no platform path asks about a rejected head
+  or carries an approval onto it. Only a named requester asks again there,
+  citing the rejection by its record (`cites_rejection`), and the new
+  request's evidence says whose rejection it reopens and when.
 
 The check run is the stamp: it names the requesting and approving principals
 and the record, which is what an audit cites instead of the GitHub account.
@@ -45,6 +50,7 @@ import json
 import logging
 import re
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any
@@ -243,6 +249,127 @@ def client_for(db: Any, github_factory: GitHubClientFactory, repo: str) -> GitHu
     return github_factory.for_installation(installation)
 
 
+# -- A rejection stands at its head (TheHub #63158) -----------------------------
+#
+# The pass counted a head as asked only while a request there was live, and a
+# rejected one is not: ten minutes after a BLOCK it asked again at the same
+# commit, saying nobody had asked, and an approval of that retry turned the
+# check green with nothing pushed. Now nothing the platform does on its own
+# puts a rejected head back in front of a reviewer: the pass does not ask
+# about it (`request_missing`), a void there is not replaced (`rebind`, through
+# `propose`) and no approval is carried onto it (`_blocked`). All of them read
+# the one rejection `_rejection_of` finds.
+
+#: Who may ask again at a rejected head: a requester the record can name. An
+#: automation (the pass, the Dependabot autopilot) never does.
+NAMED_REQUESTERS = (ActorKind.HUMAN, ActorKind.AGENT)
+
+
+@dataclass(frozen=True)
+class Rejection:
+    """The rejection that stands at a head."""
+
+    request_id: str
+    rejected_by: str
+    decided_at: datetime | None
+
+    def when(self) -> str:
+        return self.decided_at.isoformat(timespec="seconds") + "Z" if self.decided_at else ""
+
+    def cited(self) -> dict[str, str]:
+        """As the evidence of a request that cites it records it."""
+        return {
+            "request_id": self.request_id,
+            "rejected_by": self.rejected_by,
+            "decided_at": self.decided_at.isoformat() if self.decided_at else "",
+        }
+
+
+def _rejection_of(session: Any, repo: str, number: int, head: str) -> Rejection | None:
+    """The newest rejection of `repo#number@head` itself, however old, or None.
+
+    However old: no request opened at the head since lifts it, because only a
+    named requester citing it could have opened one. A rejection of another
+    head of the pull request, or of another pull request at the same commit,
+    is not this head's. Who rejected and when are read from the record."""
+    row = session.execute(
+        select(ApprovalRequest.id, ApprovalRequest.decided_at)
+        .where(
+            ApprovalRequest.duty == DUTY,
+            ApprovalRequest.state == "rejected",
+            func.lower(ApprovalRequest.subject_ref) == subject_ref(repo, number, head).lower(),
+        )
+        .order_by(ApprovalRequest.created_at.desc())
+        .limit(1)
+    ).first()
+    if row is None:
+        return None
+    request_id, decided_at = row
+    by = session.execute(
+        select(ApprovalDecision.approver)
+        .where(ApprovalDecision.request_id == request_id, ApprovalDecision.verdict == "reject")
+        .order_by(ApprovalDecision.created_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    return Rejection(str(request_id), str(by or "unknown"), decided_at)
+
+
+def _described(session: Any, request_id: str) -> str:
+    """What record `request_id` is, for a refusal that names it."""
+    row = session.get(ApprovalRequest, request_id)
+    if row is None or row.duty != DUTY:
+        return f"there is no pull request approval {request_id!r}"
+    return f"request {request_id} is {row.state}, for {row.subject_ref}"
+
+
+def _citation(
+    session: Any,
+    requested_by: Principal,
+    repo: str,
+    number: int,
+    head: str,
+    cites: str | None,
+) -> dict[str, str] | None:
+    """What a request at `repo#number@head` records of the rejection that
+    stands there (`Rejection.cited`), or None when none stands; ApprovalError
+    when that rejection does not admit the request.
+
+    No automation asks again over a rejection, cited or not. A named
+    requester does, by citing it: `cites` must be the id of the newest
+    rejection of this very head, not one of another head or pull request,
+    nor an older one a newer rejection has answered, nor a record that is no
+    rejection. Only the id comes from the requester; the platform reads who
+    rejected and when from its own records. A citation where no rejection
+    stands is refused too, rather than carried into the evidence as a claim."""
+    ref = subject_ref(repo, number, head)
+    standing = _rejection_of(session, repo, number, head)
+    if standing is None:
+        if cites:
+            raise ApprovalError(
+                f"{ref} has no rejection to cite, and {_described(session, cites)}. "
+                "cites_rejection names the rejection of the head being asked about, or is "
+                "left out."
+            )
+        return None
+    said = (
+        f"{ref} was rejected by {standing.rejected_by} at "
+        f"{standing.when() or 'an unknown time'} (request {standing.request_id})"
+    )
+    if requested_by.kind not in NAMED_REQUESTERS:
+        raise ApprovalError(
+            f"{said}. The platform does not ask again over a rejection: a new head is "
+            "asked about as usual, and this one only by a named requester citing it "
+            f"(cites_rejection, POST {ROUTE})."
+        )
+    if cites != standing.request_id:
+        wrong = f" {_described(session, cites)}, which is not it." if cites else ""
+        raise ApprovalError(
+            f"{said}. Asking again at this head cites that rejection: send "
+            f'"cites_rejection": "{standing.request_id}".' + wrong
+        )
+    return standing.cited()
+
+
 async def propose(
     db: Any,
     policy: ApprovalPolicy,
@@ -252,10 +379,21 @@ async def propose(
     repo: str,
     number: int,
     statement: str = "",
+    cites_rejection: str | None = None,
 ) -> ApprovalRequest:
+    """A request for the pull request at its head, its evidence read from
+    GitHub (`snapshot`). At a head a reviewer rejected, only a named
+    requester citing that rejection is admitted (`_citation`, TheHub
+    #63158), and the citation is frozen into the evidence."""
     duty = policy.duty(DUTY)
     snap = await snapshot(github, duty, repo, number)
     ref = snap["subject_ref"]
+    with db.session() as session:
+        cited = _citation(
+            session, requested_by, repo, number, snap["head_sha"], cites_rejection
+        )
+    if cited is not None:
+        snap["cites_rejection"] = cited
     stale: list[tuple[str, dict[str, Any]]] = []
     with db.session() as session:
         for existing in session.execute(
@@ -361,6 +499,25 @@ def _summary(session: Any, policy: ApprovalPolicy, request: ApprovalRequest) -> 
             if len(rationale) > 600:
                 rationale = rationale[:600] + "…"
             lines.append(f"- **{d.verdict}** by {who}: {rationale}")
+    cited = ev.get("cites_rejection")
+    if cited:
+        lines += [
+            "",
+            f"**Asked again over a rejection**: `{request.requested_by}` cites request "
+            f"`{cited.get('request_id')}`, rejected by `{cited.get('rejected_by')}` at "
+            f"{cited.get('decided_at') or 'an unknown time'}. That rejection stays on the "
+            "record.",
+        ]
+    if request.state == "rejected":
+        # What the check at a rejected head says for as long as nothing is
+        # pushed: the pass posts nothing over it (TheHub #63158).
+        lines += [
+            "",
+            "**This commit stays rejected.** The platform does not ask about it again. "
+            "Push a change and the new head is asked about as usual, or ask again at this "
+            "commit under your own name, citing this record: "
+            f'`POST {ROUTE}` with `"cites_rejection": "{request.id}"`.',
+        ]
     counts: dict[str, int] = {}
     for f in ev.get("files", []):
         counts[f["class"]] = counts.get(f["class"], 0) + 1
@@ -1497,8 +1654,9 @@ async def rebind(
     carries, recorded on its chain; if not it is voided. A voided request is
     replaced at once by a request for the same head, its tier computed from
     the diff as it is now, which puts the check back in progress. For a
-    draft, or when no request can be opened, the check is failed with the
-    reason instead: it never stays green on a diff nobody approved. If
+    draft, or when no request can be opened (at a head a reviewer rejected
+    the platform may not open one, TheHub #63158), the check is failed with
+    the reason instead: it never stays green on a diff nobody approved. If
     GitHub does not hear that failure, or the post never runs, `publish_due`
     posts it again until it does, backing off, up to `VOID_POST_ATTEMPTS`
     (TheHub #62713, #62714). A void because GitHub names no merge base is not
@@ -1637,11 +1795,14 @@ def _blocked(session: Any, repo: str, number: int, head: str, from_id: str) -> s
     of `head` itself, however old, refuses, and so does a rejection of any
     head of the pull request decided once `from_id` had been asked for. A
     rejection from before then is the ordinary path (BLOCK, fix, approve)
-    and does not."""
+    and does not. The first is `_rejection_of`, the same rejection the pass
+    will not ask over (TheHub #63158): carry and request agree on it."""
+    here = _rejection_of(session, repo, number, head)
+    if here is not None:
+        return f"{here.request_id} rejected this head"
     since = session.execute(
         select(ApprovalRequest.created_at).where(ApprovalRequest.id == from_id)
     ).scalar_one_or_none()
-    here = subject_ref(repo, number, head).lower()
     for request_id, ref, decided in session.execute(
         select(ApprovalRequest.id, ApprovalRequest.subject_ref, ApprovalRequest.decided_at)
         .where(
@@ -1653,8 +1814,6 @@ def _blocked(session: Any, repo: str, number: int, head: str, from_id: str) -> s
         )
         .order_by(ApprovalRequest.created_at)
     ).all():
-        if str(ref).lower() == here:
-            return f"{request_id} rejected this head"
         if since is None or decided is None or decided >= since:
             return f"{request_id} rejected {ref} after approval {from_id} was asked for"
     return None
@@ -1732,7 +1891,9 @@ async def carry(
     in between), a rejection has come in since (`_blocked`), or its tier is
     not the approved one's, it stays pending for an ordinary decision. A
     carry that is refused opens nothing, so the head goes the ordinary way:
-    asked about, reviewed, decided (B4). A rejection refuses it before
+    asked about, reviewed, decided (B4), except a head that was itself
+    rejected, which stays rejected until someone asks again by name
+    (`request_missing`, TheHub #63158). A rejection refuses it before
     GitHub is asked anything, and is checked again as it is approved."""
     with db.session() as session:
         blocked = _blocked(session, repo, pr.number, pr.head_sha, from_id)
@@ -1882,6 +2043,14 @@ async def request_missing(
     it is asked again its check shows only the void. One voided because
     GitHub names no merge base is asked again `MERGE_BASE_RETRY` after it.
 
+    A head a reviewer rejected is never asked about again, however many
+    passes run (TheHub #63158): a request there is a named requester's to
+    open, citing the rejection (`_citation`), and its check stays the
+    rejection's failure until then or until a new head is pushed, which is
+    asked about as any other. A void there is not replaced either: `propose`
+    refuses the platform at a rejected head, so `rebind` posts the void's
+    failure instead.
+
     Every live request is checked each pass, its pull request listed or not
     (TheHub #62714). One whose pull request the listing does not show (past
     the listing's cap, or the listing failed) has that pull request read on
@@ -1978,6 +2147,15 @@ async def request_missing(
                     checked.add(ref)
                 continue
             if pr.draft:
+                continue
+            with db.session() as session:
+                rejection = _rejection_of(session, repo, pr.number, pr.head_sha)
+            if rejection is not None:
+                # A BLOCK is an answer (TheHub #63158): the check stays the
+                # rejection's failure until a new head is pushed, or a named
+                # requester asks again citing it. Read before the grace, so
+                # a rejected head is never even timed.
+                logger.debug("Not asking about %s: %s rejected it", ref, rejection.request_id)
                 continue
             void = voids.get(ref)
             if void is None:

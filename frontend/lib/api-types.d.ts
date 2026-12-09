@@ -11994,6 +11994,11 @@ export interface components {
              * @default
              */
             statement: string;
+            /**
+             * Cites Rejection
+             * @description Only to ask again at a head a reviewer rejected: the id of the newest rejection of that head. Without it such a request is refused (409), and so is any other id; the platform records who rejected and when in the evidence (TheHub #63158).
+             */
+            cites_rejection?: string | null;
         };
         /** PullRequestOut */
         PullRequestOut: {
