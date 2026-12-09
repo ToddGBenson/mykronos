@@ -30,7 +30,7 @@ from sqlalchemy import select
 
 from mykronos.approvals import pull_requests
 from mykronos.db.models import ApprovalRequest
-from mykronos.github.client import Comparison, PullRequest, PullRequestFile
+from mykronos.github.client import CommitInfo, Comparison, PullRequest, PullRequestFile
 from mykronos.schemas import utcnow
 from tests.conftest import REPO
 from tests.test_pull_request_base_binding import (  # noqa: F401 - `required` is autouse
@@ -76,6 +76,12 @@ def _at(github, sha: str, merge_base: str = MAIN_BASE) -> None:
             )
         ],
         merge_base_sha=merge_base,
+        # A commit naming its builder, so the reviewer rule (D-184) can pick.
+        commits=[
+            CommitInfo(
+                sha=sha, message="A change\n\nCo-Authored-By: Claude Sonnet 4.6 <noreply@x.test>"
+            )
+        ],
     )
 
 

@@ -486,6 +486,10 @@ class TestThisRepositorysOwnModelIsPinned:
     """
 
     ROOT = Path(__file__).resolve().parents[2]
+    #: D-184 (TheHub #62418): the pull request reviewer's model is a second
+    #: pinned id on purpose (`pull_request_reviewer_model`). Its one line
+    #: carries this mark and is held by `test_the_pull_request_reviewer_...`.
+    PULL_REQUEST_MARK = "# D-184: the pull request reviewer"
 
     def configured(self) -> dict[str, str]:
         import re
@@ -502,6 +506,8 @@ class TestThisRepositorysOwnModelIsPinned:
         ):
             text = (self.ROOT / rel).read_text(encoding="utf-8")
             for number, line in enumerate(text.splitlines(), 1):
+                if self.PULL_REQUEST_MARK in line:
+                    continue  # held to its own test below
                 for identifier in check_ai.model_references(line):
                     found[f"{rel}:{number}"] = identifier
         env = (self.ROOT / "backend/.env.example").read_text(encoding="utf-8")
@@ -545,3 +551,27 @@ class TestThisRepositorysOwnModelIsPinned:
 
     def test_every_place_names_the_same_model(self) -> None:
         assert set(self.configured().values()) == {"claude-opus-5-5"}
+
+    def test_the_pull_request_reviewer_is_one_other_exact_id(self) -> None:
+        """D-184: exactly one marked line, in config.py, naming one exact id
+        that is not `reviewer_model`, whose family `pr_reviewer` can read."""
+        from mykronos.approvals import pr_reviewer
+        from mykronos.config import Settings
+
+        marked = [
+            (rel, line)
+            for rel in (
+                "backend/mykronos/config.py",
+                "backend/mykronos/approvals/reviewer.py",
+                "backend/mykronos/approvals/pr_reviewer.py",
+                "deploy/mykronos/docker-compose.yml",
+            )
+            for line in (self.ROOT / rel).read_text(encoding="utf-8").splitlines()
+            if self.PULL_REQUEST_MARK in line
+        ]
+        assert [rel for rel, _ in marked] == ["backend/mykronos/config.py"]
+        model = str(Settings.model_fields["pull_request_reviewer_model"].default)
+        assert check_ai.model_references(marked[0][1]) == [model]
+        assert check_ai.is_pinned(model)
+        assert model != str(Settings.model_fields["reviewer_model"].default)
+        assert pr_reviewer.model_keys(model) == ["fable-5-2"]
