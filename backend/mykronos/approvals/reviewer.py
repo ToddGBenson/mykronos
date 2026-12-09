@@ -303,6 +303,15 @@ def _preflight(db: Any, policy: ApprovalPolicy, req: dict[str, Any], family: str
     )
     if violations:
         raise ApprovalError("The reviewer would not be independent: " + " ".join(violations))
+    if req["duty"] == "pull_request_merge":
+        # As `decide`'s check for this duty: the reviewer rule (D-184).
+        from mykronos.approvals import pr_reviewer
+
+        refused = pr_reviewer.approval_refusal(
+            pr_reviewer.current_settings(), req.get("evidence") or {}, prospective.provenance
+        )
+        if refused:
+            raise ApprovalError("Not independent of the builder: " + refused)
 
 
 def _mint_reviewer(db: Any, *, request_id: str, family: str, started_by: str) -> Principal:
@@ -447,8 +456,21 @@ def run_review(
         )
     shadow = current == "shadow"
     model = reviewer_family(settings)
-    family = model
     req = _load(db, request_id)
+    if req["duty"] == "pull_request_merge":
+        # D-184 (TheHub #62418): a pull request is reviewed by the rule's
+        # model, never `reviewer_model`, and never one the change names.
+        # `decide` asks the rule again when the answer is recorded.
+        from mykronos.approvals import pr_reviewer
+
+        chosen, why = pr_reviewer.pick(settings, req["evidence"] or {})
+        if chosen is None:
+            raise ReviewerUnavailableError(
+                f"No agent reviewer may review this pull request: {why}. "
+                "The request stays pending for a person."
+            )
+        model = chosen
+    family = model
     # The preflight asks whether `decide` would accept this reviewer's answer.
     # A shadow answer never reaches `decide`, so there is nothing to refuse.
     if not shadow:

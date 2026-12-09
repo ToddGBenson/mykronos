@@ -26,6 +26,7 @@ A delegation with `approver_purposes` is for a person-minted credential
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -136,19 +137,21 @@ def notices(
     now: datetime,
     reviewer_model: str | None,
     reviewer_mode: str = "live",
+    duty_models: Mapping[str, str | None] | None = None,
 ) -> list[DelegationNotice]:
     """One notice per live delegation that needs a person's attention.
 
     `now` is naive UTC, as delegations are stored. `reviewer_model` is the
     model the reviewer runs (`reviewer.reviewer_family`); None, or
     `reviewer_mode` off, skips the reviewer check: a reviewer that never runs
-    needs no delegation.
+    needs no delegation. `duty_models` names another model for a duty whose
+    reviews run one (`pull_request_merge`, D-184); None there means no agent
+    reviews that duty, and skips the check for it.
     """
     from mykronos.approvals.reviewer import prospective_reviewer
 
     now = now.replace(tzinfo=None) if now.tzinfo else now
-    model = (reviewer_model or "") if reviewer_mode != "off" else ""
-    reviewer = prospective_reviewer(model) if model else None
+    default = (reviewer_model or "") if reviewer_mode != "off" else ""
     out: list[DelegationNotice] = []
     with db.session() as session:
         rows = list(
@@ -160,6 +163,10 @@ def notices(
             if not delegation_live(d, now):
                 continue
             uncovered: tuple[str, ...] = ()
+            model = default
+            if default and duty_models is not None and d.duty in duty_models:
+                model = duty_models[d.duty] or ""
+            reviewer = prospective_reviewer(model) if model else None
             if reviewer is not None and not approver_purposes(d):
                 uncovered = tuple(
                     tier

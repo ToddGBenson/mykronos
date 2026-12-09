@@ -73,6 +73,10 @@ services:
       MYKRONOS_REVIEWER_MODE: ${MYKRONOS_REVIEWER_MODE:-shadow}
       MYKRONOS_REVIEWER_MODEL: ${MYKRONOS_REVIEWER_MODEL:-claude-opus-5-5}
       MYKRONOS_REVIEWER_API_KEY: ${MYKRONOS_REVIEWER_API_KEY:-}
+      # Who reviews a pull request (D-184): `per_pr` (the code default) or
+      # `person`, the rollback. The pull request reviewer's model is not
+      # passed on purpose: moving it is a reviewed change (D-167, D-184).
+      MYKRONOS_PULL_REQUEST_REVIEWER_RULE: ${MYKRONOS_PULL_REQUEST_REVIEWER_RULE:-per_pr}
       # The Dependabot autopilot (TheHub #61615): dry-run lists, live requests
       # approval and merges approved heads. The code default is dry-run.
       MYKRONOS_DEPENDABOT_AUTOPILOT_MODE: ${MYKRONOS_DEPENDABOT_AUTOPILOT_MODE:-dry-run}

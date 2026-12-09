@@ -2,6 +2,7 @@
 
 **2026-10-21.** **Status:** Decided, implemented
 **Story:** TheHub #60866 (option A) · Refs D-047, D-149, [spec 34 §4.3](../../specs/34-duties-delegation-and-independent-approval.md)
+**Amended by [D-184](D-184-the-pull-request-reviewer-is-one-model-and-builder-text-never-picks-it.md)** (2026-12-09): pull requests are reviewed by a second pinned model, `pull_request_reviewer_model` (`claude-fable-5-2`), on one marked line of its own; everything below still holds for `reviewer_model`.
 
 **The rule.** The platform-started independent reviewer runs `claude-opus-5-5`,
 an exact model id, pinned on 2026-10-21. Every place this repository

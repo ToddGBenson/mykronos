@@ -413,6 +413,11 @@ class CommitInfo:
     #: Parent shas, first parent first. Read from `compare` only, so release
     #: notes can walk the first-parent line (TheHub #61703); empty elsewhere.
     parents: tuple[str, ...] = ()
+    #: The GitHub login of the commit's author, and whether GitHub verified
+    #: its signature. Read from `compare` only, so the reviewer rule can
+    #: excuse a commit Dependabot signed from naming a model (TheHub #62418).
+    author_login: str = ""
+    verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -957,6 +962,9 @@ class FakeRepo:
     run_history: dict[str, list[WorkflowRun]] = field(default_factory=dict)
     #: Commits on the default branch, newest first (spec 35 §8.5).
     commits: list[CommitInfo] = field(default_factory=list)
+    #: Pull request number -> the commits a comparison made from its files
+    #: lists (TheHub #62418: the reviewer rule reads their trailers).
+    pull_request_commits: dict[int, list[CommitInfo]] = field(default_factory=dict)
     #: GitHub's `visibility` (`private`, `internal`, `public`). `None` leaves
     #: both `visibility` and `private` out of `get_repo`, which is how a test
     #: asks for "GitHub did not say".
@@ -1216,6 +1224,7 @@ class FakeGitHubClient:
                     # leaves the merge base where it was, as in git.
                     merge_base_sha=_fake_sha(f"{repo.full_name}:{base}:merge-base"),
                     base_sha=tip,
+                    commits=list(repo.pull_request_commits.get(pr.number, [])),
                 )
         raise GitHubError(f"No comparison {base}...{head}", status=404)
 
@@ -2115,6 +2124,10 @@ class RestGitHubClient:
                 ),
                 parents=tuple(
                     str(p.get("sha", "")) for p in c.get("parents") or [] if isinstance(p, dict)
+                ),
+                author_login=str((c.get("author") or {}).get("login") or ""),
+                verified=(
+                    ((c.get("commit") or {}).get("verification") or {}).get("verified") is True
                 ),
             )
             for c in item.get("commits") or []

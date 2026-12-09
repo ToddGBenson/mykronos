@@ -1476,7 +1476,7 @@ def delegation_lines(db: Any, settings: Any, *, now: datetime) -> tuple[list[Lin
     or expires within a week (TheHub #61547). Returns (lines, why they could
     not be read). Without `settings` the reviewer's model is unknown, so only
     expiry is read."""
-    from mykronos.approvals import delegation_notices, reviewer
+    from mykronos.approvals import delegation_notices, pr_reviewer, reviewer
 
     try:
         found = delegation_notices.notices(
@@ -1484,6 +1484,11 @@ def delegation_lines(db: Any, settings: Any, *, now: datetime) -> tuple[list[Lin
             now=now,
             reviewer_model=reviewer.reviewer_family(settings) if settings is not None else None,
             reviewer_mode=reviewer.mode(settings),
+            duty_models=(
+                {"pull_request_merge": pr_reviewer.pull_request_model(settings)}
+                if settings is not None
+                else None
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - reported as the section's reason
         return [], f"Delegations could not be read: {_error(exc)}"

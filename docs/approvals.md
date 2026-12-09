@@ -332,10 +332,14 @@ counted in `not_delegable` instead. `by_tier` gives the figures per
 - it stops first unless `MYKRONOS_REVIEWER_API_KEY` is set in `backend/.env`
   and compose passes it. `ANTHROPIC_API_KEY` in `backend/.env` does not reach
   the container;
-- it proposes the delegation for the reviewer's model family
-  (`MYKRONOS_REVIEWER_MODEL`, default `claude-opus-5-5`, pinned by D-167) with sampling 0.2 and a
-  30-day expiry. Run it again after the one-hour cooling-off and it shows you
-  the proposal and approves it with your decision;
+- it proposes the delegation for the model that reviews pull requests: the
+  backend's `pull_request_model` (`pull_request_reviewer_model`,
+  `claude-fable-5-2`, D-184), or, from a backend older than D-184, the
+  reviewer's model family (`MYKRONOS_REVIEWER_MODEL`, default
+  `claude-opus-5-5`, pinned by D-167), with sampling 0.2 and a 30-day expiry.
+  It says how many shadow verdicts that model has of its own. Run it again
+  after the one-hour cooling-off and it shows you the proposal and approves
+  it with your decision;
 - it sets `MYKRONOS_REVIEWER_MODE=live`, recreates the backend on the image it
   already runs, and checks that the backend reports `live`. The recreate
   passes what `deploy.ps1` passes besides `backend/.env`: the GitHub App key
@@ -347,6 +351,20 @@ counted in `not_delegable` instead. `by_tier` gives the figures per
 Fresh-context independence is not something a caller can assert: the
 reviewer's credential is minted by the platform with `platform_started` set,
 and `fresh_context` refuses every agent approver without that flag.
+
+**Which model reviews a pull request (D-184).** Not `reviewer_model`: every
+pull request is reviewed by `pull_request_reviewer_model`
+(`claude-fable-5-2`), a model no builder is dispatched with. The evidence
+records what the change says built it (`builder_models`, from every commit's
+`Co-Authored-By:` trailers and the description's `Built-by:` lines). That
+text can only take the agent reviewer away, never choose another model: a
+change that names the reviewer's model, or does not name a builder model for
+every commit of its own (`builder_models_gap` says which), goes to a person.
+`engine.decide` refuses any agent's approval of a pull request by another
+model, the preflight refuses before a review is paid for, and a carry to a
+new head repeats only an approval that would count now. A rejection by any
+agent stands. `MYKRONOS_PULL_REQUEST_REVIEWER_RULE=person` sends every pull
+request to a person.
 
 A share of delegated decisions is sampled for you to review afterwards
 (`GET /api/approvals/samples`, `POST /api/approvals/samples/{decision_id}`).

@@ -518,6 +518,28 @@ class Settings(BaseSettings):
             "reviewed change (D-167)."
         ),
     )
+    pull_request_reviewer_model: str = Field(
+        default="claude-fable-5-2",  # D-184: the pull request reviewer
+        description=(
+            "The model the platform reviewer runs for pull request merges (D-184, "
+            "TheHub #62418, operator decision Q2(a)): a model no builder is "
+            "dispatched with, so the reviewer is not the builder's model. An exact id, "
+            "pinned like `reviewer_model` (D-167); a delegation must name it before its "
+            "approvals count. What a change says about its builder never picks another "
+            "model: it can only leave the pull request to a person."
+        ),
+    )
+    pull_request_reviewer_rule: str = Field(
+        default="per_pr",
+        description=(
+            "Who reviews a pull request (D-184). `per_pr` (Q2(a), the decided "
+            "policy): `pull_request_reviewer_model`, unless the change names that "
+            "model or does not name a builder model for every commit, when a person "
+            "does. `person`: a person approves every pull request (the rollback). Any "
+            "other value lets no agent approve one. Read again when an agent's "
+            "approval is recorded and when an approval is carried to a new head."
+        ),
+    )
     threat_model_sync_interval_seconds: int = Field(
         default=21_600,
         ge=300,

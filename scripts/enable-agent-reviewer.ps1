@@ -103,6 +103,21 @@ $running = [string] $shadow.model
 if (-not $running) {
   Stop-Here "The backend at $Api does not report the reviewer's model (GET /api/approvals/shadow-reviews has no 'model'), so it predates TheHub #61547. Deploy a current backend first. Nothing was changed."
 }
+# D-184 (TheHub #62418): pull requests are reviewed by their own model, and
+# this script delegates pull_request_merge, so that is the family to name.
+# A backend since D-184 reports it as `pull_request_model`; null there means
+# no agent reviews pull requests (pull_request_reviewer_rule person).
+if ($shadow.PSObject.Properties.Name -contains 'pull_request_model') {
+  $running = [string] $shadow.pull_request_model
+  if (-not $running) {
+    Stop-Here "The backend at $Api reports that no agent reviews pull requests (pull_request_reviewer_rule is not per_pr), so a delegation would let the reviewer approve nothing. Nothing was changed."
+  }
+  $own = @(@($shadow.reviews) | Where-Object { $_.model -ceq $running -and $_.duty -eq $Duty }).Count
+  Write-Host "  pull requests are reviewed by $running (D-184); its shadow verdicts on $Duty so far: $own" -ForegroundColor DarkGray
+  if ($own -eq 0) {
+    Write-Host '  It has no shadow record of its own yet: the agreement below is the other model''s. With the reviewer live, this delegation makes its approvals count at once (D-184).' -ForegroundColor Yellow
+  }
+}
 if (-not $Family) { $Family = $running }
 if ($Family -cne $running) {   # case-sensitive, as the engine's family match is
   Stop-Here "-Family $Family is not the model the running reviewer uses ($running), so a delegation naming it would let the reviewer approve nothing. Run without -Family. Nothing was changed."
