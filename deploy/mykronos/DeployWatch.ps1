@@ -29,6 +29,11 @@
     image id it ran before. Anything less is a failed switch-back. No
     registry, no ratchet, no -Restore.
 
+    THE SWAP RUNS THE VERDICT'S IMAGES (TheHub #63054, N1). Before the smoke,
+    Test-SwapImage compares each container's .Image (the local image id)
+    with the id Get-PulledImageId read for the image its verdict digest
+    pulled. A manifest digest is never compared with .Image: they differ.
+
     A CONTAINER COMPOSE ONLY CREATED (TheHub #63047, incident #37835). The
     frontend's depends_on waits for the backend's health; when compose gives
     up on it, compose up exits non-zero having recreated the backend and only
@@ -265,6 +270,47 @@ function Get-SwitchBackImage {
         $ids[$name] = $id
     }
     return [pscustomobject]@{ Backend = $ids['mykronos-backend']; Frontend = $ids['mykronos-frontend'] }
+}
+
+function Get-PulledImageId {
+    # [TheHub #63054, N1] The local image id (sha256:<64 hex>, the config
+    # digest) of the image a by-digest pull brought, or $null. It is what a
+    # container's .Image reads; the registry's manifest digest is not.
+    param([Parameter(Mandatory = $true)][string]$Ref)
+    $id = $null
+    try { $id = docker image inspect -f '{{.Id}}' $Ref 2>$null } catch { $id = $null }
+    $id = "$(@($id)[0])".Trim()
+    if ($LASTEXITCODE -ne 0 -or $id -cnotmatch '^sha256:[0-9a-f]{64}$') { return $null }
+    return $id
+}
+
+function Test-SwapImage {
+    <#
+        [TheHub #63054, N1] After the swap: does each container run exactly
+        the image its verdict digest pulled? -Want maps each container to
+        the id Get-PulledImageId read. Ok, or not Ok with Reason 'digest'
+        and a Detail naming the container: another image, an id docker
+        cannot read, or no pulled id to compare with. Never throws.
+    #>
+    param([Parameter(Mandatory = $true)][hashtable]$Want)
+    $no = { param([string]$Why) [pscustomobject]@{ Ok = $false; Reason = 'digest'; Detail = $Why } }
+    foreach ($name in $script:DeployWatchContainers) {
+        $expected = "$($Want[$name])"
+        if ($expected -cnotmatch '^sha256:[0-9a-f]{64}$') {
+            return (& $no "no image id was read for $name's verdict digest to compare with")
+        }
+        $id = $null
+        try { $id = docker inspect -f '{{.Image}}' $name 2>$null } catch { $id = $null }
+        $id = "$(@($id)[0])".Trim()
+        if ($LASTEXITCODE -ne 0 -or $id -cnotmatch '^sha256:[0-9a-f]{64}$') {
+            return (& $no "$name's image id could not be read after the swap")
+        }
+        if ($id -cne $expected) {
+            return (& $no "$name runs image $id, not $expected, the image its verdict digest pulled")
+        }
+    }
+    return [pscustomobject]@{ Ok = $true; Reason = $null
+        Detail = 'both containers run the images the verdict digests name' }
 }
 
 function Wait-DeployHealthy {

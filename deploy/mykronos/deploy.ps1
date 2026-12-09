@@ -290,6 +290,42 @@ $Repo = "ToddGBenson/mykronos"
 # anything that fails after this point prints no such line, is an attempt
 # and is not retried. Keep the kinds in step with Get-PreMoveRefusal
 # (AutoDeploy.ps1).
+#
+# [TheHub #63054, N5] HOW A -Fast RUN ENDED, IN ONE LINE. Every exit of
+# deploy.ps1 -Fast prints exactly one
+#   DEPLOY-RESULT {"outcome":..,"tag":..,"kind":..,"running_sha":..,"frontend_sha":..,"switch_back_ok":..}
+# outcome: refused (a pre-move refusal; kind is its kind), staged (-NoStart),
+# held, switched_back and switch_back_failed (kind is the breach), superseded,
+# and error (a throw nothing above named; the trap below). running_sha and
+# frontend_sha are the containers' own stamps when it printed. Watch-AutoDeploy
+# reads it before it looks at health: a failed switch-back can leave the new
+# sha healthy. Without -Fast nothing is printed.
+$script:deployResultWritten = $false
+function Write-DeployResult {
+    param([Parameter(Mandatory = $true)][string]$Outcome, [string]$Kind, [AllowNull()][object]$SwitchBackOk = $null)
+    if (-not $Fast -or $script:deployResultWritten) { return }
+    $script:deployResultWritten = $true
+    # Read here, not with Get-RunningBuildSha: the first refusal (env_missing)
+    # comes before that function is defined. Never throws.
+    $stamps = @{ "mykronos-backend" = $null; "mykronos-frontend" = $null }
+    foreach ($name in @("mykronos-backend", "mykronos-frontend")) {
+        try {
+            $envLines = docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $name 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                foreach ($l in @($envLines)) { if ("$l" -match '^MYKRONOS_BUILD_SHA=(.*)$') { $stamps[$name] = $Matches[1].Trim() } }
+            }
+        } catch {
+            $stamps[$name] = $null
+        }
+    }
+    $result = [ordered]@{ outcome = $Outcome; tag = $Tag; kind = $(if ($Kind) { $Kind } else { $null })
+        running_sha = $stamps["mykronos-backend"]; frontend_sha = $stamps["mykronos-frontend"]; switch_back_ok = $SwitchBackOk }
+    Write-Host ("DEPLOY-RESULT " + ($result | ConvertTo-Json -Compress))
+}
+# Any throw that reaches the script without a line of its own (a failing
+# re-tag, an unexpected error): `error`, then the same throw as before.
+trap { Write-DeployResult -Outcome "error"; break }
+
 function Stop-BeforeMove {
     param(
         [Parameter(Mandatory = $true)][string]$Kind,
@@ -297,6 +333,7 @@ function Stop-BeforeMove {
         # Set only for the lock: an exit with this code instead of a throw.
         [int]$ExitCode = 0
     )
+    Write-DeployResult -Outcome "refused" -Kind $Kind
     Write-Host "DEPLOY-PRE-MOVE-REFUSAL kind=$Kind (nothing was pulled or changed)"
     if ($ExitCode -ne 0) { exit $ExitCode }
     throw $Message
@@ -904,8 +941,12 @@ $gateToken = Read-EnvValue $backendEnv "MYKRONOS_GATE_TOKEN"
 # deploy or an image too old to carry the stamp; the recorder then reads the
 # tip commit alone, and the ratchet uses the backend's own build stamp (it
 # is the deployment) or refuses with baseline_unknown.
-$previousSha = Get-RunningBuildSha -Quiet
-if ($previousSha -notmatch '^[0-9a-f]{7,40}$') { $previousSha = $null }
+# [TheHub #63054, N6] This read is what the gate judges against. What the
+# deploy REPLACES ($previousSha: the ledger's `previous`, the recorder's range,
+# the switch-back's sha) is read again under the deploy lock, below: a deploy
+# that ships while this run waits for the gate is what it replaces.
+$runningAtGate = Get-RunningBuildSha -Quiet
+if ($runningAtGate -notmatch '^[0-9a-f]{7,40}$') { $runningAtGate = $null }
 
 # [TheHub #62904] NEVER A SILENT DOWNGRADE. A -Tag that production already
 # contains (an ancestor of the running commit, and not that commit) would
@@ -1014,8 +1055,8 @@ function Invoke-DowngradeGuard {
 $downgradeFirst = $null
 if (-not $Restore) {
     # [TheHub #62920] F3: a stopped backend falls back to the docker inspect
-    # read above ($previousSha), so it is still checked.
-    $downgradeFirst = Invoke-DowngradeGuard -RunningRead (Get-RunningShaForDowngrade -Inspected $previousSha) -When "before_gate"
+    # read above ($runningAtGate), so it is still checked.
+    $downgradeFirst = Invoke-DowngradeGuard -RunningRead (Get-RunningShaForDowngrade -Inspected $runningAtGate) -When "before_gate"
 }
 
 # Repeated as the very last line of the run. The banner below scrolls away
@@ -1025,12 +1066,11 @@ $riskSummary = ""
 # [TheHub #62424] THE STORED VERDICT, read before the ratchet and before
 # anything moves. Only `clean` proceeds: a missing verdict, one that names
 # another digest, one Concourse is still computing, or a Concourse that
-# cannot be read all refuse here, and nothing waits. Then the way back: the
-# image ids the running containers use, kept for the switch-back. Without
-# them, or without the running stamp to confirm a switch-back by, a fast
-# deploy could not undo itself, so it does not start.
+# cannot be read all refuse here, and nothing waits. The way back (the
+# running containers' image ids) is read under the deploy lock, below.
 $fastVerdict = $null
 $switchBack = $null
+$previousFrontendSha = $null
 if ($Fast) {
     . (Join-Path $here "DeployVerdict.ps1")
     . (Join-Path $here "DeployWatch.ps1")
@@ -1038,7 +1078,7 @@ if ($Fast) {
     if ($fastVerdict.State -ne "clean") {
         Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "digest_unverified"; path = "fast";
             verdict_state = $fastVerdict.State; verdict_kind = $fastVerdict.Kind; reason = $fastVerdict.Detail;
-            deployed = $previousSha } | Out-Null
+            deployed = $runningAtGate } | Out-Null
         Stop-BeforeMove -Kind "digest_unverified" -Message ((@(
                     "NO STORED VERDICT - $($fastVerdict.State)/$($fastVerdict.Kind) for $Tag.",
                     $fastVerdict.Detail,
@@ -1048,17 +1088,6 @@ if ($Fast) {
                 )) -join [Environment]::NewLine)
     }
     Write-Host "Deploy verdict: green for $Tag from $($fastVerdict.Build): backend $($fastVerdict.Backend), frontend $($fastVerdict.Frontend)." -ForegroundColor DarkGray
-    $switchBack = Get-SwitchBackImage
-    # [TheHub #63047, D2] The frontend's own stamp before the swap: the
-    # switch-back confirms the frontend by it, not by the backend's sha.
-    $previousFrontendSha = Get-ContainerStamp -Name "mykronos-frontend"
-    if (-not $switchBack -or -not $previousSha) {
-        $why = $(if (-not $switchBack) { "the running containers' image ids could not be read" } else { "the running backend reports no build sha to confirm a switch-back by" })
-        Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "no_way_back"; path = "fast";
-            reason = $why; deployed = $previousSha } | Out-Null
-        Stop-BeforeMove -Kind "no_way_back" -Message ("-Fast keeps the running images as its way back, and $why. " +
-            "Nothing has been pulled. Deploy without -Fast (a first deploy on an empty host), or fix the stack first.")
-    }
     if ($PSBoundParameters.ContainsKey("GateWaitMinutes") -and $GateWaitMinutes -gt 0) {
         Write-Host "-GateWaitMinutes $GateWaitMinutes is not a wait with -Fast: the verdict was stored after staging, and the ratchet is asked once." -ForegroundColor DarkGray
     }
@@ -1069,16 +1098,16 @@ if ($Restore) {
     # D-183, operator decision 2026-11-15: "Allow restore of the prior sha".
     # The ratchet is not asked: the backend that answers it may be the thing
     # that just failed. Only the sha the ledger says the last deploy replaced.
-    $target = Get-RestoreTarget -Tag $Tag -Key $riskToken -Running $previousSha
+    $target = Get-RestoreTarget -Tag $Tag -Key $riskToken -Running $runningAtGate
     if (-not $target.Ok) {
         Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "restore"; kind = "restore_refused";
-            reason = $target.Reason; deployed = $previousSha } | Out-Null
+            reason = $target.Reason; deployed = $runningAtGate } | Out-Null
         Stop-BeforeMove -Kind "restore_refused" -Message ("RESTORE REFUSED - $($target.Reason). " +
             "A restore ships only the sha the most recent deploy replaced, as its ledger line recorded it. " +
             "Nothing has been pulled.")
     }
     $restoreEntry = @{ event = "restore"; tag = $Tag; restores = $target.Sha;
-        failed_deploy = $target.Deploy; deployed = $previousSha }
+        failed_deploy = $target.Deploy; deployed = $runningAtGate }
     if ($target.Resume) {
         # [TheHub #63047] Incident #37835: a switch-back put the backend back
         # on $target.Sha and left mykronos-frontend created. The backend no
@@ -1102,7 +1131,7 @@ if ($Restore) {
         Write-Host "Restore of $(Format-Short $target.Sha): $backendNow. Containers: $(Format-ContainerBox -Boxes $resumePlan.Boxes)." -ForegroundColor Yellow
         if (-not $resumePlan.Ok) {
             Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "restore"; kind = "restore_refused";
-                reason = $resumePlan.Reason; deployed = $previousSha; resume = $true } | Out-Null
+                reason = $resumePlan.Reason; deployed = $runningAtGate; resume = $true } | Out-Null
             Stop-BeforeMove -Kind "restore_refused" -Message ("RESTORE REFUSED - the backend carries $(Format-Short $target.Sha), " +
                 "the sha the deploy of $(Format-Short $target.Deploy) replaced, so this could only resume it, and it cannot: " +
                 "$($resumePlan.Reason). Nothing has been pulled or started.")
@@ -1126,7 +1155,7 @@ if ($Restore) {
     Write-Host $riskSummary -ForegroundColor Yellow
 } else {
 
-$verdict = Get-RatchetVerdict -Sha $Tag -Deployed $previousSha -Repo $Repo -BaseUrl $PlatformUrl -Token $riskToken
+$verdict = Get-RatchetVerdict -Sha $Tag -Deployed $runningAtGate -Repo $Repo -BaseUrl $PlatformUrl -Token $riskToken
 
 # #735: "no decision yet" is usually "the gate has not run yet". Wait for it,
 # bounded, and say so - a silent 30-minute pause reads as a hang.
@@ -1146,7 +1175,7 @@ if ($verdict.State -eq "unjudged" -and $GateWaitMinutes -gt 0) {
     # a miss is "could not ask", which is a refusal since D-183.
     while ($verdict.State -in @("unjudged", "unasked") -and (Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 30
-        $verdict = Get-RatchetVerdict -Sha $Tag -Deployed $previousSha -Repo $Repo -BaseUrl $PlatformUrl -Token $riskToken
+        $verdict = Get-RatchetVerdict -Sha $Tag -Deployed $runningAtGate -Repo $Repo -BaseUrl $PlatformUrl -Token $riskToken
         if ($verdict.State -eq "unasked") {
             $missed++
             if ($missed -eq 1 -or $missed % 10 -eq 0) {
@@ -1255,7 +1284,7 @@ if ($verdict.State -eq "allow") {
         # this host do about risk", and a refusal followed minutes later by a
         # -Force is the pattern worth being able to see.
         Write-RiskLedger @{ event = "refused"; tag = $Tag; state = $verdict.State; kind = $kind;
-            codes = $codes; reason = $verdict.Reason; deployed = $previousSha;
+            codes = $codes; reason = $verdict.Reason; deployed = $runningAtGate;
             candidate_score = $(if ($answer) { $answer.candidate_score } else { $null });
             baseline_score = $(if ($answer) { $answer.baseline_score } else { $null });
             decision_id = $decisionId } | Out-Null
@@ -1269,7 +1298,7 @@ if ($verdict.State -eq "allow") {
     # happen: an override whose reason exists only in a console buffer is an
     # unrecorded exception wearing the word "recorded".
     $recorded = Write-RiskLedger @{ event = "override"; tag = $Tag; state = $verdict.State; kind = $kind;
-        codes = $codes; deployed = $previousSha; decision_id = $decisionId; reason = $ForceReason }
+        codes = $codes; deployed = $runningAtGate; decision_id = $decisionId; reason = $ForceReason }
     if (-not $recorded) {
         Stop-BeforeMove -Kind "override_unrecorded" -Message "The override could not be recorded, so it is not an override. Fix $riskLedger and re-run."
     }
@@ -1333,6 +1362,30 @@ if (-not $Restore) {
     $null = Invoke-DowngradeGuard -RunningRead (Get-RunningShaForDowngrade -Fresh) -When "after_lock" -First $downgradeFirst
 }
 
+# [TheHub #63054, N6] WHAT THIS DEPLOY REPLACES, AND THE WAY BACK, read under
+# the lock: no deploy can ship between here and this run's pull. Read before
+# the gate (as they were), a deploy that shipped during its 45-minute wait
+# would be what runs, and this run's ledger line, recorder range and
+# switch-back would all name the one before it.
+$previousSha = Get-RunningBuildSha -Quiet
+if ($previousSha -notmatch '^[0-9a-f]{7,40}$') { $previousSha = $null }
+if ($Fast) {
+    # [TheHub #62424] The image ids the running containers use, kept for the
+    # switch-back. Without them, or without the running stamp to confirm a
+    # switch-back by, a fast deploy could not undo itself, so it does not start.
+    $switchBack = Get-SwitchBackImage
+    # [TheHub #63047, D2] The frontend's own stamp before the swap: the
+    # switch-back confirms the frontend by it, not by the backend's sha.
+    $previousFrontendSha = Get-ContainerStamp -Name "mykronos-frontend"
+    if (-not $switchBack -or -not $previousSha) {
+        $why = $(if (-not $switchBack) { "the running containers' image ids could not be read" } else { "the running backend reports no build sha to confirm a switch-back by" })
+        Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "no_way_back"; path = "fast";
+            reason = $why; deployed = $previousSha } | Out-Null
+        Stop-BeforeMove -Kind "no_way_back" -Message ("-Fast keeps the running images as its way back, and $why. " +
+            "Nothing has been pulled. Deploy without -Fast (a first deploy on an empty host), or fix the stack first.")
+    }
+}
+
 # What this deploy replaces, recorded BEFORE the pull and signed, so a
 # rollback can restore exactly that sha without asking the ratchet (D-183,
 # -Restore). A restore writes none: it must never make the failed sha
@@ -1389,6 +1442,19 @@ if ($Fast) {
                 image = "$name@$($fastImages[$name])"; stamp = $stamp; deployed = $previousSha } | Out-Null
             Stop-BeforeMove -Kind "image_mismatch" -Message ("$name@$($fastImages[$name]) carries MYKRONOS_BUILD_SHA " +
                 "'$stamp', not $Tag. Nothing running was changed.")
+        }
+    }
+    # [TheHub #63054, N1] The local image id each digest pulled: after the swap
+    # each container's .Image must be exactly it. A container's .Image is that
+    # id (the config digest), never the manifest digest the verdict names.
+    $fastImageIds = @{}
+    foreach ($name in $fastImages.Keys) {
+        $fastImageIds[$name] = Get-PulledImageId -Ref "$Registry/$name@$($fastImages[$name])"
+        if (-not $fastImageIds[$name]) {
+            Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "image_mismatch"; path = "fast";
+                image = "$name@$($fastImages[$name])"; reason = "image id unreadable"; deployed = $previousSha } | Out-Null
+            Stop-BeforeMove -Kind "image_mismatch" -Message ("The image id of $Registry/$name@$($fastImages[$name]) could not be read, " +
+                "so the swap could not be checked against it. Nothing running was changed.")
         }
     }
     foreach ($name in $fastImages.Keys) {
@@ -1511,6 +1577,7 @@ function Write-RiskSummaryLine {
 
 if ($NoStart) {
     Write-RiskSummaryLine
+    Write-DeployResult -Outcome "staged"
     return
 }
 
@@ -1608,6 +1675,7 @@ try {
             restored = $previousSha; ok = $back.Ok; result = $back.Detail } | Out-Null
         Write-RiskSummaryLine
         if ($back.Ok) {
+            Write-DeployResult -Outcome "switched_back" -Kind $Reason -SwitchBackOk $true
             throw ("SWITCHED BACK to $(Format-Short $previousSha) after $Reason ($Detail). $Tag is not running; " +
                 "$($back.Detail). The deploy-risk-log.jsonl line says why.")
         }
@@ -1615,6 +1683,7 @@ try {
         # backend is: still on $Tag, it restores $previousSha in full; already
         # back on $previousSha, it resumes (kind=restore_resume), starting
         # only what is not running on that sha; anything else it refuses.
+        Write-DeployResult -Outcome "switch_back_failed" -Kind $Reason -SwitchBackOk $false
         throw ("SWITCH-BACK FAILED after $Reason ($Detail): $($back.Detail). " +
             "Run .\deploy.ps1 -Tag $previousSha -Registry $Registry -Restore (the watcher runs it): it restores " +
             "$(Format-Short $previousSha) if the backend still runs $(Format-Short $Tag), resumes it (kind=restore_resume: " +
@@ -1644,6 +1713,12 @@ try {
         if ($frontendStamp -cne $Tag) {
             Invoke-FastSwitchBack -Reason "stamp" -Detail "the frontend reports '$frontendStamp', not $Tag"
         }
+        # [TheHub #63054, N1] The stamps say which commit; the image ids say
+        # it is exactly the image the verdict's digest pulled, not another
+        # build of that commit (a hand build, a re-tag) that compose ran.
+        $bound = Test-SwapImage -Want $fastImageIds
+        if (-not $bound.Ok) { Invoke-FastSwitchBack -Reason "digest" -Detail $bound.Detail }
+        Write-Host "  $($bound.Detail)" -ForegroundColor DarkGray
         $smoke = Test-DeploySmoke
         if (-not $smoke.Ok) { Invoke-FastSwitchBack -Reason "smoke" -Detail $smoke.Detail }
         $liveAt = Get-Date
@@ -1655,6 +1730,7 @@ try {
         if ($watch.Verdict -eq "superseded") {
             $script:fastSettled = $true
             Write-RiskLedger @{ event = "superseded"; tag = $Tag; path = "fast"; detail = $watch.Detail } | Out-Null
+            Write-DeployResult -Outcome "superseded"
             throw "WATCH SUPERSEDED: $($watch.Detail). Another deploy replaced $Tag during its watch; nothing was switched back or recorded."
         }
         if ($watch.Verdict -ne "held") { Invoke-FastSwitchBack -Reason $watch.Reason -Detail $watch.Detail }
@@ -1666,6 +1742,10 @@ try {
     Write-RiskLedger @{ event = "confirmed"; tag = $Tag; path = "fast"; previous = $previousSha;
         samples = $watch.Samples; to_swap_s = $toSwap; live_s = $live } | Out-Null
     Write-Host "WATCH HELD: $Tag ran for the watch with no breach ($($watch.Detail))." -ForegroundColor Green
+    # The deploy's intent is met here; a step after it that fails (the
+    # recorder) exits non-zero after `held`, which the watcher reads as
+    # success_with_warning.
+    Write-DeployResult -Outcome "held"
     Complete-ConfirmedDeploy -Sha $Tag -PreviousSha $previousSha
     Write-Host "Deployed $Tag by digest. http://127.0.0.1:3100 and http://127.0.0.1:8100" -ForegroundColor Green
 

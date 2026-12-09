@@ -567,3 +567,69 @@ Describe 'Invoke-DeploySwitchBack: a container compose left created is started, 
         $r.Detail | Should -Match 'mykronos-frontend'
     }
 }
+
+Describe 'Test-SwapImage: the running image is the one the verdict named' {
+    # [TheHub #63054, N1] A container's .Image is the local image id (the
+    # config digest), not the registry's manifest digest the verdict names, so
+    # the swap compares it with the id of the image pulled by that digest.
+    BeforeAll {
+        $script:NewBack = 'sha256:' + ('c' * 64)
+        $script:NewFront = 'sha256:' + ('d' * 64)
+        $script:Other = 'sha256:' + ('9' * 64)
+        $script:Want = @{ 'mykronos-backend' = $script:NewBack; 'mykronos-frontend' = $script:NewFront }
+    }
+    BeforeEach {
+        $script:RunsBack = $script:NewBack
+        $script:RunsFront = $script:NewFront
+        Mock docker {
+            $a = $args -join ' '
+            $global:LASTEXITCODE = 0
+            if ($a -eq 'inspect -f {{.Image}} mykronos-backend' -and $script:RunsBack) { return $script:RunsBack }
+            if ($a -eq 'inspect -f {{.Image}} mykronos-frontend' -and $script:RunsFront) { return $script:RunsFront }
+            $global:LASTEXITCODE = 1
+        }
+    }
+
+    It 'is Ok when each container runs the image id its verdict digest pulled' {
+        $r = Test-SwapImage -Want $script:Want
+        $r.Ok | Should -BeTrue -Because $r.Detail
+    }
+    It 'is not Ok, with reason digest, when a container runs another image' {
+        $script:RunsBack = $script:Other
+        $r = Test-SwapImage -Want $script:Want
+        $r.Ok | Should -BeFalse
+        $r.Reason | Should -Be 'digest'
+        $r.Detail | Should -Match 'mykronos-backend'
+        $r.Detail | Should -Match ([regex]::Escape($script:Other))
+    }
+    It 'is not Ok when a container''s image id cannot be read' {
+        $script:RunsFront = $null
+        $r = Test-SwapImage -Want $script:Want
+        $r.Ok | Should -BeFalse
+        $r.Reason | Should -Be 'digest'
+        $r.Detail | Should -Match 'mykronos-frontend.*could not be read'
+    }
+    It 'is not Ok when the pulled image id it should compare with is missing' {
+        $r = Test-SwapImage -Want @{ 'mykronos-backend' = $script:NewBack }
+        $r.Ok | Should -BeFalse
+        $r.Reason | Should -Be 'digest'
+    }
+}
+
+Describe 'Get-PulledImageId: the id of the image a digest pulled (TheHub #63054)' {
+    It 'reads the local image id of the image pulled by digest' {
+        $script:PulledRef = 'localhost:5000/mykronos-backend@sha256:' + ('b' * 64)
+        Mock docker {
+            $global:LASTEXITCODE = 0
+            if (($args -join ' ') -eq "image inspect -f {{.Id}} $($script:PulledRef)") { return ('sha256:' + ('c' * 64)) }
+            $global:LASTEXITCODE = 1
+        }
+        Get-PulledImageId -Ref $script:PulledRef | Should -Be ('sha256:' + ('c' * 64))
+    }
+    It 'is null when docker cannot read it, or answers something that is not an id' {
+        Mock docker { $global:LASTEXITCODE = 1 }
+        Get-PulledImageId -Ref 'x@sha256:1' | Should -BeNullOrEmpty
+        Mock docker { $global:LASTEXITCODE = 0; return 'Error: No such image' }
+        Get-PulledImageId -Ref 'x@sha256:1' | Should -BeNullOrEmpty
+    }
+}
