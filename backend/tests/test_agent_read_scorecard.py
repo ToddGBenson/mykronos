@@ -483,6 +483,41 @@ class TestTheBodyIsCountsNotText:
         assert set(WorkUnknownOut.model_fields) == UNKNOWN_KEYS
 
     @pytest.mark.parametrize("purpose", READERS)
+    def test_a_failed_source_is_named_by_its_kind_not_its_text(
+        self, gated: TestClient, purpose: str
+    ) -> None:
+        """A source the scorecard could not read is listed in `unknown`, and
+        its `detail` names the failure's kind and nothing else: the text of a
+        database error carries SQL, a table name, a connection target or a
+        file path (`daily_briefing._error`'s rule). One source is made to
+        fail the way a missing table does, and the credential reads alone."""
+        token = _mint(gated, purpose)["token"]
+        with gated.app.state.db.engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE triage_state RENAME TO renamed_63161")
+
+        response = gated.get(ROUTE, headers=_alone(token))
+
+        assert response.status_code == 200, response.text
+        [failed] = [u for u in response.json()["unknown"] if u["source"] == "triage_state"]
+        assert "OperationalError" in failed["detail"]
+        # Nothing of the exception's text: no query, table, driver or path.
+        for fragment in (
+            "SELECT",
+            "SQL",
+            "no such table",
+            "renamed_63161",
+            "triage_state",
+            "sqlite",
+            ".db",
+            "Traceback",
+            "\\",
+            "/",
+        ):
+            assert fragment not in failed["detail"], fragment
+        for fragment in ("SELECT", "[SQL", "no such table", "renamed_63161", "Traceback"):
+            assert fragment not in response.text, fragment
+
+    @pytest.mark.parametrize("purpose", READERS)
     def test_no_record_free_text_reaches_it(
         self, gated: TestClient, estate: dict[str, Any], purpose: str
     ) -> None:
