@@ -1,0 +1,79 @@
+# The judging toolchain of the three lanes that paid most for installing it
+# at run time (TheHub #62689): thehub/sast, thehub/dependencies and
+# mykronos/sast. Measured from Concourse build logs on 2026-12-09, those
+# lanes spent 166 s, 147 s and 220 s of every build on apt, pip and
+# release downloads before (and between) their scans: about 34 minutes of
+# worker time a day between them. The record is in the pull request that
+# added this file.
+#
+# What is baked, and what the tasks used to fetch each run:
+#   git, curl, jq           apt-get update && apt-get install, every task
+#   semgrep 1.97.0          pip install "setuptools<81" semgrep==1.97.0, in
+#                           its own venv here so the uploader's newer
+#                           opentelemetry cannot break it (the run-time
+#                           install printed that conflict on every build)
+#   osv-scanner v2.5.0      curl of the release binary, sha256-checked
+#   syft v1.51.0            curl of the release tarball, sha256-checked
+#   the mykronos uploader   MYKRONOS_INSTALL_UPLOADER, pip from GitHub at
+#                           MYKRONOS_REF, with its dependencies
+# The versions and checksums are the ones the pipelines pinned; a test
+# (backend/tests/test_ci_scan_image.py) holds them equal.
+#
+# The image records the mykronos ref it was built from at
+# /usr/local/share/ci-scan/mykronos-ref, and every task on it refuses to run
+# when that is not the pipeline's MYKRONOS_REF (as ci-tools does, #62700):
+# a ref bump is a rebuild. pip goes once the last install is done (the
+# ci-tools reason: pip's vendored setuptools, msgpack and urllib3 were HIGHs
+# the containers lane gated on), and no task on this image calls it.
+#
+# Built, pushed and pinned like ci-tools (deploy/images/ci-tools/README.md,
+# with ci-scan for ci-tools): the `ci-scan` x-mykronos-build recipe in
+# deploy/concourse/docker-compose.yml is what image-refresh rebuilds and what
+# the containers lane scans. Nothing secret goes in: the tasks bring their
+# credentials as params at run time.
+#
+# checkov:skip=CKV_DOCKER_2: No HEALTHCHECK: a task image, never a service.
+# checkov:skip=CKV_DOCKER_3: Concourse runs a task as root in its container whatever the image's USER, so a USER line would not change how any task runs.
+# checkov:skip=CKV_DOCKER_7: The version is the recipe's base, passed as BASE_IMAGE; image_refresh.plan_mykronos refuses a base not pinned by sha256 digest.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG APT_REFRESH=unset
+ARG MYKRONOS_REF=v18
+ARG DEBIAN_FRONTEND=noninteractive
+RUN echo "apt refresh: ${APT_REFRESH}" \
+    && echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4 \
+    && apt-get update \
+    && apt-get -y -o Dpkg::Options::=--force-confold upgrade \
+    && apt-get install -y --no-install-recommends git curl jq ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+# The release binaries, by version and sha256 (amd64: the workers are).
+RUN test "$(dpkg --print-architecture)" = amd64 \
+    && curl -sSfL -o /usr/local/bin/osv-scanner \
+       https://github.com/google/osv-scanner/releases/download/v2.5.0/osv-scanner_linux_amd64 \
+    && echo "edcfc41d257db36148f065055655fe3fcfc434b0b423ea67468a84c207524e0c  /usr/local/bin/osv-scanner" \
+       | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/osv-scanner \
+    && curl -sSfL -o /tmp/syft.tar.gz \
+       https://github.com/anchore/syft/releases/download/v1.51.0/syft_1.51.0_linux_amd64.tar.gz \
+    && echo "2a2e837a2c8d59ec9af5472ee22d3b04ee463c4e44476ecf993fd1e5ab6ebc7f  /tmp/syft.tar.gz" \
+       | sha256sum -c - \
+    && tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft \
+    && rm -f /tmp/syft.tar.gz \
+    && osv-scanner --version && syft version
+# semgrep in a venv of its own. setuptools stays in it, held below 81:
+# semgrep's opentelemetry imports pkg_resources at load, which 81 removed.
+RUN python -m venv /opt/semgrep \
+    && /opt/semgrep/bin/pip install --no-cache-dir "setuptools>=78.1.1,<81" semgrep==1.97.0 \
+    && /opt/semgrep/bin/python -m pip uninstall --yes pip \
+    && ln -s /opt/semgrep/bin/semgrep /usr/local/bin/semgrep \
+    && semgrep --version
+# The uploader at the pipelines' ref, then pip goes, and the build proves it.
+RUN pip install --no-cache-dir \
+       "mykronos @ git+https://github.com/ToddGBenson/mykronos@${MYKRONOS_REF}#subdirectory=backend" \
+    && python -m pip uninstall --yes pip \
+    && ! python -m pip --version \
+    && python -c "import mykronos.upload, mykronos.reachability" \
+    && mkdir -p /usr/local/share/ci-scan \
+    && printf '%s\n' "${MYKRONOS_REF}" > /usr/local/share/ci-scan/mykronos-ref \
+    && git --version && curl --version && jq --version
