@@ -337,6 +337,8 @@ NEIGHBOURS = [
     "/api/agent/scorecard%0A",
     "/api/agent/scorecard%2f..%2fwork",
     "/api/agent/scorecard/../work",
+    "/api/agent//scorecard",
+    "/api/agent/scorecard;x=1",
     "/api/agent/work",
     "/api/agent/playbooks",
     "/api/agent/playbooks/lane_stalled",
@@ -351,13 +353,16 @@ NEIGHBOURS = [
 class TestNothingElseOpens:
     def test_the_pattern(self) -> None:
         assert is_agent_readable("GET", ROUTE)
-        for method in ("HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"):
+        for method in ("HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "get", "Get"):
             assert not is_agent_readable(method, ROUTE), method
         for path in (
             "/api/agent/scorecard/",
             "/api/agent/scorecard/x",
             "/api/agent/scorecards",
             "/api/agent/scorecard\n",
+            "//api/agent/scorecard",
+            "/api/agent//scorecard",
+            "/api/agent/scorecard;x=1",
             "/api/agent/scorecard/../work",
             "/api/agent/work",
             "/api/agent/playbooks",
