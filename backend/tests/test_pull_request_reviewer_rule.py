@@ -89,8 +89,16 @@ B5 = [
      FABLE),
     ("a-person-co-author-only", [_commit("A change\n\nCo-Authored-By: Jo <jo@x.test>")], "",
      None),
-    ("dependabot-signed", [_commit("Bump x", author_login="dependabot[bot]", verified=True)],
-     "", FABLE),
+    # S1 of the #1322 review: Dependabot's author and a verified signature are
+    # not enough; GitHub must have committed it (web-flow).
+    ("dependabot-signed", [_commit("Bump x", author_login="dependabot[bot]", verified=True,
+                                   committer_login="web-flow")], "", FABLE),
+    ("dependabot-author-signed-by-another-committer",
+     [_commit("Bump x", author_login="dependabot[bot]", verified=True,
+              committer_login="someone")], "", None),
+    # Nit of the #1322 review: any Fable, whatever its version, is the reviewer's.
+    ("fable-another-version", [_commit(_trailer("Claude Fable 4"))], "", None),
+    ("fable-zero-padded", [_commit(_trailer("Claude Fable 05.2"))], "", None),
     ("dependabot-unsigned", [_commit("Bump x", author_login="dependabot[bot]")], "", None),
     ("an-agent-on-a-dependabot-branch",
      [_commit("Bump x", author_login="dependabot[bot]", verified=True),
@@ -339,7 +347,9 @@ class TestDecideAsksTheRule:
 
         response = client.post(f"/api/approvals/{body['id']}/independent-review", headers=agent)
 
-        assert response.status_code == 503, response.text
+        # B2 of the #1322 review: a request that goes to a person is a decision
+        # about the request (409), not an outage (503) a caller retries forever.
+        assert response.status_code == 409, response.text
         assert "the reviewer's own model" in response.json()["detail"]
         assert asked == []
         assert _state(client, body["id"]) == "pending"
@@ -434,3 +444,218 @@ class TestTheCarryAsksTheRule:
         [(_, state)] = _at(client, NEW)
         assert state == "approved"
 
+
+
+# -- The #1322 review: B1, B2, S1-S5 ------------------------------------------------
+
+
+class TestTheParserIsLinear:
+    """B1: the trailer and Built-by patterns were quadratic on builder text."""
+
+    @pytest.mark.parametrize("where", ["trailer", "built-by"])
+    def test_a_40k_whitespace_line_is_read_fast_and_goes_to_a_person(self, where: str) -> None:
+        import time
+
+        padded = "a" + " " * 40_000 + "b"
+        if where == "trailer":
+            commits = [_commit(f"A change\n\nCo-Authored-By: {padded} <x@y.test>")]
+            body = ""
+        else:
+            commits = [_commit(_trailer("Claude Sonnet 4.6"))]
+            body = f"Built-by: {padded}"
+
+        started = time.perf_counter()
+        evidence = _evidence(commits, body)
+        elapsed = time.perf_counter() - started
+
+        assert elapsed < 0.05, f"{elapsed:.3f} s"
+        assert evidence["builder_models_complete"] is False
+        assert "characters" in evidence["builder_models_gap"]
+
+    def test_a_name_over_80_characters_goes_to_a_person(self) -> None:
+        evidence = _evidence([_commit(_trailer("Claude Sonnet 4.6 " + "x" * 80))])
+
+        assert evidence["builder_models_complete"] is False
+        assert pr_reviewer.pick(_settings(), evidence)[0] is None
+
+    def test_the_ordinary_trailer_shapes_still_read(self) -> None:
+        evidence = _evidence(
+            [_commit("A change\n\n  co-authored-by:   Claude Sonnet 4.6   <a@b.test>  \r")],
+            "Intro\n  Built by:  Claude Opus 5.5  \nmore",
+        )
+
+        assert evidence["builder_models"] == ["Claude Opus 5.5", "Claude Sonnet 4.6"]
+        assert evidence["builder_models_complete"] is True
+
+
+def test_s1_a_dependabot_pull_request_excuses_its_signed_commits() -> None:
+    signed = _commit("Bump x", author_login="dependabot[bot]", verified=True,
+                     committer_login="someone")
+
+    excused = pr_reviewer.builders([signed], "", truncated=False, pr_author="dependabot[bot]")
+    not_excused = pr_reviewer.builders([signed], "", truncated=False, pr_author="someone")
+
+    assert excused["builder_models_complete"] is True
+    assert not_excused["builder_models_complete"] is False
+
+
+class TestTheSweepIsNotStalled:
+    """B2: `pick` refusing raised `ReviewerUnavailableError`, and the shadow
+    sweep stopped there on every run."""
+
+    def _pending(self, client, duty: str, tier: str, evidence: dict[str, Any], n: int) -> str:
+        now = utcnow()
+        with client.app.state.db.session() as session:
+            row = ApprovalRequest(
+                duty=duty, tier=tier, subject_ref=f"subject-{n}", evidence=evidence,
+                evidence_digest="d" * 64, requester_statement="Please review.",
+                requested_by=f"agent:claude-sonnet-4-6:b{n}", requester_kind="agent",
+                requester_provenance={"family": "claude-sonnet-4-6", "instance": f"b{n}"},
+                state="pending", created_at=now + timedelta(seconds=n),
+                expires_at=now + timedelta(days=1),
+            )
+            session.add(row)
+            session.flush()
+            return str(row.id)
+
+    def test_a_person_only_pull_request_first_in_the_queue_does_not_stop_the_sweep(
+        self, client, monkeypatch
+    ) -> None:
+        asked: list[str] = []
+
+        def create(**kwargs: Any) -> Any:
+            asked.append(kwargs["model"])
+            response = SimpleNamespace(
+                stop_reason="end_turn", model=kwargs["model"],
+                content=[SimpleNamespace(type="text", text=json.dumps(
+                    {"verdict": "approve", "rationale": RATIONALE, "checks": []}))],
+            )
+            response._request_id = "req"
+            return response
+
+        settings = client.app.state.settings
+        monkeypatch.setattr(settings, "reviewer_mode", "shadow")
+        fable_built = {"what": "a bundle",
+                       **_evidence([_commit(_trailer("Claude Fable 5.2"))])}
+        self._pending(client, pull_requests.DUTY, "routine", fable_built, 0)
+        others = [
+            self._pending(client, pull_requests.DUTY, "routine",
+                          {"what": "a bundle", **SONNET_BUILT}, n)
+            for n in (1, 2, 3)
+        ]
+        fake = SimpleNamespace(messages=SimpleNamespace(create=create))
+
+        done = reviewer.shadow_sweep(
+            client.app.state.db, _policy(client), settings, limit=3, client=fake
+        )
+
+        assert [o.request_id for o in done] == others
+        assert asked == [FABLE] * 3
+
+
+class TestTheTwoHopCarry:
+    """S2: the carry follows a chain of carries back to the decision."""
+
+    NEW2, M3 = "9" * 40, "8" * 40
+
+    def _second_merge(self, github) -> None:
+        _pr(github, self.NEW2)
+        github.repos[REPO].comparisons.update({
+            (MAIN, self.NEW2): Comparison(
+                files=_files(DOCS), merge_base_sha=self.M3,
+                commits=[_commit(_trailer("Claude Sonnet 4.6"), SHA),
+                         _commit("Merge branch 'main'", NEW, 2),
+                         _commit("Merge branch 'main'", self.NEW2, 2)],
+            ),
+            (NEW, self.NEW2): Comparison(files=_files(["backend/more.py"]), status="ahead"),
+            (M2, self.M3): Comparison(files=_files(["backend/more.py"]), status="ahead"),
+            (M2, NEW): Comparison(files=_files(DOCS), merge_base_sha=M2, status="ahead"),
+        })
+
+    def _first_hop(self, client, admin_auth, github) -> dict[str, Any]:
+        old = TestTheCarryAsksTheRule()._approved_by(client, admin_auth, github, FABLE)
+        _merged_base(github)
+        _poll(client, utcnow())
+        [(_, state)] = _at(client, NEW)
+        assert state == "approved"
+        return old
+
+    def test_a_fable_approval_carries_twice(self, client, admin_auth, github) -> None:
+        self._first_hop(client, admin_auth, github)
+        self._second_merge(github)
+
+        _poll(client, utcnow())
+
+        [(_, state)] = _at(client, self.NEW2)
+        assert state == "approved"
+
+    def test_an_opus_decision_two_hops_back_is_not_carried(
+        self, client, admin_auth, github
+    ) -> None:
+        old = self._first_hop(client, admin_auth, github)
+        with client.app.state.db.session() as session:
+            for d in session.query(ApprovalDecision).filter(
+                ApprovalDecision.request_id == old["id"]
+            ):
+                d.approver_provenance = {"family": OPUS, "model": OPUS, "platform_started": True}
+        self._second_merge(github)
+
+        _poll(client, utcnow())
+
+        [(_, state)] = _at(client, self.NEW2)
+        assert state == "pending"
+
+
+class TestARefusedCarrySaysWhy:
+    """S3: the reviewer rule's refusal was discarded."""
+
+    def test_the_reason_is_on_the_new_requests_chain_and_in_its_statement(
+        self, client, admin_auth, github
+    ) -> None:
+        TestTheCarryAsksTheRule()._approved_by(client, admin_auth, github, FABLE)
+        _merged_base(github, merge_names="Claude Fable 5.2")
+
+        _poll(client, utcnow())
+
+        [(carried, state)] = _at(client, NEW)
+        assert state == "pending"
+        with client.app.state.db.session() as session:
+            row = session.get(ApprovalRequest, carried)
+            statement = str(row.requester_statement)
+            from mykronos.db.models import ApprovalEvent
+
+            events = [
+                (e.event, e.payload)
+                for e in session.query(ApprovalEvent).filter(ApprovalEvent.request_id == carried)
+            ]
+        assert "reviewer rule" in statement
+        [(_, payload)] = [e for e in events if e[0] == pull_requests.CARRY_REFUSED]
+        assert "reviewer rule" in payload["reason"] and "Fable" in payload["reason"]
+
+
+class TestAnUnknownRuleEndToEnd:
+    """S5: an unknown rule value, through `decide` and through the carry."""
+
+    UNKNOWN = "different_family"
+
+    def test_decide_refuses_every_agent(self, client, admin_auth, github, monkeypatch) -> None:
+        monkeypatch.setattr(pr_reviewer, "current_settings",
+                            lambda: Settings(pull_request_reviewer_rule=self.UNKNOWN))
+        _delegate(client, FABLE)
+        _at_sha(github)
+        body = _request(client, _agent(client, admin_auth)).json()
+
+        with pytest.raises(engine.ApprovalError, match="is not one of"):
+            _reviewer_decides(client, body, FABLE)
+        assert _state(client, body["id"]) == "pending"
+
+    def test_the_carry_refuses(self, client, admin_auth, github, monkeypatch) -> None:
+        TestTheCarryAsksTheRule()._approved_by(client, admin_auth, github, FABLE)
+        _merged_base(github)
+        monkeypatch.setattr(pr_reviewer, "current_settings",
+                            lambda: Settings(pull_request_reviewer_rule=self.UNKNOWN))
+
+        _poll(client, utcnow())
+
+        [(_, state)] = _at(client, NEW)
+        assert state == "pending"

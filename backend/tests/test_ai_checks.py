@@ -575,3 +575,5 @@ class TestThisRepositorysOwnModelIsPinned:
         assert check_ai.is_pinned(model)
         assert model != str(Settings.model_fields["reviewer_model"].default)
         assert pr_reviewer.model_keys(model) == ["fable-5-2"]
+        compose = (self.ROOT / "deploy/mykronos/docker-compose.yml").read_text(encoding="utf-8")
+        assert "MYKRONOS_PULL_REQUEST_REVIEWER_MODEL" not in compose
