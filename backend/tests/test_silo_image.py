@@ -36,7 +36,7 @@ FIXED = "20250419~deb12u2"
 VENDOR_FROM = re.compile(
     r"^pgsty/silo:RELEASE\.[0-9T-]+Z-distroless@sha256:[0-9a-f]{64}$"
 )
-DEBIAN_FROM = re.compile(r"^debian:12[\w.-]*@sha256:[0-9a-f]{64}$")
+DEBIAN_FROM = re.compile(r"^debian:13[\w.-]*@sha256:[0-9a-f]{64}$")
 
 
 def _minio() -> dict[str, object]:
