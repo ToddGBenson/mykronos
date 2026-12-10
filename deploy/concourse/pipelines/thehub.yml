@@ -138,6 +138,20 @@ resources:
       branch: ((thehub-branch))
       private_key: ((source-deploy-key))
 
+  # [TheHub #62689] The toolchain of sast, dependencies and the containers
+  # upload, baked: git, curl, jq, semgrep, osv-scanner, syft and the mykronos
+  # uploader at ((mykronos-ref)) (deploy/images/ci-scan). Pinned by digest
+  # here and on the `ci-scan` recipe in docker-compose.yml, which is how
+  # image-refresh rebuilds it and the containers lane scans it;
+  # backend/tests/test_ci_scan_image.py holds the two to one value. Never
+  # for a `linux` remote task: that host cannot reach this registry
+  # (test_concourse_worker_tags.py), so only host tasks run on it.
+  - name: ci-scan
+    type: registry-image
+    icon: shield-search
+    source: { repository: ((registry))/mykronos/ci-scan, tag: 1-p20261210, insecure: true }
+    version: { digest: "sha256:da010c60e8832113b0ee3b5ed67f3aa164e9af9197665a0eee81f57c625bf430" }
+
   - name: python
     type: registry-image
     icon: language-python
@@ -564,6 +578,35 @@ anchors:
     done
     pip install --quiet "$spec" && exit 0
     reason="INFRASTRUCTURE, NOT A VERDICT: the mykronos uploader could not be installed from GitHub at ${MYKRONOS_REF} after 3 attempts, so no scan ran to a verdict and nothing on this commit was judged. Re-run the job once GitHub is reachable."
+    echo "::error:: ${reason}" >&2
+    wrote_infra=0
+    for dir in infra ../infra; do
+      if [ -d "$dir" ]; then printf '%s\n' "$reason" > "$dir/reason"; wrote_infra=1; break; fi
+    done
+    if [ "$wrote_infra" -eq 0 ]; then
+      echo "::error:: this task declares no infra output, so the check reports failure, not cancelled. Nothing was judged either way." >&2
+    fi
+    exit 75
+
+  # -- The baked uploader, checked (TheHub #62689) ------------------------
+  #
+  # A task on the `ci-scan` image runs the uploader baked into it, instead of
+  # installing it. The image records the ref it was built from, and this
+  # refuses to go on when that is not the pipeline's MYKRONOS_REF: a stale
+  # image is an outage, never a scan run with an older uploader. It exits 75
+  # and writes infra/reason as the installer does when GitHub is down, so the
+  # job reports `errored`, not `failed`. Only a task that declares `infra`
+  # gets that, and only the first task of a job may (a marker after a real
+  # failing scan would launder it): sast's semgrep and dependencies'
+  # osv-scanner run this check FIRST and declare it. The later tasks (sast's
+  # upload-psscriptanalyzer, sbom-and-evidence, containers' upload, which
+  # follows trivy) declare none and say so: their check reports failure.
+  # test_ci_scan_image.py holds where it runs.
+  check_baked_uploader: &check_baked_uploader |
+    set -u
+    baked="$(cat /usr/local/share/ci-scan/mykronos-ref 2>/dev/null || true)"
+    if [ -n "$baked" ] && [ "$baked" = "${MYKRONOS_REF}" ]; then exit 0; fi
+    reason="INFRASTRUCTURE, NOT A VERDICT: the ci-scan image carries the mykronos uploader at '${baked:-nothing}', not this pipeline's ${MYKRONOS_REF}, so nothing on this commit was judged. Rebuild and pin ci-scan at ${MYKRONOS_REF} (deploy/images/ci-scan, TheHub #62689)."
     echo "::error:: ${reason}" >&2
     wrote_infra=0
     for dir in infra ../infra; do
@@ -1242,6 +1285,7 @@ anchors:
   # pinned at an older MYKRONOS_REF ignores it instead of failing to parse.
   mykronos_env: &mykronos_env
     MYKRONOS_INSTALL_UPLOADER: *install_uploader
+    MYKRONOS_CHECK_BAKED_UPLOADER: *check_baked_uploader
     MYKRONOS_URL: ((mykronos-url))
     MYKRONOS_TOKEN: ((thehub-ingestion-token))
     MYKRONOS_REF: ((mykronos-ref))
@@ -6267,7 +6311,7 @@ jobs:
         # VERDICT on an untested commit, and that is kept where it is
         # decided: `oracle-gate` and `deploy-demo` still require `unit` on
         # the same commit (see their `passed:` lists).
-      - get: python313
+      - get: ci-scan
         attempts: *retry_fetch
       - get: pwsh
         attempts: *retry_fetch
@@ -6277,24 +6321,23 @@ jobs:
         tags: [thehub]
         container_limits: {cpu: 512}
         timeout: 130m
-        image: python313
+        image: ci-scan
         params: *mykronos_env
         config:
           platform: linux
           inputs: [{ name: source }]
+          # TheHub #62689: a stale ci-scan image is infrastructure, checked
+          # before anything is scanned, so this task may say so.
+          outputs: [{ name: infra }]
           run:
             path: bash
             args:
               - -ec
               - |
                 set -uo pipefail
+                bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                 cd source
                 mkdir -p /tmp/results
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                apt-get update -qq && apt-get install -y -qq git >/dev/null
 
                 # Semgrep rather than CodeQL, and the substitution is not
                 # cosmetic - see spec 16 section 5. CodeQL's CLI wants a
@@ -6308,14 +6351,10 @@ jobs:
                 # letting the capability default to codeql, so the lake records
                 # which analyser produced each finding. A dashboard implying
                 # CodeQL coverage that never ran is the failure mode here.
-                # setuptools alongside it, held below 81: Python 3.13 images
-                # stopped shipping setuptools, semgrep's opentelemetry
-                # instrumentation imports pkg_resources at module load, and
-                # setuptools 81 removed pkg_resources - so both no setuptools
-                # and the newest setuptools produce the same
-                # ModuleNotFoundError. Caught on the mykronos pipeline, fixed
-                # here too rather than waiting for the same failure twice.
-                pip install --quiet "setuptools<81" semgrep==1.97.0
+                #
+                # semgrep 1.97.0 is baked into ci-scan (TheHub #62689), with
+                # setuptools held below 81 for its pkg_resources import; git and
+                # the uploader are baked too, so nothing installs here.
 
                 # Rule packs are downloaded from semgrep.dev; the source code
                 # stays on this worker. `--config auto` is deliberately not
@@ -6335,7 +6374,6 @@ jobs:
                   exit "$rc"
                 fi
 
-                bash -c "$MYKRONOS_INSTALL_UPLOADER"
                 python -c "import json,importlib.metadata as m;t=m.distribution('mykronos').read_text('direct_url.json');print('mykronos uploader @', json.loads(t).get('vcs_info',{}).get('commit_id','unknown')[:12] if t else '(local install)')" || echo "mykronos uploader @ (could not resolve)"
                 MYKRONOS_JOB=sast python -m mykronos.upload \
                   --capability sast --tool semgrep \
@@ -6398,7 +6436,7 @@ jobs:
             task: upload-psscriptanalyzer
             container_limits: {cpu: 512}
             timeout: 10m
-            image: python313
+            image: ci-scan
             params: *mykronos_env
             config:
               platform: linux
@@ -6417,10 +6455,7 @@ jobs:
                       echo "          Not uploading: an empty upload would report this as a clean scan."
                       exit 0
                     fi
-                    # #59976: apt must use IPv4 on this host (see semgrep above).
-                    echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                    apt-get update -qq && apt-get install -y -qq git >/dev/null
-                    bash -c "$MYKRONOS_INSTALL_UPLOADER"
+                    bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                     cd source
                     MYKRONOS_JOB=sast python -m mykronos.upload \
                       --capability sast --tool psscriptanalyzer \
@@ -6466,41 +6501,34 @@ jobs:
         # VERDICT on an untested commit, and that is kept where it is
         # decided: `oracle-gate` and `deploy-demo` still require `unit` on
         # the same commit (see their `passed:` lists).
-      - get: python
+      - get: ci-scan
         attempts: *retry_fetch
       - *preflight
       - task: osv-scanner
         container_limits: {cpu: 512}
         timeout: 45m
-        image: python
+        image: ci-scan
         params: *mykronos_env
         config:
           platform: linux
           inputs: [{ name: source }]
-          outputs: [{ name: evidence }, { name: sbom-out }]
+          # TheHub #62689: `infra`, as the ci-scan check runs before any scan.
+          outputs: [{ name: evidence }, { name: sbom-out }, { name: infra }]
           run:
             path: bash
             args:
               - -ec
               - |
                 set -uo pipefail
+                bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                 cd source
                 mkdir -p /tmp/results
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                apt-get update -qq && apt-get install -y -qq curl git >/dev/null
 
-                # The released Go binary, checksummed. `pip install
-                # osv-scanner` installs a reserved-name placeholder with no
-                # CLI, which is how this lane once reported zero findings for
-                # its entire life.
-                curl -sSfL -o /usr/local/bin/osv-scanner \
-                  https://github.com/google/osv-scanner/releases/download/v2.5.0/osv-scanner_linux_amd64
-                echo "edcfc41d257db36148f065055655fe3fcfc434b0b423ea67468a84c207524e0c  /usr/local/bin/osv-scanner" \
-                  | sha256sum -c -
-                chmod +x /usr/local/bin/osv-scanner
+                # osv-scanner v2.7.1, the released Go binary, is baked into
+                # ci-scan by version and sha256 (TheHub #62689). The binary,
+                # never `pip install osv-scanner`: that is a reserved-name
+                # placeholder with no CLI, which is how this lane once reported
+                # zero findings for its entire life.
 
                 # `--no-resolve` because transitive resolution calls deps.dev,
                 # which returns an internal error for any requirements.txt
@@ -6577,12 +6605,8 @@ jobs:
                 # this evidence, never the declared scan's findings above.
                 # `sbom-and-evidence` still refuses a missing or empty SBOM.
                 SHORT=$(git rev-parse --short HEAD)
-                if curl -sSfL -o /tmp/syft.tar.gz \
-                     https://github.com/anchore/syft/releases/download/v1.51.0/syft_1.51.0_linux_amd64.tar.gz \
-                   && echo "2a2e837a2c8d59ec9af5472ee22d3b04ee463c4e44476ecf993fd1e5ab6ebc7f  /tmp/syft.tar.gz" \
-                     | sha256sum -c - \
-                   && tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft \
-                   && syft scan dir:. \
+                # syft v1.57.2 is baked into ci-scan (TheHub #62689).
+                if syft scan dir:. \
                      --exclude './**/node_modules' --exclude './**/.venv' \
                      --exclude './**/venv' --exclude './**/vendor' \
                      --output cyclonedx-json > "../sbom-out/sbom-${SHORT}.cdx.json"; then
@@ -6655,7 +6679,6 @@ jobs:
                 # ScanRun's `failure` status is what says the picture is
                 # incomplete.
 
-                bash -c "$MYKRONOS_INSTALL_UPLOADER"
                 python -c "import json,importlib.metadata as m;t=m.distribution('mykronos').read_text('direct_url.json');print('mykronos uploader @', json.loads(t).get('vcs_info',{}).get('commit_id','unknown')[:12] if t else '(local install)')" || echo "mykronos uploader @ (could not resolve)"
                 MYKRONOS_JOB=dependencies python -m mykronos.upload \
                   --capability atlas --tool osv-scanner \
@@ -6703,7 +6726,7 @@ jobs:
       - task: sbom-and-evidence
         container_limits: {cpu: 512}
         timeout: 30m
-        image: python
+        image: ci-scan
         params: *mykronos_env
         config:
           platform: linux
@@ -6714,12 +6737,7 @@ jobs:
               - -ec
               - |
                 set -euo pipefail
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                apt-get update -qq && apt-get install -y -qq curl jq git >/dev/null
-                bash -c "$MYKRONOS_INSTALL_UPLOADER"
+                bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                 python -c "import json,importlib.metadata as m;t=m.distribution('mykronos').read_text('direct_url.json');print('mykronos uploader @', json.loads(t).get('vcs_info',{}).get('commit_id','unknown')[:12] if t else '(local install)')" || echo "mykronos uploader @ (could not resolve)"
 
                 SHA=$(git -C source rev-parse HEAD 2>/dev/null || echo unknown)
@@ -6846,7 +6864,7 @@ jobs:
         attempts: *retry_fetch
         trigger: true
         passed: [build]
-      - get: python
+      - get: ci-scan
         attempts: *retry_fetch
       - get: trivy
         attempts: *retry_fetch
@@ -7084,7 +7102,7 @@ jobs:
           task: upload
           container_limits: {cpu: 512}
           timeout: 10m
-          image: python
+          image: ci-scan
           params: *mykronos_env
           config:
             platform: linux
@@ -7095,12 +7113,8 @@ jobs:
                 - -ec
                 - |
                   set -euo pipefail
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  apt-get update -qq && apt-get install -y -qq git >/dev/null
-                  bash -c "$MYKRONOS_INSTALL_UPLOADER"
+                  # git and the uploader are baked into ci-scan (TheHub #62689).
+                  bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                   python -c "import json,importlib.metadata as m;t=m.distribution('mykronos').read_text('direct_url.json');print('mykronos uploader @', json.loads(t).get('vcs_info',{}).get('commit_id','unknown')[:12] if t else '(local install)')" || echo "mykronos uploader @ (could not resolve)"
                   # TheHub #60929: stamp the thehub image's report with the
                   # build SHA it records, so the adapter reports an image that

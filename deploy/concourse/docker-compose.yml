@@ -724,6 +724,23 @@ services:
       args: { MYKRONOS_REF: v18 }
     profiles: [ci-tools]
 
+  # [TheHub #62689] The toolchain of thehub/sast, thehub/dependencies and
+  # thehub/containers' upload, baked (deploy/images/ci-scan), not a service:
+  # the profile keeps `up` from starting it. The recipe is how image-refresh
+  # rebuilds it and the containers lane scans it; the tag and digest are the
+  # `ci-scan` resource's in thehub.yml, and test_ci_scan_image.py holds the
+  # two to one value and MYKRONOS_REF to the pipelines' mykronos-ref.
+  ci-scan:
+    image: ${REGISTRY:-localhost:5000}/mykronos/ci-scan:1-p20261210@sha256:da010c60e8832113b0ee3b5ed67f3aa164e9af9197665a0eee81f57c625bf430
+    x-mykronos-role: tool
+    x-mykronos-build:
+      context: ../images/ci-scan
+      base: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+      publish: mykronos/ci-scan:1
+      refresh_arg: APT_REFRESH
+      args: { MYKRONOS_REF: v18 }
+    profiles: [ci-scan]
+
   # [TheHub #62438] TheHub's pre-baked unit environment, not a service: the
   # profile keeps `up` from starting it. Declared so the containers lane
   # scans it as a tool. No x-mykronos-build recipe: its build context is a

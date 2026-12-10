@@ -49,7 +49,11 @@ PARAM = "MYKRONOS_INSTALL_UPLOADER"
 # linux-3 holding no token, and `report-dast` on this host installs and uploads.
 # thehub.yml 18 -> 17 in TheHub #62655: derive-estate-images runs on the
 # ci-tools image, which carries mykronos.estate_images, and installs nothing.
-CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 17, "personal-soc.yml": 7}
+# thehub.yml 17 -> 12 in TheHub #62689: sast's semgrep and
+# upload-psscriptanalyzer, dependencies' osv-scanner and sbom-and-evidence and
+# containers' upload run on the ci-scan image, which carries the uploader, and
+# check its baked ref instead of installing it.
+CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 12, "personal-soc.yml": 7}
 
 #: The only tasks that may declare `infra`, and why each is safe: each runs
 #: before anything in its job reaches a verdict, so a failed install there means
@@ -128,6 +132,14 @@ HOST_CHECK_TASKS = {
 #: the branch head is a different commit (SUPERSEDED, NOT A VERDICT).
 SUPERSEDED_TASKS = {
     ("thehub.yml", job, "superseded") for job in ("unit", "build", "containers", "container-tiers")
+}
+
+#: TheHub #62689: tasks on the ci-scan image that check its baked uploader ref
+#: as their first command, before anything in the job is scanned, so a stale
+#: image is infrastructure. test_ci_scan_image.py holds the order.
+CI_SCAN_CHECK_TASKS = {
+    ("thehub.yml", "sast", "semgrep"),
+    ("thehub.yml", "dependencies", "osv-scanner"),
 }
 
 
@@ -345,6 +357,7 @@ def test_only_tasks_before_any_verdict_declare_infra() -> None:
     }
     assert declared == (
         INFRA_TASKS | OOM_TASKS | LINUX_ABSENT_TASKS | HOST_CHECK_TASKS | SUPERSEDED_TASKS
+        | CI_SCAN_CHECK_TASKS
     )
 
 
