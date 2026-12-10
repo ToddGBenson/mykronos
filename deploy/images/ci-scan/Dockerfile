@@ -80,7 +80,7 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
 # semgrep's opentelemetry imports pkg_resources at load, which 81 removed.
 COPY semgrep-requirements.txt uploader-requirements.txt /tmp/ci-scan/
 RUN python -m venv /opt/semgrep \
-    && /opt/semgrep/bin/pip install --no-cache-dir --require-hashes \
+    && /opt/semgrep/bin/pip install --no-cache-dir --require-hashes --no-deps \
        -r /tmp/ci-scan/semgrep-requirements.txt \
     && /opt/semgrep/bin/python -m pip uninstall --yes pip \
     && ln -s /opt/semgrep/bin/semgrep /usr/local/bin/semgrep \
