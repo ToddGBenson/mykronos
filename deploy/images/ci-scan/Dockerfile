@@ -12,12 +12,12 @@
 #                           its own venv here so the uploader's newer
 #                           opentelemetry cannot break it (the run-time
 #                           install printed that conflict on every build)
-#   osv-scanner v2.5.0      curl of the release binary, sha256-checked
-#   syft v1.51.0            curl of the release tarball, sha256-checked
+#   osv-scanner v2.7.1      was v2.5.0, a curl of the release binary each run
+#   syft v1.57.2            was v1.51.0, a curl of the release tarball each run
 #   the mykronos uploader   MYKRONOS_INSTALL_UPLOADER, pip from GitHub at
 #                           MYKRONOS_REF, with its dependencies
-# The versions and checksums are the ones the pipelines pinned; a test
-# (backend/tests/test_ci_scan_image.py) holds them equal.
+# No version here is older than a lane that still downloads the tool at run
+# time; backend/tests/test_ci_scan_image.py holds that.
 #
 # The image records the mykronos ref it was built from at
 # /usr/local/share/ci-scan/mykronos-ref, and every task on it refuses to run
@@ -59,16 +59,19 @@ RUN echo "apt refresh: ${APT_REFRESH}" \
     && apt-get -y -o Dpkg::Options::=--force-confold upgrade \
     && apt-get install -y --no-install-recommends git curl jq ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-# The release binaries, by version and sha256 (amd64: the workers are).
+# The release binaries, by version and sha256 (amd64: the workers are), the
+# sha256 as each release's own checksums file gives it. Newer than the v2.5.0
+# and v1.51.0 the run-time downloads pinned: both are built with go1.27.3,
+# which fixes the Go stdlib HIGHs trivy found in the older builds (#62689).
 RUN test "$(dpkg --print-architecture)" = amd64 \
     && curl -sSfL -o /usr/local/bin/osv-scanner \
-       https://github.com/google/osv-scanner/releases/download/v2.5.0/osv-scanner_linux_amd64 \
-    && echo "edcfc41d257db36148f065055655fe3fcfc434b0b423ea67468a84c207524e0c  /usr/local/bin/osv-scanner" \
+       https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 \
+    && echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  /usr/local/bin/osv-scanner" \
        | sha256sum -c - \
     && chmod 0755 /usr/local/bin/osv-scanner \
     && curl -sSfL -o /tmp/syft.tar.gz \
-       https://github.com/anchore/syft/releases/download/v1.51.0/syft_1.51.0_linux_amd64.tar.gz \
-    && echo "2a2e837a2c8d59ec9af5472ee22d3b04ee463c4e44476ecf993fd1e5ab6ebc7f  /tmp/syft.tar.gz" \
+       https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz \
+    && echo "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b  /tmp/syft.tar.gz" \
        | sha256sum -c - \
     && tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft \
     && rm -f /tmp/syft.tar.gz \

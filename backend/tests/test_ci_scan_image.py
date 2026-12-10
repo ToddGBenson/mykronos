@@ -428,19 +428,33 @@ def _all_text() -> str:
                      for n in ("mykronos", "thehub", "personal-soc"))
 
 
+def _version(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in v.lstrip("v").split("."))
+
+
 @pytest.mark.parametrize(("what", "pattern"), [
     ("semgrep", r"semgrep==(\d+\.\d+\.\d+)"),
     ("osv-scanner", r"osv-scanner/releases/download/(v[\d.]+)/osv-scanner_linux_amd64"),
-    ("osv-scanner sha256", r"\"([0-9a-f]{64})  /usr/local/bin/osv-scanner\""),
     ("syft", r"syft/releases/download/(v[\d.]+)/syft_"),
-    ("syft sha256", r"\"([0-9a-f]{64})  /tmp/syft\.tar\.gz\""),
 ])
-def test_the_baked_versions_are_the_ones_the_other_lanes_still_pin(what: str, pattern: str) -> None:
-    """One version of each scanner in the estate: a bump in a lane that still
-    downloads it must bump the image too, or two lanes judge differently."""
+def test_the_image_is_never_older_than_a_lane_that_still_downloads_it(
+    what: str, pattern: str
+) -> None:
+    """One version per scanner in the image, and none older than a lane that
+    still fetches it at run time (mykronos/dependencies, until it moves): the
+    image was bumped past them for go1.27.3 (TheHub #62689)."""
     image = DOCKERFILE.read_text(encoding="utf-8") + (
         DOCKERFILE.parent / "semgrep-requirements.txt").read_text(encoding="utf-8")
     baked = set(re.findall(pattern, image))
-    assert len(baked) == 1, f"{what}: the Dockerfile pins {baked}"
+    assert len(baked) == 1, f"{what}: the image pins {baked}"
+    (ours,) = baked
     elsewhere = set(re.findall(pattern, _all_text()))
-    assert elsewhere <= baked, f"{what}: the pipelines pin {elsewhere}, the image {baked}"
+    newer = sorted(v for v in elsewhere if _version(v) > _version(ours))
+    assert not newer, f"{what}: a lane pins {newer}, newer than the image's {ours}"
+
+
+@pytest.mark.parametrize("target", ["/usr/local/bin/osv-scanner", "/tmp/syft.tar.gz"])
+def test_each_release_download_is_checked_by_one_sha256(target: str) -> None:
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    sums = re.findall(rf"\"([0-9a-f]{{64}})  {re.escape(target)}\" \\\n\s*\| sha256sum -c -", text)
+    assert len(sums) == 1, f"{target}: {sums}"

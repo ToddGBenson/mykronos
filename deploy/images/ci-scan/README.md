@@ -37,10 +37,18 @@ BASE=$(python3 -c "import yaml; print(yaml.safe_load(open('deploy/concourse/dock
 REF=$(python3 -c "import yaml; print(yaml.safe_load(open('deploy/concourse/vars/thehub.yml'))['mykronos-ref'])")
 DAY=$(date -u +%Y%m%d)
 IMAGE="localhost:5000/mykronos/ci-scan:1-p$DAY"
-docker build --provenance=false --label "docker-test-lock.owner=<you>" \
-  --build-arg BASE_IMAGE="$BASE" --build-arg APT_REFRESH="$DAY" --build-arg MYKRONOS_REF="$REF" \
-  -t "$IMAGE" deploy/images/ci-scan 2>&1 | tee ci-scan-build.log
+# Under TheHub's lock with --no-container: a `docker build` starts no
+# labelled container, so without it the lock's 300 s no-container rule
+# reclaims the hold mid-export. (deploy/images/thehub-ci/build.sh does the same.)
+bash <TheHub checkout>/scripts/docker-test-lock.sh run ci-scan-build \
+  --no-container --exclusive --max-hold 3600 -- \
+  docker build --provenance=false --label "docker-test-lock.owner=<you>" \
+    --build-arg BASE_IMAGE="$BASE" --build-arg APT_REFRESH="$DAY" --build-arg MYKRONOS_REF="$REF" \
+    -t "$IMAGE" deploy/images/ci-scan 2>&1 | tee ci-scan-build.log
 ```
+
+`--no-container` skips the lock's own memory reading, so read MemAvailable in
+the Docker VM first and build only at 4096 MB or more.
 
 ## 2. Evidence, before anything is pushed
 

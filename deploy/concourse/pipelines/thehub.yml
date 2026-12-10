@@ -6413,7 +6413,7 @@ jobs:
                 cd source
                 mkdir -p /tmp/results
 
-                # osv-scanner v2.5.0, the released Go binary, is baked into
+                # osv-scanner v2.7.1, the released Go binary, is baked into
                 # ci-scan by version and sha256 (TheHub #62689). The binary,
                 # never `pip install osv-scanner`: that is a reserved-name
                 # placeholder with no CLI, which is how this lane once reported
@@ -6494,7 +6494,7 @@ jobs:
                 # this evidence, never the declared scan's findings above.
                 # `sbom-and-evidence` still refuses a missing or empty SBOM.
                 SHORT=$(git rev-parse --short HEAD)
-                # syft v1.51.0 is baked into ci-scan (TheHub #62689).
+                # syft v1.57.2 is baked into ci-scan (TheHub #62689).
                 if syft scan dir:. \
                      --exclude './**/node_modules' --exclude './**/.venv' \
                      --exclude './**/venv' --exclude './**/vendor' \
