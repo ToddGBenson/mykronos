@@ -1153,18 +1153,18 @@ def _alias_predecessors(
     if not resolved:
         return {}
 
-    claims = Counter(old for old, _status in resolved.values())
+    claims = Counter(old for old, _disposition in resolved.values())
     by_id = {str(r["finding_id"]): r for r in rows}
     decided = {
-        new_id: (old_id, status)
-        for new_id, (old_id, status) in resolved.items()
-        if status in HUMAN_DISPOSITIONS and claims[old_id] == 1
+        new_id: (old_id, disposition)
+        for new_id, (old_id, disposition) in resolved.items()
+        if disposition in HUMAN_DISPOSITIONS and claims[old_id] == 1
     }
     if decided:
         db = request.app.state.db
         try:
             with db.session() as session:
-                for new_id, (old_id, status) in sorted(decided.items()):
+                for new_id, (old_id, disposition) in sorted(decided.items()):
                     db.audit(
                         session,
                         actor=f"ingest:{repo_full_name}",
@@ -1173,7 +1173,7 @@ def _alias_predecessors(
                         entity_id=new_id,
                         predecessor_finding_id=old_id,
                         successor_finding_id=new_id,
-                        disposition=status,
+                        disposition=disposition,
                         link="alias",
                         rule_id=str(by_id[new_id]["rule_id"]),
                         package_name=by_id[new_id].get("package_name"),
@@ -1187,14 +1187,14 @@ def _alias_predecessors(
                 exc_info=True,
             )
             return {}
-        for new_id, (old_id, status) in sorted(decided.items()):
+        for new_id, (old_id, disposition) in sorted(decided.items()):
             logger.info(
                 "Carried at ingest across an alias group: %s %s -> %s",
-                status,
+                disposition,
                 old_id[:12],
                 new_id[:12],
             )
-    return {new_id: old_id for new_id, (old_id, _status) in resolved.items()}
+    return {new_id: old_id for new_id, (old_id, _disposition) in resolved.items()}
 
 
 def _warn_on_collapse(
