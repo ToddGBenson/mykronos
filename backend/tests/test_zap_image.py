@@ -33,8 +33,8 @@ PIPELINE = REPO_ROOT / "deploy" / "concourse" / "pipelines" / "mykronos.yml"
 REQUIREMENTS = DOCKERFILE.parent / "requirements.txt"
 
 PINNED_FROM = re.compile(r"^ghcr\.io/zaproxy/zaproxy:[\w.-]+@sha256:[0-9a-f]{64}$")
-#: The runtime base: a JRE 21 on Alpine, held at one digest.
-JRE_FROM = re.compile(r"^eclipse-temurin:21[\w.-]*-jre-alpine[\w.-]*@sha256:[0-9a-f]{64}$")
+#: The runtime base: a JRE 25 on Alpine, held at one digest.
+JRE_FROM = re.compile(r"^eclipse-temurin:25[\w.-]*-jre-alpine[\w.-]*@sha256:[0-9a-f]{64}$")
 #: What the nightly workflow publishes, held at one digest.
 PUBLISHED_FROM = re.compile(
     r"^ghcr\.io/[a-z0-9-]+/mykronos-zap:weekly-p\d{8}@sha256:[0-9a-f]{64}$"
