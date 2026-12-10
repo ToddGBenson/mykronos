@@ -224,7 +224,7 @@ resources:
     # image in the mykronos repository, and the same test still asserts the two
     # agree.
     source: { repository: ghcr.io/zaproxy/zaproxy, tag: weekly }
-    version: { digest: "sha256:4ec932d24ee6fa7181333a719d519cdebf92df541058d48041ce3358528cd0ea" }
+    version: { digest: "sha256:291e3fde81b6f4d6ee840e1d01d92bbe28eb153a263183c34b2caa6981651e3d" }
 
   # The `playwright` image resource went with `functional-dast` (#59100): its
   # only consumer was the proxied functional suite, which drove the demo
