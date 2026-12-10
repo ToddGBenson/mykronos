@@ -924,6 +924,15 @@ token or an agent credential (`WriterDep`).
 
    Leave `scanned_by` out unless you mean to change it: the body's default
    (`concourse`) is applied on creation only, and an existing row keeps its own.
+
+   **Warning: state `"synthetic": true` on every later `POST /api/repos` for the
+   corpus, not only this one.** A re-onboard writes the body's `synthetic` onto
+   the row each time, and the field defaults to `false` when left out. A call
+   that omits it turns the corpus back into a real repository: the planted
+   findings count in the real portfolio and `bench` goes red again. A fix, so
+   that an omitted `synthetic` leaves the row alone, is tracked as a separate
+   story.
+
 3. Confirm. `GET /api/repos` must show the same `id` as before, with
    `"synthetic": true`. The corpus stays listed and browsable; only the
    portfolio summary, trend series and fleet risk mean skip it.
@@ -934,13 +943,20 @@ token or an agent credential (`WriterDep`).
   run" on the next build. That is still `not_measured` and still red, by design:
   a grade of nothing is not 0% recall. It turns green only after a lane has
   scanned the corpus's default branch and the findings are in the lake.
-- Scanning the corpus is a separate step from onboarding. With
-  `scanned_by: concourse` nothing installs a workflow, so something has to
-  scan it: either the capabilities `sast`, `secrets` and `iac` are enabled with
-  `PATCH /api/repos/{id}/capabilities`, which opens the workflow-install pull
-  request in the corpus repository (merge it, and the next push scans), or a
-  pipeline scans it. Checkov, CodeQL and Gitleaks are the tools whose reports
-  are graded. `containers` is not seeded: no image is built.
+- Scanning the corpus is a separate step from onboarding, and onboarding does
+  not start it. The corpus is `scanned_by: concourse`, and for a repository
+  scanned that way `PATCH /api/repos/{id}/capabilities` syncs the ingestion
+  grants and installs nothing: it answers "Enabled without installing
+  workflows", and no workflow-install pull request is opened. Enabling `sast`,
+  `secrets` and `iac` that way lets a scan upload; it does not run one. The scan
+  has to come from a Concourse job, which does not exist yet and is tracked
+  as a separate story. Until it does, `bench` stays `not_measured`.
+- The grade is per capability, by file and line, whatever tool uploaded the
+  report. The estate's lanes feed it: `sast` runs Semgrep, `secrets` runs
+  Gitleaks, and `iac` runs Checkov limited to its `dockerfile` and
+  `github_actions` frameworks (`deploy/concourse/pipelines/mykronos.yml`), so a
+  check from any other framework is not run by that lane. `containers` is not
+  seeded: no image is built.
 - Findings on the corpus are detector grades, not vulnerabilities. Do not open
   fix pull requests for them, and do not disposition them as risk.
 - `backend/tests/test_bench_runs.py` fails if the repo the `bench` job names
