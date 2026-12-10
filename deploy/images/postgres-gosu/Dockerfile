@@ -31,7 +31,7 @@
 # checkov:skip=CKV_DOCKER_7: The runtime base is the recipe's, passed as BASE_IMAGE; image_refresh.plan_mykronos refuses a base not pinned by sha256 digest, and the default here is one.
 ARG BASE_IMAGE=postgres:15.20@sha256:ad51f1a9aec85898aff1d1702ac361039286460de92d25610c85d76950f5d212
 
-FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS gosu
+FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS gosu
 # The release postgres:15.20 ships (`gosu --version`), rebuilt unchanged.
 ARG GOSU_TAG=1.19
 ARG GOSU_COMMIT=6456aaa0f3c854d199d0f037f068eb97515b7513
