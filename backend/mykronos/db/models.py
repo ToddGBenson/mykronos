@@ -1831,6 +1831,14 @@ class CiCheckRun(Base):
     #: Nullable, so a rollback to code that does not know the column still
     #: inserts rows.
     detail: Mapped[str | None] = mapped_column(Text, default=None)
+    #: TheHub #62730: the run that holds this commit's judgement, and since
+    #: when. pr-gates runs two builds at once, and each `start` asks for the
+    #: claim; a live claim held by another run is refused, a stale one (older
+    #: than `ci_check_run.CLAIM_LEASE`) is taken over. Any `end` clears it.
+    #: Both None when nothing holds it. Nullable, so a rollback to code that
+    #: does not know the columns still inserts rows.
+    claimed_by: Mapped[str | None] = mapped_column(String(100), default=None)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 

@@ -294,17 +294,23 @@ resources:
 
   # [TheHub #61102] `pr-gates`' clock. The git resource follows one branch, so
   # nothing here is told when a pull request is opened or pushed; this job asks
-  # every ten minutes instead. Ten, not thirty: the check exists to answer
-  # before a merge, and agents merge within minutes of a green review. A tick
-  # with nothing new costs an apt install of git and one `git ls-remote`; a
-  # head already judged is remembered in the job's cache and not asked about
-  # again.
-  - name: ten-minutes
+  # on a clock instead. The check exists to answer before a merge, and agents
+  # merge within minutes of a green review. A tick with nothing new costs one
+  # `git ls-remote` and a start per unjudged head (an empty build, 1.8 min
+  # p50); a head already judged is remembered in the job's cache and not asked
+  # about again.
+  #
+  # [TheHub #62730] Every two and a half minutes, not ten (it was named
+  # `ten-minutes`). Up to ten minutes of every wait was this clock. With two
+  # builds in flight (`max_in_flight` on `pr-gates`) the replay of real push
+  # arrivals in backend/tests/test_thehub_pr_gates_throughput.py holds the
+  # push-to-verdict p90 at or under 20 minutes; it reads this interval.
+  - name: pr-tick
     type: time
     icon: clock-fast
     source:
       location: ((scan-timezone))
-      interval: 10m
+      interval: 2m30s
 
   # [TheHub #61613] `gate-smoke`'s clock: 03:00 America/Phoenix, an hour's
   # window like `daily`, so the job runs once a night.
@@ -1401,6 +1407,11 @@ anchors:
                 echo "No commit was judged on this run, so ${JOB:-this job} has nothing to report."
                 exit 0
               fi
+              # [TheHub #62730] A build aborted before it picked holds no claim.
+              if [ "${PHASE:-}" = "release" ]; then
+                echo "No commit was picked on this run, so ${JOB:-this job} has no claim to release."
+                exit 0
+              fi
               echo "No checked-out commit to report on, so ${JOB:-this job} posted nothing."
               echo "The check stays as it was, and one still in progress blocks."
               exit 1
@@ -1416,16 +1427,33 @@ anchors:
               echo "Infrastructure fault, not a verdict: reporting cancelled, not failure."
               cat infra/reason
             fi
+            # [TheHub #62730] A release gives back the claim `pick` left in
+            # source/.git/pr-claim (pr-gates' on_abort); without one there is
+            # nothing to give back. Checked to the claim's own alphabet, so it
+            # needs no escaping either.
+            CLAIM_JSON=""
+            if [ "${PHASE:-}" = "release" ]; then
+              CLAIM=""
+              if [ -f source/.git/pr-claim ]; then
+                CLAIM=$(tr -d ' \n\r\t' < source/.git/pr-claim)
+              fi
+              case "$CLAIM" in
+                ""|*[!A-Za-z0-9_.:+-]*)
+                  echo "No claim of this run's on ${SHA}, so ${JOB:-this job} has nothing to release."
+                  exit 0 ;;
+              esac
+              CLAIM_JSON=",\"claim\":\"$CLAIM\""
+            fi
             body_for() {
-              if [ "${PHASE:-}" = "start" ]; then
+              if [ "${PHASE:-}" != "end" ]; then
                 CONCLUSION_JSON=null
               else
                 CONCLUSION_JSON="\"$1\""
               fi
               # Every value is fixed by this file or is the hex sha checked
               # above, so nothing here needs escaping.
-              printf '{"repo_full_name":"%s","commit_sha":"%s","job":"%s","phase":"%s","conclusion":%s}' \
-                "$REPO_FULL_NAME" "$SHA" "$JOB" "$PHASE" "$CONCLUSION_JSON"
+              printf '{"repo_full_name":"%s","commit_sha":"%s","job":"%s","phase":"%s","conclusion":%s%s}' \
+                "$REPO_FULL_NAME" "$SHA" "$JOB" "$PHASE" "$CONCLUSION_JSON" "$CLAIM_JSON"
             }
             post_check() {
               curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 45 \
@@ -1539,7 +1567,11 @@ anchors:
               if timeout 120 env GIT_SSH_COMMAND="$ssh_cmd" git -C /tmp/dates fetch -q --no-tags \
                   --depth 1 --filter=tree:0 "$REPO_URI" $(awk '{ print $1 }' /tmp/open-heads); then
                 while read -r ref sha; do
-                  if ct=$(git -C /tmp/dates log -1 --format=%ct "$sha" 2>/dev/null); then
+                  # [TheHub #62730] Never a lazy fetch: /tmp/dates is a partial
+                  # clone, and a head that moved after `ls-remote` is missing
+                  # from it. git would fetch it from the promisor remote with no
+                  # deploy key and outside the timeout above. It has no time.
+                  if ct=$(GIT_NO_LAZY_FETCH=1 git -C /tmp/dates log -1 --format=%ct "$sha" 2>/dev/null); then
                     printf '%s %s\n' "$sha" "$ct" >> /tmp/times
                   fi
                 done < /tmp/open-heads
@@ -1548,7 +1580,7 @@ anchors:
             # -- head times, end
 
             python3 - <<'PICK'
-            import json, os, re, time, urllib.error, urllib.request
+            import json, os, re, secrets, time, urllib.error, urllib.request
 
             refs = {}
             for line in open(os.environ.get("PR_REFS", "/tmp/refs"), encoding="utf-8"):
@@ -1614,13 +1646,15 @@ anchors:
             if os.path.exists(picked_memo):
                 picked = set(open(picked_memo, encoding="utf-8").read().split())
 
-            def post(sha, phase="start", conclusion=None, detail=None):
+            def post(sha, phase="start", conclusion=None, detail=None, claim=None):
                 report = {
                     "repo_full_name": os.environ["REPO_FULL_NAME"], "commit_sha": sha,
                     "job": "pr-gates", "phase": phase, "conclusion": conclusion,
                 }
                 if detail is not None:
                     report["detail"] = detail
+                if claim is not None:
+                    report["claim"] = claim
                 req = urllib.request.Request(
                     os.environ["MYKRONOS_URL"] + "/api/ingest/check-runs", data=json.dumps(report).encode(),
                     method="POST", headers={
@@ -1641,8 +1675,40 @@ anchors:
                             raise SystemExit(f"Mykronos is unreachable: {exc.reason}")
                     time.sleep(5)
 
+            # [TheHub #62730] Two pr-gates builds run at once (`max_in_flight`), so
+            # each start CLAIMS its head: MyKronos grants the claim to one run and
+            # answers `held` to any other while it is live (a claim older than its
+            # lease is a dead build's, and is taken over). Any end report gives it
+            # up, and so does the job's on_abort. Concourse hands a task no build
+            # id, so the claim names this run by the time it picked plus a nonce.
+            # The not-judged mode claims nothing: it judges nothing.
+            claim = None
+            if not os.environ.get("NOT_JUDGED"):
+                claim = f"pr-gates.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.{secrets.token_hex(6)}"
+
             def start(sha):
-                return post(sha)
+                global claim
+                if claim is None:
+                    return post(sha)
+                try:
+                    return post(sha, claim=claim)
+                except SystemExit as exc:
+                    # A MyKronos older than #62730 refuses `claim` with a 422. Judge
+                    # without one, as a single build always did, and say so.
+                    if "HTTP 422" not in str(exc):
+                        raise
+                    print(f"{exc}; MyKronos takes no claim, so this run judges unclaimed")
+                    claim = None
+                    return post(sha)
+
+            def release(sha):
+                # A head this run was granted and will not judge (it already has a
+                # verdict): give the claim back, so no other run waits out the lease.
+                if claim is not None:
+                    try:
+                        post(sha, "release", claim=claim)
+                    except SystemExit as exc:
+                        print(f"{exc}; the claim on {sha[:12]} lapses with its lease")
 
             open_shas = {sha for _, sha, _ in heads}
 
@@ -1659,7 +1725,7 @@ anchors:
             if os.environ.get("NOT_JUDGED"):
                 tick = "an unknown time"
                 try:
-                    with open("ten-minutes/input", encoding="utf-8") as fh:
+                    with open("pr-tick/input", encoding="utf-8") as fh:
                         when = json.load(fh)["version"]["time"]
                     if isinstance(when, str) and re.fullmatch(r"[0-9TZ:.+-]{10,40}", when):
                         tick = when
@@ -1667,7 +1733,7 @@ anchors:
                     pass
                 detail = (
                     "not judged: no Linux worker\n"
-                    "No running worker tagged linux took the pr-gates build that ten-minutes "
+                    "No running worker tagged linux took the pr-gates build that pr-tick "
                     f"triggered at {tick} (pipeline thehub, job pr-gates), so nothing on this "
                     "head was judged and none of its code ran. This is not a verdict on the "
                     "pull request.\n"
@@ -1679,6 +1745,10 @@ anchors:
                 for n, sha, br in heads:
                     if sha in judged:
                         continue
+                    # [TheHub #62730] A head another build claimed is reported too: with
+                    # no linux worker that build is not judging it either. This end gives
+                    # the claim up (any end does), so the head is never parked behind a
+                    # dead build's claim, and the next run with a worker claims it.
                     answer = start(sha)
                     if answer.get("status") == "completed":
                         print(f"#{n} ({br}) {sha[:12]}: {answer.get('conclusion')} stands")
@@ -1708,11 +1778,17 @@ anchors:
                 if sha in judged:
                     continue
                 answer = start(sha)
+                # [TheHub #62730] The other build holds it: judged there, not here,
+                # and not remembered, so a build that dies leaves it to the lease.
+                if answer.get("claim") == "held":
+                    print(f"#{n} ({br}) {sha[:12]}: being judged by another run, skipped")
+                    continue
                 if answer.get("status") == "completed" and answer.get("conclusion") == "cancelled":
                     cancelled[sha] = cancelled.get(sha, 0) + 1
                     if cancelled[sha] >= 2:
                         print(f"#{n} ({br}) {sha[:12]}: cancelled {cancelled[sha]} times, not asked again")
                         judged.add(sha)
+                        release(sha)
                         continue
                 if (answer.get("outcome") == "unchanged" and answer.get("status") == "completed"
                         and answer.get("conclusion") != "cancelled"):
@@ -1722,6 +1798,7 @@ anchors:
                     else:
                         print(f"#{n} ({br}) {sha[:12]}: already judged, {answer.get('conclusion')}")
                         judged.add(sha)
+                        release(sha)
                         continue
                 pick = (n, sha, br)
                 break
@@ -1739,7 +1816,11 @@ anchors:
                     print(f"Judging #{pick[0]} ({pick[2]}) at {pick[1]}")
                     fh.write(f"{pick[0]} {pick[1]}\n")
                 else:
-                    print("Every open head already has a verdict; nothing to judge.")
+                    print("Every open head already has a verdict or another run; nothing to judge.")
+            # [TheHub #62730] The claim this run holds on its head, for on_abort's release.
+            with open(os.environ.get("PR_CLAIM", "/tmp/claim"), "w", encoding="utf-8") as fh:
+                if pick and claim:
+                    fh.write(claim + "\n")
             PICK
 
             # [TheHub #63033] Never in the not-judged mode, whatever /tmp/pick holds.
@@ -1754,6 +1835,9 @@ anchors:
               git -C pr checkout -q --detach "$SHA"
               test "$(git -C pr rev-parse HEAD)" = "$SHA"
               echo "$NUM" > pr/.git/pr-number
+              # [TheHub #62730] Beside the head, for the on_abort release. In
+              # .git, so `export-pr` never hands it to the gates.
+              if [ -s /tmp/claim ]; then cp /tmp/claim pr/.git/pr-claim; fi
 
               # [TheHub #61159] deploy.sh's process gates (DEV-B, DEV-D)
               # grade the pull request the way its squash lands on the base
@@ -2093,7 +2177,7 @@ anchors:
             # [TheHub #61102] `pr-gates` maps its pull-request checkout onto
             # `source`, and most of its ticks judge nothing. Without this the
             # no-`source` branch below would file a self-contained
-            # pipeline-apply run, with a `finish` stage, every ten minutes.
+            # pipeline-apply run, with a `finish` stage, on every tick.
             if [ -z "$SHA" ] && [ -n "${REQUIRE_SOURCE:-}" ]; then
               echo "[hub_report] no commit was judged on this run; nothing to report."
               exit 0
@@ -3483,8 +3567,9 @@ jobs:
   # Actions are billing-blocked, and every lane above follows `develop`.
   #
   # So this job finds the open pull requests itself and judges one head per
-  # run. What it runs is TheHub's `scripts/pr_deploy_gates.sh`, the base
-  # branch's copy (TheHub #61113): pip-audit
+  # run, two runs at a time since TheHub #62730 (see `max_in_flight`). What
+  # it runs is TheHub's `scripts/pr_deploy_gates.sh`, the base branch's copy
+  # (TheHub #61113): pip-audit
   # through the SAME function deploy.sh's harden_pip_audit stage decides with,
   # and the pipeline-shape tests against the committed mirror and against this
   # file as set-pipeline applies it. The policy lives in TheHub, beside the
@@ -3576,7 +3661,25 @@ jobs:
     # run either; with two remote workers and fewest-build-containers
     # placement it normally runs on the worker the suite is not using. See
     # "The remote lanes" above `unit`.
-    serial_groups: [linux-pr]
+    #
+    # [TheHub #62730] Two builds at once, not a serial group: a serial group
+    # forces one build in flight, and one head per ~10-minute build on a
+    # ten-minute clock left the fifth head of a five-push burst waiting over
+    # half an hour. Each build still judges ONE head: the replay in
+    # test_thehub_pr_gates_throughput.py gives a lower p90 for two builds of
+    # one head than for two of two, because a second head in the same build
+    # waits a whole judgement behind the first while the other lane may be
+    # idle. No head is judged twice: each `start` claims its head in MyKronos
+    # (see `pr_gates_pick`). The bound is two, as `linux-pr` was one, and
+    # gate-smoke keeps `linux-pr` to itself.
+    #
+    # Memory, stated: placement is fewest-build-containers, so the two builds'
+    # `gates` (2304 each) normally land on different linux workers; both on
+    # one 5g worker beside a suite (2560) is over it, and the one killed reads
+    # as errored, the same exposure "The remote lanes" names for unit. Pinning
+    # one build per worker needs per-worker tags (TheHub #62434/#62442); this
+    # pipeline cannot pin a build of one job to a worker.
+    max_in_flight: 2
     # [TheHub #62655, AC6] Every Hub report here is in a `try:`, as
     # post-merge's are (#61938, #62349). Build 3193 on #863: `gates` passed
     # and the check was posted success, then report-to-hub timed out twice,
@@ -3631,14 +3734,22 @@ jobs:
             <<: *hub_report
             input_mapping: { source: pr }
             params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: errored, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
+    # [TheHub #62730] An aborted build (a deploy's CI pause aborts this job's
+    # builds) gives its claim back first, so its head waits for the next tick
+    # rather than the claim's lease. The check stays in progress, as before,
+    # and the next pick resumes it.
     on_abort:
       do:
+        - try:
+            <<: *check_run
+            input_mapping: { source: pr }
+            params: { <<: *check_params, JOB: pr-gates, PHASE: release }
         - try:
             <<: *hub_report
             input_mapping: { source: pr }
             params: { <<: *hub_params, STAGE: pr_gates, STATUS: aborted, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
     plan:
-      - get: ten-minutes
+      - get: pr-tick
         trigger: true
         attempts: *retry_fetch
       # The definition set-pipeline applies, for the live shape tests. Not
@@ -3670,7 +3781,7 @@ jobs:
       # not-judged mode after `linux_absent`: the open heads are listed as the
       # plan's pick lists them (by number: no commit times are fetched), and
       # each that shows no result gets FAILURE, "not judged: no Linux
-      # worker", naming this build by the `ten-minutes` tick that triggered
+      # worker", naming this build by the `pr-tick` tick that triggered
       # it (Concourse gives a task no build number). FAILURE, not neutral or
       # skipped: GitHub counts those as passing a required check. It selects
       # and reports only: no head or commit object is fetched, and it has no
@@ -3693,7 +3804,7 @@ jobs:
                 <<: *pr_gates_pick_config
                 # The tick, to name the build. No `pr`: nothing it makes
                 # reaches a later step.
-                inputs: [{ name: ten-minutes, optional: true }]
+                inputs: [{ name: pr-tick, optional: true }]
                 outputs: []
         on_error:
           do:

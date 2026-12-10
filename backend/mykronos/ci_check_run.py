@@ -35,6 +35,17 @@ platform's verdict, under a label, in a code fence GitHub's renderer cannot
 close (`fenced` says why that needs a bound on backtick runs), so it cannot
 add a heading, a link, a mention or HTML to the summary, or a line that reads
 as a verdict. The title and conclusion never depend on it.
+
+**A start can claim the commit (TheHub #62730).** pr-gates runs two builds at
+once, and each picks the oldest head nobody has judged. A `start` that names
+a `claim` is `granted` the commit when no other run holds it, or when that
+hold is older than `CLAIM_LEASE` (the run died without an end), and is told
+`held` otherwise, with nothing changed. The grant is one conditional UPDATE,
+so it holds across API processes too, and a second process creating the same
+row loses on `uq_ci_check_run` and is answered `held`, never a 5xx. Any `end`
+gives the claim up, whatever it says (a verdict, an infrastructure
+`cancelled`, or "not judged: no Linux worker"), and so does a `release` from
+the run that holds it. A report without `claim` behaves as before.
 """
 
 from __future__ import annotations
@@ -42,9 +53,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from mykronos.ci_why import mask_credentials
 from mykronos.db.models import CiCheckRun
@@ -56,6 +69,13 @@ from mykronos.schemas import CHECK_RUN_DETAIL_MAX_BACKTICK_RUN, longest_backtick
 logger = logging.getLogger(__name__)
 
 CHECK_NAME_PREFIX = "Concourse / "
+
+#: How long a claim holds without an end (TheHub #62730). A pr-gates build
+#: that judges a head takes about 10 minutes and its timed steps bound it near
+#: 75; a claim older than this belongs to a build that died without an end or
+#: a release, and the next start takes it over. Too short costs a second
+#: judgement of a slow head; too long parks a dead build's head.
+CLAIM_LEASE = timedelta(minutes=60)
 
 def check_name_for(repo_full_name: str) -> str:
     """`ToddGBenson/TheHub` -> `Concourse / thehub`, the pipeline's own name."""
@@ -79,6 +99,9 @@ class Posted:
     conclusion: str | None
     #: created | updated | unchanged
     outcome: str
+    #: granted | held, or None when the report asked for no claim and no
+    #: other run holds the commit (TheHub #62730).
+    claim: str | None = None
 
 
 #: Says where the platform's words end and the pipeline's begin, and what the
@@ -171,6 +194,7 @@ async def report(
     conclusion: str | None,
     timeout: float,
     detail: str | None = None,
+    claim: str | None = None,
 ) -> Posted:
     """Create or update this commit's check run, and audit what happened.
 
@@ -201,7 +225,7 @@ async def report(
     async with lock:
         return await _report_locked(
             db, github, name, repo_full_name, commit_sha, job, phase, conclusion, timeout,
-            detail,
+            detail, claim,
         )
 
 
@@ -216,9 +240,13 @@ async def _report_locked(
     conclusion: str | None,
     timeout: float,
     detail: str | None,
+    claim: str | None = None,
 ) -> Posted:
     # Only when sent, so an old client's audit entries are exactly as before.
-    reported = {"pipeline_detail": detail} if detail is not None else {}
+    reported: dict[str, Any] = {"pipeline_detail": detail} if detail is not None else {}
+    if claim is not None:
+        reported["claim"] = claim
+    now = utcnow()
 
     with db.session() as session:
         row = session.execute(
@@ -231,6 +259,15 @@ async def _report_locked(
         existing_id = (row.external_id or None) if row is not None else None
         existing_status = row.status if row is not None else None
         existing_conclusion = row.conclusion if row is not None else None
+        # [TheHub #62730] Another run's live claim. Read here to answer early;
+        # the grant itself is decided by `_take_claim`'s UPDATE, not by this.
+        held_by_other = (
+            row is not None
+            and row.claimed_by is not None
+            and row.claimed_by != claim
+            and row.claimed_at is not None
+            and row.claimed_at > now - CLAIM_LEASE
+        )
 
     def audit(action: str, **extra: Any) -> None:
         with db.session() as session:
@@ -248,6 +285,22 @@ async def _report_locked(
                 **extra,
             )
 
+    def unchanged(claim_answer: str | None) -> Posted:
+        audit("ci_check_run.unchanged", check_run_id=existing_id or "", claim_answer=claim_answer)
+        return Posted(
+            name, existing_id or "", existing_status or "", existing_conclusion, "unchanged",
+            claim_answer,
+        )
+
+    # [TheHub #62730] A release touches only the claim: no GitHub call, so it
+    # works for a repository whatever its installation's state.
+    if phase == "release":
+        released = _release_claim(db, repo, sha, name, only=claim)
+        audit("ci_check_run.claim_released" if released else "ci_check_run.unchanged")
+        return Posted(
+            name, existing_id or "", existing_status or "", existing_conclusion, "unchanged"
+        )
+
     if github is None:
         audit("ci_check_run.post_failed", error="not onboarded")
         raise CheckRunNotPostedError(
@@ -256,7 +309,14 @@ async def _report_locked(
             f"'{name}' through. No check run was posted.",
         )
 
+    # [TheHub #62730] Another run holds the commit: a start, claiming or not,
+    # changes nothing. A claiming one is told `held` and judges another head.
+    if phase == "start" and held_by_other:
+        return unchanged("held")
+
     if phase == "start" and existing_id:
+        if claim is not None:
+            return unchanged("granted" if _take_claim(db, repo, sha, name, claim) else "held")
         audit("ci_check_run.unchanged", check_run_id=existing_id)
         return Posted(name, existing_id, existing_status or "", existing_conclusion, "unchanged")
 
@@ -273,6 +333,8 @@ async def _report_locked(
         and existing_id
         and existing_conclusion == "failure"
     ):
+        # An end, so the claim goes, whichever conclusion stands.
+        _release_claim(db, repo, sha, name)
         audit("ci_check_run.unchanged", check_run_id=existing_id, kept="failure")
         return Posted(name, existing_id, existing_status or "", existing_conclusion, "unchanged")
 
@@ -294,6 +356,50 @@ async def _report_locked(
         ) from None
 
     status = "in_progress" if target is None else "completed"
+    try:
+        _store(
+            db, repo, sha, name, external_id, status, target, job, phase, conclusion,
+            detail, claim, outcome, reported,
+        )
+    except (IntegrityError, _ClaimLostError):
+        # [TheHub #62730] Another API process created this commit's row between
+        # our read and our insert (`uq_ci_check_run`). Its row stands; a
+        # claiming start asks for the claim on it like any other, and nothing
+        # here becomes a 5xx.
+        logger.info("%s for %s@%s was created by another process", name, scrub(repo), sha)
+        if phase != "start":
+            raise
+        granted = claim is not None and _take_claim(db, repo, sha, name, claim)
+        audit("ci_check_run.unchanged", check_run_id=external_id, raced=True)
+        return Posted(
+            name, external_id, status, target, "unchanged",
+            ("granted" if granted else "held") if claim is not None else None,
+        )
+    if phase == "start" and claim is not None:
+        return Posted(name, external_id, status, target, outcome, "granted")
+    return Posted(name, external_id, status, target, outcome)
+
+
+class _ClaimLostError(Exception):
+    """Another process made this commit's row, and holds its claim."""
+
+
+def _store(
+    db: Any,
+    repo: str,
+    sha: str,
+    name: str,
+    external_id: str,
+    status: str,
+    target: str | None,
+    job: str,
+    phase: str,
+    conclusion: str | None,
+    detail: str | None,
+    claim: str | None,
+    outcome: str,
+    reported: dict[str, Any],
+) -> None:
     now = utcnow()
     with db.session() as session:
         row = session.execute(
@@ -306,6 +412,20 @@ async def _report_locked(
         if row is None:
             row = CiCheckRun(repo_full_name=repo, head_sha=sha, name=name, created_at=now)
             session.add(row)
+            if phase == "start" and claim is not None:
+                # Claimed as it is made: a second process inserting the same
+                # row fails on the constraint and asks `_take_claim` instead.
+                row.claimed_by, row.claimed_at = claim, now
+        elif (
+            phase == "start"
+            and claim is not None
+            and not _claim_where(session, row.id, claim, now)
+        ):
+            # Another process made this row after our first read, and holds
+            # its claim. Claimed only the way that is safe between processes.
+            raise _ClaimLostError
+        if phase == "end":
+            row.claimed_by, row.claimed_at = None, None
         row.external_id = external_id
         row.status = status
         row.conclusion = target
@@ -328,7 +448,61 @@ async def _report_locked(
             outcome=outcome,
             **reported,
         )
-    return Posted(name, external_id, status, target, outcome)
+
+
+def _claim_where(session: Any, row_id: str, claim: str, now: Any) -> bool:
+    """Claim one row if no other run holds it live: one conditional UPDATE.
+
+    The condition is evaluated by the database against the row as committed,
+    so two processes asking at once cannot both be granted it.
+    """
+    result = session.execute(
+        update(CiCheckRun)
+        .where(
+            CiCheckRun.id == row_id,
+            or_(
+                CiCheckRun.claimed_by.is_(None),
+                CiCheckRun.claimed_by == claim,
+                CiCheckRun.claimed_at.is_(None),
+                CiCheckRun.claimed_at <= now - CLAIM_LEASE,
+            ),
+        )
+        .values(claimed_by=claim, claimed_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    return bool(result.rowcount == 1)
+
+
+def _take_claim(db: Any, repo: str, sha: str, name: str, claim: str) -> bool:
+    """`claim` takes this commit's existing row, unless another run holds it live."""
+    with db.session() as session:
+        row_id = session.execute(
+            select(CiCheckRun.id).where(
+                CiCheckRun.repo_full_name == repo,
+                CiCheckRun.head_sha == sha,
+                CiCheckRun.name == name,
+            )
+        ).scalar_one_or_none()
+        return row_id is not None and _claim_where(session, row_id, claim, utcnow())
+
+
+def _release_claim(db: Any, repo: str, sha: str, name: str, only: str | None = None) -> bool:
+    """Give the commit's claim up: any claim, or only `only`'s. True if one went."""
+    with db.session() as session:
+        query = update(CiCheckRun).where(
+            CiCheckRun.repo_full_name == repo,
+            CiCheckRun.head_sha == sha,
+            CiCheckRun.name == name,
+            CiCheckRun.claimed_by.is_not(None),
+        )
+        if only is not None:
+            query = query.where(CiCheckRun.claimed_by == only)
+        result = session.execute(
+            query.values(claimed_by=None, claimed_at=None).execution_options(
+                synchronize_session=False
+            )
+        )
+        return bool(result.rowcount)
 
 
 async def _post(

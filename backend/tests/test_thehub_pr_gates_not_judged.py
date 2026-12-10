@@ -13,7 +13,7 @@ What is pinned here:
   run as Concourse runs them, with the network stubbed and MyKronos's
   check-run rules modelled, and the head pick would have judged ends with a
   `failure` whose summary says "not judged: no Linux worker" and names the
-  build (the `ten-minutes` tick that triggered it; Concourse gives a task no
+  build (the `pr-tick` tick that triggered it; Concourse gives a task no
   build number).
 * AC2, shape: that path selects and reports only. It runs on this host with
   pick's own credentials and none more, it is handed no pull request content,
@@ -54,7 +54,7 @@ from tests.test_thehub_pr_gates import (
 PIPELINE = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 JOB = "pr-gates"
 PROBE = "linux-worker-probe"
-#: The `ten-minutes` version that triggered the build, as the time resource
+#: The `pr-tick` version that triggered the build, as the time resource
 #: writes it to `<dest>/input` (its request: source and version).
 TICK = "2026-12-06T14:20:00.358118Z"
 NOT_JUDGED = "not judged: no Linux worker"
@@ -116,10 +116,14 @@ class _Mykronos(BaseHTTPRequestHandler):
     """`POST /api/ingest/check-runs` with the rules of mykronos.ci_check_run:
     one check run per commit; a start never reopens one that exists; a
     cancelled never replaces a failure; an end replaces anything else, its
-    detail with it."""
+    detail with it. [TheHub #62730] And the claim, with no lease (every claim
+    in these tests is live): a start with `claim` is granted the commit unless
+    another claim holds it, a start without one is told `held` when one does,
+    and any end gives it up."""
 
     state: dict[str, dict[str, Any]] = {}
     posted: list[dict[str, Any]] = []
+    claims: dict[str, str] = {}
 
     def do_POST(self) -> None:  # noqa: N802 - http.server's name
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -129,11 +133,23 @@ class _Mykronos(BaseHTTPRequestHandler):
             return self._answer(422, {"detail": "detail only with phase end"})
         sha = body["commit_sha"]
         row = cls.state.get(sha)
+        claim, holder = body.get("claim"), cls.claims.get(sha)
+        if body["phase"] == "release":
+            if holder == claim:
+                cls.claims.pop(sha, None)
+            return self._answer(200, {**(row or {}), "outcome": "unchanged"})
+        if body["phase"] == "start" and holder is not None and holder != claim:
+            return self._answer(200, {**(row or {}), "outcome": "unchanged", "claim": "held"})
+        if body["phase"] == "start" and claim is not None:
+            cls.claims[sha] = claim
+        if body["phase"] == "end":
+            cls.claims.pop(sha, None)
+        granted = {"claim": "granted"} if claim is not None else {}
         if row is not None and (
             body["phase"] == "start"
             or (body.get("conclusion") == "cancelled" and row["conclusion"] == "failure")
         ):
-            return self._answer(200, {**row, "outcome": "unchanged"})
+            return self._answer(200, {**row, "outcome": "unchanged", **granted})
         outcome = "created" if row is None else "updated"
         if body["phase"] == "start":
             row = {"status": "in_progress", "conclusion": None, "detail": None}
@@ -141,7 +157,7 @@ class _Mykronos(BaseHTTPRequestHandler):
             row = {"status": "completed", "conclusion": body["conclusion"],
                    "detail": body.get("detail")}
         cls.state[sha] = row
-        self._answer(200, {**row, "outcome": outcome})
+        self._answer(200, {**row, "outcome": outcome, **granted})
 
     def _answer(self, code: int, payload: dict[str, Any]) -> None:
         payload = {"name": "Concourse / thehub", "check_run_id": "1",
@@ -159,7 +175,7 @@ class _Mykronos(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def mykronos():
-    _Mykronos.state, _Mykronos.posted = {}, []
+    _Mykronos.state, _Mykronos.posted, _Mykronos.claims = {}, [], {}
     server = HTTPServer(("127.0.0.1", 0), _Mykronos)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -231,11 +247,11 @@ class FakeBuild:
             "#!/bin/sh\nmain() {" + GIT_BODY + "}\nmain \"$@\"\n", encoding="utf-8")
         (self.bin / "git").chmod(0o755)
         (root / "refs").write_text(refs, encoding="utf-8")
-        tick = root / "artifacts" / "ten-minutes"
+        tick = root / "artifacts" / "pr-tick"
         tick.mkdir(parents=True)
         (tick / "input").write_text(json.dumps(
-            {"source": {"interval": "10m"}, "version": {"time": TICK}}), encoding="utf-8")
-        self.artifacts: dict[str, Path] = {"ten-minutes": tick}
+            {"source": {"interval": "2m30s"}, "version": {"time": TICK}}), encoding="utf-8")
+        self.artifacts: dict[str, Path] = {"pr-tick": tick}
 
     def run_hook(self, hook: Any) -> None:
         """A hook's steps in order; a step that fails outside `try:` stops it."""
@@ -309,7 +325,8 @@ def _plan_pick(cache: Path, url: str, refs: str = REFS) -> str:
     (work / "memo").symlink_to(cache)
     (work / "refs").write_text(refs, encoding="utf-8")
     env = {**os.environ, "PR_REFS": str(work / "refs"), "PR_PICK": str(work / "pick"),
-           "PR_TIMES": str(work / "no-times"), "THEHUB_BRANCH": "develop",
+           "PR_TIMES": str(work / "no-times"), "PR_CLAIM": str(work / "claim"),
+           "THEHUB_BRANCH": "develop",
            "MYKRONOS_URL": url, "MYKRONOS_TOKEN": "tok", "REPO_FULL_NAME": _repo()}
     r = subprocess.run([sys.executable, "-I", "-c", _pick_script()], env=env, cwd=work,
                        capture_output=True, text=True, timeout=60)
@@ -428,12 +445,17 @@ def test_a_head_whose_run_died_in_progress_is_judged_after_a_not_judged_report(
     assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
     assert OLDER_HEAD in (caches / "pick" / "memo" / "picked").read_text(encoding="utf-8")
     assert server.state[OLDER_HEAD]["status"] == "in_progress"
+    # [TheHub #62730] The dead run's claim is still live: it never ended.
+    assert OLDER_HEAD in server.claims
 
     build = FakeBuild(tmp_path / "outage", caches, url)
     build.run_hook(_probe_wrapper()["on_error"])
     assert server.state[OLDER_HEAD]["conclusion"] == "failure", build.log()
     assert NOT_JUDGED in server.state[OLDER_HEAD]["detail"]
     assert OLDER_HEAD not in (caches / "pick" / "memo" / "picked").read_text(encoding="utf-8")
+    # [TheHub #62730] The not-judged end released it: a dead build's claim
+    # never parks the head behind its lease.
+    assert OLDER_HEAD not in server.claims
 
     assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
 
@@ -528,7 +550,7 @@ def test_with_a_worker_the_plan_is_unchanged() -> None:
         return step.get("task") or step.get("get") or step.get("load_var") or "?"
 
     assert [name(s) for s in _job()["plan"]] == [
-        "ten-minutes", "live-pipeline", "python313", "built", "image-fetcher", "preflight",
+        "pr-tick", "live-pipeline", "python313", "built", "image-fetcher", "preflight",
         f"do:{PROBE}", "pick", "export-pr", "do:fetch-node,gates", "linux-verdict",
         "built_sha", "fetch-image", "do:api-inventory", "linux-verdict", "report-check-run",
     ]
@@ -559,7 +581,7 @@ def test_the_not_judged_path_is_pick_selecting_and_reporting_only() -> None:
     for pick in picks:
         assert pick["tags"] == ["thehub"]
         assert pick["params"]["NOT_JUDGED"]
-        assert pick["config"]["inputs"] == [{"name": "ten-minutes", "optional": True}]
+        assert pick["config"]["inputs"] == [{"name": "pr-tick", "optional": True}]
         assert not pick["config"].get("outputs"), "nothing it makes can reach a later step"
         assert not pick.get("image"), "the tools image pick runs in, not a get"
 
@@ -629,3 +651,40 @@ def test_the_not_judged_mode_never_reaches_the_fetch() -> None:
     script = pick["config"]["run"]["args"][-1]
     assert 'if [ -z "${NOT_JUDGED:-}" ] && [ -s /tmp/pick ]; then' in script
     assert script.count('git -C pr fetch -q --depth 1 "$REPO_URI" "$SHA"') == 1
+
+
+# -- TheHub #62730: the claim two builds share ---------------------------------
+
+
+def test_an_aborted_build_gives_its_claim_back(tmp_path: Path, mykronos: Any) -> None:
+    """A deploy's CI pause aborts pr-gates' builds. The job's on_abort, run as
+    Concourse runs it, releases the claim pick left beside the head, and the
+    next tick resumes the head instead of waiting out the lease. The check
+    itself stays in progress."""
+    _needs_shells()
+    url, server = mykronos
+    caches = tmp_path / "caches"
+    assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
+    claim = server.claims[OLDER_HEAD]
+
+    build = FakeBuild(tmp_path / "aborted", caches, url)
+    pr = build.root / "artifacts" / "pr"
+    (pr / ".git").mkdir(parents=True)
+    (pr / ".git" / "HEAD").write_text(OLDER_HEAD + "\n", encoding="utf-8")
+    (pr / ".git" / "pr-claim").write_text(claim + "\n", encoding="utf-8")
+    build.artifacts["pr"] = pr
+    build.run_hook(_job()["on_abort"])
+
+    assert OLDER_HEAD not in server.claims, build.log()
+    assert [p["phase"] for p in server.posted if p["commit_sha"] == OLDER_HEAD][-1] == "release"
+    assert server.state[OLDER_HEAD]["status"] == "in_progress"
+    assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
+
+
+def test_an_abort_before_pick_has_nothing_to_release(tmp_path: Path, mykronos: Any) -> None:
+    _needs_shells()
+    url, server = mykronos
+    build = FakeBuild(tmp_path / "early", tmp_path / "caches", url)
+    build.run_hook(_job()["on_abort"])
+    assert server.posted == [], build.log()
+    assert "has no claim to release" in build.log()

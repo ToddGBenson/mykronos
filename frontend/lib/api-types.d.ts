@@ -460,6 +460,10 @@ export interface paths {
          *     reason in the build log. Neither carries GitHub's own error text; that is
          *     in the platform log and the audit log.
          *
+         *     **A start can claim the commit (TheHub #62730).** With `claim`, the
+         *     answer's `claim` is `granted` or `held`; a `held` start changes nothing,
+         *     and `release` gives a claim up without touching GitHub.
+         *
          *     Registered before the `/{capability}` catch-all below, which would
          *     otherwise answer this path with a 422.
          */
@@ -6212,6 +6216,8 @@ export interface components {
             conclusion: string | null;
             /** Outcome */
             outcome: string;
+            /** Claim */
+            claim?: string | null;
         };
         /**
          * CheckRunReport
@@ -6232,7 +6238,7 @@ export interface components {
              * Phase
              * @enum {string}
              */
-            phase: "start" | "end";
+            phase: "start" | "end" | "release";
             /** Conclusion */
             conclusion?: ("success" | "failure" | "cancelled") | null;
             /**
@@ -6240,6 +6246,11 @@ export interface components {
              * @description Plain text for the check's summary, such as the failing test ids, one per line, only with phase `end`. At most 4096 bytes of UTF-8 as sent, CRLF counted as one newline. Refused with a 422 that names the code point or the limit: control characters other than newline and tab, Unicode format characters (the bidi controls, zero-width space and joiners, the byte order mark, the soft hyphen and the rest of category Cf), lone surrogates, private-use and unassigned code points, U+2028 and U+2029, and a run of more than 32 backticks. Not every character that draws as blank is refused: letters and symbols that render empty, such as U+3164, and non-ASCII spaces are text and are accepted. Values shaped like credentials are masked before it is stored or shown. It is shown after the platform's verdict, in a code block that GitHub's renderer cannot close, so no heading, link, image, mention or HTML in it is rendered. Null, empty, or only spaces, tabs and newlines means no detail.
              */
             detail?: string | null;
+            /**
+             * Claim
+             * @description With phase `start`: the run asking to judge this commit, a name unique to that run. The answer's `claim` is `granted` when no other run holds the commit (or its hold is older than the lease) and `held` when another run does; a `held` start changes nothing. With phase `release`: give the claim up, if this run still holds it. Any `end` gives up whatever claim the commit has. Not accepted with `end`.
+             */
+            claim?: string | null;
         };
         /** ChecksOut */
         ChecksOut: {

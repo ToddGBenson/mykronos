@@ -1,0 +1,507 @@
+{
+ "about": "TheHub #62730. Real TheHub pull request head arrivals: the push time of each head (GitHub's repository activity feed), or its pull request's opening when that came later. Same-repository pull requests to develop only. Sha and pull request number only.",
+ "last_50": [
+  {
+   "pushed_at": "2026-12-02T19:28:30Z",
+   "pr": 868,
+   "sha": "2cc1f9aac09f7e2027390807700357530831e643"
+  },
+  {
+   "pushed_at": "2026-12-02T20:18:47Z",
+   "pr": 870,
+   "sha": "4dcb5f83b5b0768c1f4a98427080ffc766c554cc"
+  },
+  {
+   "pushed_at": "2026-12-02T23:37:55Z",
+   "pr": 873,
+   "sha": "b13d34f2af06e6e1904fd913ea8d184cb796804f"
+  },
+  {
+   "pushed_at": "2026-12-03T03:43:41Z",
+   "pr": 875,
+   "sha": "cb9ab36b29972cba80c7e8891cd030a97585d6b1"
+  },
+  {
+   "pushed_at": "2026-12-03T04:29:12Z",
+   "pr": 877,
+   "sha": "f384cfd80ce15d400d46c0ffb9b6026207770f5d"
+  },
+  {
+   "pushed_at": "2026-12-03T05:28:04Z",
+   "pr": 878,
+   "sha": "c4880e25e1c99c8835fbab53f921d82b962708dd"
+  },
+  {
+   "pushed_at": "2026-12-03T15:11:57Z",
+   "pr": 880,
+   "sha": "49b83d2815d992a443b64f63300e5930b44d22d1"
+  },
+  {
+   "pushed_at": "2026-12-04T03:42:24Z",
+   "pr": 883,
+   "sha": "e05d0a541dd1123ca56100ad390db3e08b2e0903"
+  },
+  {
+   "pushed_at": "2026-12-04T07:01:10Z",
+   "pr": 888,
+   "sha": "7df40f68eea8411fa5576041385431d7b5c8c0ba"
+  },
+  {
+   "pushed_at": "2026-12-04T08:26:25Z",
+   "pr": 890,
+   "sha": "9998a4e5c46c07f59c207f303ff2b6f2e793a5c7"
+  },
+  {
+   "pushed_at": "2026-12-04T15:20:59Z",
+   "pr": 889,
+   "sha": "a204a202433f436efc537aa63541a3137f1e59f3"
+  },
+  {
+   "pushed_at": "2026-12-04T17:53:22Z",
+   "pr": 896,
+   "sha": "c8e2e6e0131398bce1a6a5727f52df430ccbf84f"
+  },
+  {
+   "pushed_at": "2026-12-04T18:36:34Z",
+   "pr": 897,
+   "sha": "06fcce8ea5ae6ec6019b62dc4302b81b5a9d407d"
+  },
+  {
+   "pushed_at": "2026-12-04T18:56:34Z",
+   "pr": 900,
+   "sha": "63e0aee5bfba7ef4720f7c4deb5c3be508eb76b3"
+  },
+  {
+   "pushed_at": "2026-12-04T20:49:13Z",
+   "pr": 903,
+   "sha": "7810363f741af42bd6db1ecec619185c0d7cb4ed"
+  },
+  {
+   "pushed_at": "2026-12-04T22:16:54Z",
+   "pr": 903,
+   "sha": "2bb945f37adb42e063909c02ced79ed95f85ae11"
+  },
+  {
+   "pushed_at": "2026-12-04T23:01:48Z",
+   "pr": 893,
+   "sha": "846d0036380fb61ecc213d95b0b5e7f2d8132924"
+  },
+  {
+   "pushed_at": "2026-12-05T00:26:15Z",
+   "pr": 905,
+   "sha": "d4df851aaf56d45499a6516d39f129d56480789b"
+  },
+  {
+   "pushed_at": "2026-12-05T12:47:17Z",
+   "pr": 905,
+   "sha": "a164c37c9988f85b1af99ea58473a54a73ae8b57"
+  },
+  {
+   "pushed_at": "2026-12-05T12:47:43Z",
+   "pr": 893,
+   "sha": "6aa999f9c27964c47766c3f92504ea13a6ecb5c6"
+  },
+  {
+   "pushed_at": "2026-12-05T13:32:09Z",
+   "pr": 911,
+   "sha": "fdf69adc26f7a87c9eec74a37f8762112f538cde"
+  },
+  {
+   "pushed_at": "2026-12-05T14:14:26Z",
+   "pr": 914,
+   "sha": "5552261924efc2a1510ab3a65580c8f210b097b1"
+  },
+  {
+   "pushed_at": "2026-12-05T14:27:08Z",
+   "pr": 913,
+   "sha": "36013f3190126595a30558c3592af3c46f900c6c"
+  },
+  {
+   "pushed_at": "2026-12-05T15:23:07Z",
+   "pr": 915,
+   "sha": "a4237bb7fb34191adf962a6b612169373ace7032"
+  },
+  {
+   "pushed_at": "2026-12-05T15:35:09Z",
+   "pr": 916,
+   "sha": "8a57852d957f56758f9e1f0c65b4b4e0999bc3c8"
+  },
+  {
+   "pushed_at": "2026-12-05T18:24:29Z",
+   "pr": 919,
+   "sha": "0547c929e41709ad37448d603a85a30131f7c244"
+  },
+  {
+   "pushed_at": "2026-12-05T18:26:10Z",
+   "pr": 921,
+   "sha": "f9685882932bcdb9ebfa862e0537234e5a5c9849"
+  },
+  {
+   "pushed_at": "2026-12-05T19:59:50Z",
+   "pr": 923,
+   "sha": "21614754c2ffd4ee904751d1760ced738d03d851"
+  },
+  {
+   "pushed_at": "2026-12-05T20:10:19Z",
+   "pr": 923,
+   "sha": "9cfd3287cf5c7e4323a0715be264d54fd8773e82"
+  },
+  {
+   "pushed_at": "2026-12-05T20:55:22Z",
+   "pr": 923,
+   "sha": "6b59ce7287ce1993106f384b4430fb01ce60536e"
+  },
+  {
+   "pushed_at": "2026-12-06T02:13:33Z",
+   "pr": 926,
+   "sha": "71c1dceeb6abb1631575c2e45716905744a2d142"
+  },
+  {
+   "pushed_at": "2026-12-06T03:02:00Z",
+   "pr": 893,
+   "sha": "3e4916934ca02b9f98ad60c3f6ada07737c0e83c"
+  },
+  {
+   "pushed_at": "2026-12-06T03:48:41Z",
+   "pr": 893,
+   "sha": "1513a9c676b5cb0b350da1be41f0ae5e31f39dc7"
+  },
+  {
+   "pushed_at": "2026-12-06T06:45:50Z",
+   "pr": 796,
+   "sha": "dc94e88dfa7eeb87214800ef9751d4c8fb53d7d8"
+  },
+  {
+   "pushed_at": "2026-12-06T07:25:48Z",
+   "pr": 932,
+   "sha": "f0ff2552d8651cd40203aa963d3fbc5fe1f1a96e"
+  },
+  {
+   "pushed_at": "2026-12-06T07:35:40Z",
+   "pr": 929,
+   "sha": "9a79ac02812ed3222ce33bbaaaea12c8d7f10a5c"
+  },
+  {
+   "pushed_at": "2026-12-06T07:52:32Z",
+   "pr": 934,
+   "sha": "a6bc9bdf083bc00209df65dd3fe0fe054b7f150d"
+  },
+  {
+   "pushed_at": "2026-12-06T13:41:14Z",
+   "pr": 929,
+   "sha": "2c87dbf5c59f6a09576a2afe37ac2fa815d23303"
+  },
+  {
+   "pushed_at": "2026-12-06T16:30:58Z",
+   "pr": 932,
+   "sha": "7c4bee5ae814ca55d8faa029647cc017575f8464"
+  },
+  {
+   "pushed_at": "2026-12-06T22:11:41Z",
+   "pr": 941,
+   "sha": "2419c6236c3f9105fc9c819dcb1470fdd323d4bd"
+  },
+  {
+   "pushed_at": "2026-12-07T14:04:09Z",
+   "pr": 951,
+   "sha": "1022dbee312830f66248ab6d5a0921ddba4c7503"
+  },
+  {
+   "pushed_at": "2026-12-07T14:47:14Z",
+   "pr": 951,
+   "sha": "381d62cbeba8a0f4f23af682f7c29f0fc0613e4b"
+  },
+  {
+   "pushed_at": "2026-12-07T22:55:09Z",
+   "pr": 953,
+   "sha": "e718c55743070dc1843ff3aa7e96a46e27d992cc"
+  },
+  {
+   "pushed_at": "2026-12-08T15:11:25Z",
+   "pr": 956,
+   "sha": "41c41ebf15710ecf36ce6c8e74314ffe1a34d22d"
+  },
+  {
+   "pushed_at": "2026-12-08T16:15:22Z",
+   "pr": 956,
+   "sha": "4015dfff7f035dd2c84d7a6dd2cda3f1de4362d9"
+  },
+  {
+   "pushed_at": "2026-12-08T16:26:24Z",
+   "pr": 960,
+   "sha": "9a75842523d03c8b2043bb03b8bec19f9b1974e9"
+  },
+  {
+   "pushed_at": "2026-12-08T18:42:04Z",
+   "pr": 964,
+   "sha": "fac3da039012b909f4e24a6c7ac9db52d9414c07"
+  },
+  {
+   "pushed_at": "2026-12-08T22:27:30Z",
+   "pr": 965,
+   "sha": "85a4416476c3af34ed0c312b46586af73121b6a9"
+  },
+  {
+   "pushed_at": "2026-12-09T17:57:26Z",
+   "pr": 959,
+   "sha": "3cb648c991270afada1aeb703600bc7d75a22904"
+  },
+  {
+   "pushed_at": "2026-12-09T19:34:01Z",
+   "pr": 968,
+   "sha": "9741ff29491f8cda0f964bf6bc4ef5b372f4480a"
+  }
+ ],
+ "burst_window": [
+  {
+   "pushed_at": "2026-11-29T20:15:03Z",
+   "pr": 818,
+   "sha": "484b2d3499bc1273f19659332151d6771a90fcaa"
+  },
+  {
+   "pushed_at": "2026-11-29T20:30:28Z",
+   "pr": 814,
+   "sha": "d7d33e3d5b2a3d9af8b9cc8c6af49ef54e74763a"
+  },
+  {
+   "pushed_at": "2026-11-29T21:00:11Z",
+   "pr": 813,
+   "sha": "35a182eff0bf540bc49f214ff753119f9b9163f5"
+  },
+  {
+   "pushed_at": "2026-11-29T21:35:34Z",
+   "pr": 803,
+   "sha": "98aaf419342f97816c4cbf3c4a15d8e6b477b467"
+  },
+  {
+   "pushed_at": "2026-11-29T23:47:49Z",
+   "pr": 819,
+   "sha": "632de13c31696c26832c8e01c649217de6cf10f3"
+  },
+  {
+   "pushed_at": "2026-11-30T00:51:41Z",
+   "pr": 820,
+   "sha": "9d6bcd452f9e2d32c699fe6074a61d2e3299c9a7"
+  },
+  {
+   "pushed_at": "2026-11-30T00:55:26Z",
+   "pr": 809,
+   "sha": "d7d2c27e95b2c7b67812877c581e3a0403109c9d"
+  },
+  {
+   "pushed_at": "2026-11-30T01:08:46Z",
+   "pr": 824,
+   "sha": "469e2f832b3876ca1c3f3e79a7698a269d9734c6"
+  },
+  {
+   "pushed_at": "2026-11-30T01:09:25Z",
+   "pr": 819,
+   "sha": "3201f205fb887c4618d7704eb135d61d8b09c4c1"
+  },
+  {
+   "pushed_at": "2026-11-30T01:10:32Z",
+   "pr": 819,
+   "sha": "b694bb895de35af244c0ca50bc041be106aeb44b"
+  },
+  {
+   "pushed_at": "2026-11-30T02:00:20Z",
+   "pr": 825,
+   "sha": "bc1840cfc23d92d9de0a1ae510ba38eaef638bc9"
+  },
+  {
+   "pushed_at": "2026-11-30T03:28:21Z",
+   "pr": 830,
+   "sha": "e9ba1197f0519c00772daa904785a000c08c6664"
+  },
+  {
+   "pushed_at": "2026-11-30T03:28:31Z",
+   "pr": 831,
+   "sha": "4746db86e9b5764248d47e94951f665148db891a"
+  },
+  {
+   "pushed_at": "2026-11-30T03:35:39Z",
+   "pr": 813,
+   "sha": "f339a28c8848c9fb165d03048e2292a6a6d2ac8e"
+  },
+  {
+   "pushed_at": "2026-11-30T03:38:14Z",
+   "pr": 813,
+   "sha": "afd09e1584bcfe6d1f69e054fe0beb37a2aa4e47"
+  },
+  {
+   "pushed_at": "2026-11-30T03:47:22Z",
+   "pr": 830,
+   "sha": "78a1b32bb7872ca25a8b46bcbb062d0f2f2f2020"
+  },
+  {
+   "pushed_at": "2026-11-30T04:17:27Z",
+   "pr": 820,
+   "sha": "78df1c5ed62cd6cd5c6690f9146dae82daa5f33d"
+  },
+  {
+   "pushed_at": "2026-11-30T04:21:41Z",
+   "pr": 835,
+   "sha": "294c84b638f8cf1705ddbdb78284b758de62c184"
+  },
+  {
+   "pushed_at": "2026-11-30T04:22:49Z",
+   "pr": 835,
+   "sha": "707e734c4b0f5672d9200c44b72605f60cc2f357"
+  },
+  {
+   "pushed_at": "2026-11-30T05:08:19Z",
+   "pr": 836,
+   "sha": "f8e2f07dc31ef92706025a72e896aaa5115c227b"
+  },
+  {
+   "pushed_at": "2026-11-30T05:08:29Z",
+   "pr": 837,
+   "sha": "08e6729dc9b983f11a88b72bbc85c1410f74f29e"
+  },
+  {
+   "pushed_at": "2026-11-30T15:52:22Z",
+   "pr": 813,
+   "sha": "5cd6473052e54b450b1b54bd99a9bc44130b079c"
+  },
+  {
+   "pushed_at": "2026-11-30T16:05:56Z",
+   "pr": 813,
+   "sha": "0fadaf01d4f3f4141d9c37a07b7cab82aa11d770"
+  },
+  {
+   "pushed_at": "2026-11-30T16:13:28Z",
+   "pr": 835,
+   "sha": "9be7de3e72b28d18e26d9de6d71db491f9d64e76"
+  },
+  {
+   "pushed_at": "2026-11-30T16:14:00Z",
+   "pr": 836,
+   "sha": "60595a414c50c316c01acc38c25b19e0a64e1b33"
+  },
+  {
+   "pushed_at": "2026-11-30T16:16:25Z",
+   "pr": 839,
+   "sha": "b0e06ff9e52b4f3dcd075c44bbb5344f84d87fab"
+  },
+  {
+   "pushed_at": "2026-11-30T16:21:13Z",
+   "pr": 820,
+   "sha": "a594b3d99e7901c6263c9425bd481e28ee9d359d"
+  },
+  {
+   "pushed_at": "2026-11-30T16:58:55Z",
+   "pr": 839,
+   "sha": "888f4253b611235ad7492c9c01cac1a33f02f39e"
+  },
+  {
+   "pushed_at": "2026-11-30T17:00:13Z",
+   "pr": 837,
+   "sha": "36dc970bafb551b23aa12487d3c3e104cf4733f4"
+  },
+  {
+   "pushed_at": "2026-11-30T17:02:49Z",
+   "pr": 820,
+   "sha": "4660417b7fb4ff70890b193253cddec087650da0"
+  },
+  {
+   "pushed_at": "2026-11-30T17:16:14Z",
+   "pr": 837,
+   "sha": "ba4622eecfddd8f204292f8fb32ab05e41917d0d"
+  },
+  {
+   "pushed_at": "2026-11-30T19:09:43Z",
+   "pr": 839,
+   "sha": "8406a5f075c1ba6a6bccf217fe94364327a6ceda"
+  },
+  {
+   "pushed_at": "2026-11-30T19:10:44Z",
+   "pr": 839,
+   "sha": "a0715095d782c5b0ea609e81a3f7853a0d505b95"
+  },
+  {
+   "pushed_at": "2026-11-30T19:11:34Z",
+   "pr": 838,
+   "sha": "6c3b6de6de70c3c847f17fb037f3725a1d099a2b"
+  },
+  {
+   "pushed_at": "2026-11-30T19:14:12Z",
+   "pr": 843,
+   "sha": "06364638dd36064387519a33c14ae8e73aeb72e6"
+  },
+  {
+   "pushed_at": "2026-11-30T21:29:38Z",
+   "pr": 838,
+   "sha": "39f4147f8e11ec4e8ada7b96d2f8e248e1993668"
+  },
+  {
+   "pushed_at": "2026-11-30T21:35:02Z",
+   "pr": 848,
+   "sha": "fb4460802bb2d6e1b7c60ec5fa8a79286cd34c5d"
+  },
+  {
+   "pushed_at": "2026-11-30T22:06:42Z",
+   "pr": 843,
+   "sha": "c8275af42fa45ffcc3f61f5ed0909b1d13c78a1f"
+  },
+  {
+   "pushed_at": "2026-12-01T00:53:58Z",
+   "pr": 851,
+   "sha": "a328950ccf4ef7743e5f065ce69ba689d1291620"
+  },
+  {
+   "pushed_at": "2026-12-01T01:14:19Z",
+   "pr": 851,
+   "sha": "1611480282db7a5853ec24e0871d8c3de255ab09"
+  },
+  {
+   "pushed_at": "2026-12-01T09:55:49Z",
+   "pr": 857,
+   "sha": "b6d9ef890e7e60049d60214fee22fa95fab1cc8d"
+  },
+  {
+   "pushed_at": "2026-12-01T10:57:50Z",
+   "pr": 855,
+   "sha": "58f801373033d71030ecbd5b3fef31820b46013a"
+  },
+  {
+   "pushed_at": "2026-12-01T10:57:53Z",
+   "pr": 856,
+   "sha": "8a9ceca1771dafecd1b019376ebacb48a347d3cb"
+  },
+  {
+   "pushed_at": "2026-12-01T18:08:24Z",
+   "pr": 859,
+   "sha": "d4df0f8e2218e8ce4e434dd3640828f3cf497901"
+  },
+  {
+   "pushed_at": "2026-12-01T21:29:37Z",
+   "pr": 863,
+   "sha": "4e5f71f251ac6e94e113a1a4b7a4c863d0f3d271"
+  },
+  {
+   "pushed_at": "2026-12-01T21:33:42Z",
+   "pr": 859,
+   "sha": "6ba448f5433d9e156f2692b475e47450622e7aec"
+  },
+  {
+   "pushed_at": "2026-12-01T22:06:28Z",
+   "pr": 863,
+   "sha": "81c10b90b38713a23abd323c434bc70dba4f2848"
+  },
+  {
+   "pushed_at": "2026-12-01T22:11:21Z",
+   "pr": 864,
+   "sha": "b703e8d63ab45f88b2dfb9d6ec9eaa0833afa15f"
+  },
+  {
+   "pushed_at": "2026-12-02T19:28:30Z",
+   "pr": 868,
+   "sha": "2cc1f9aac09f7e2027390807700357530831e643"
+  },
+  {
+   "pushed_at": "2026-12-02T20:18:47Z",
+   "pr": 870,
+   "sha": "4dcb5f83b5b0768c1f4a98427080ffc766c554cc"
+  }
+ ]
+}

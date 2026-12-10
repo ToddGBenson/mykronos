@@ -13,6 +13,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -1245,3 +1246,235 @@ class TestAnOldClientIsUnchanged:
         with client.app.state.db.session() as session:  # type: ignore[attr-defined]
             (row,) = session.execute(select(CiCheckRun)).scalars().all()
         assert row.detail is None
+
+
+# -- TheHub #62730: two pr-gates builds, one claim per commit -----------------
+
+C1 = "pr-gates.20261209T200000Z.aaaaaaaaaaaa"
+C2 = "pr-gates.20261209T200230Z.bbbbbbbbbbbb"
+
+
+def _row(client: TestClient) -> CiCheckRun:
+    with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+        row: CiCheckRun = session.execute(select(CiCheckRun)).scalars().one()
+        return row
+
+
+async def _start(client: TestClient, github: FakeGitHubClient, lock: asyncio.Lock,
+                 claim: str | None, phase: str = "start") -> ci_check_run.Posted:
+    return await report(
+        client.app.state.db,  # type: ignore[attr-defined]
+        github, lock, repo_full_name=REPO, commit_sha=SHA, job="pr-gates", phase=phase,
+        conclusion=None, timeout=10.0, claim=claim,
+    )
+
+
+class TestClaims:
+    """pr-gates runs two builds at once; each `start` claims its head, so no
+    head is judged twice (operator decision 2026-12-06)."""
+
+    async def test_concurrent_starts_grant_exactly_one_claim(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        onboard(client, admin_auth)
+        lock = asyncio.Lock()
+
+        first, second = await asyncio.gather(
+            _start(client, github, lock, C1), _start(client, github, lock, C2)
+        )
+
+        assert sorted([first.claim, second.claim]) == ["granted", "held"]
+        winner = C1 if first.claim == "granted" else C2
+        assert _row(client).claimed_by == winner
+        assert len(_runs(github)) == 1, "a held start posts nothing to GitHub"
+
+    def test_a_held_start_changes_nothing_and_says_so(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+
+        granted = _post(client, token, job="pr-gates", claim=C1).json()
+        held = _post(client, token, job="pr-gates", claim=C2).json()
+        again = _post(client, token, job="pr-gates", claim=C1).json()
+
+        assert (granted["claim"], held["claim"], again["claim"]) == ("granted", "held", "granted")
+        assert held["outcome"] == "unchanged" and held["status"] == "in_progress"
+        assert _row(client).claimed_by == C1
+        assert len(_runs(github)) == 1
+
+    def test_a_start_without_a_claim_is_told_the_commit_is_held(
+        self, client: TestClient, admin_auth: dict[str, str]
+    ) -> None:
+        """What the not-judged report and every other lane see."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        _post(client, token, job="pr-gates", claim=C1)
+
+        assert _post(client, token, job="pr-gates").json()["claim"] == "held"
+
+    def test_a_stale_claim_is_taken_over(
+        self, client: TestClient, admin_auth: dict[str, str]
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        _post(client, token, job="pr-gates", claim=C1)
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            row = session.execute(select(CiCheckRun)).scalars().one()
+            row.claimed_at = row.claimed_at - ci_check_run.CLAIM_LEASE - timedelta(seconds=1)
+
+        assert _post(client, token, job="pr-gates", claim=C2).json()["claim"] == "granted"
+        assert _row(client).claimed_by == C2
+
+    def test_a_claim_inside_its_lease_holds(
+        self, client: TestClient, admin_auth: dict[str, str]
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        _post(client, token, job="pr-gates", claim=C1)
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            row = session.execute(select(CiCheckRun)).scalars().one()
+            row.claimed_at = row.claimed_at - ci_check_run.CLAIM_LEASE + timedelta(seconds=30)
+
+        assert _post(client, token, job="pr-gates", claim=C2).json()["claim"] == "held"
+
+    @pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled"])
+    def test_any_end_gives_the_claim_up(
+        self, client: TestClient, admin_auth: dict[str, str], conclusion: str
+    ) -> None:
+        """A verdict, an infrastructure cancelled (linux_absent), or the
+        not-judged failure: none leaves the head parked behind a claim."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        _post(client, token, job="pr-gates", claim=C1)
+
+        assert _end(client, token, job="pr-gates", conclusion=conclusion).status_code == 200
+
+        assert (_row(client).claimed_by, _row(client).claimed_at) == (None, None)
+        assert _post(client, token, job="pr-gates", claim=C2).json()["claim"] == "granted"
+
+    def test_a_cancelled_that_keeps_a_failure_still_gives_the_claim_up(
+        self, client: TestClient, admin_auth: dict[str, str]
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        _end(client, token, job="pr-gates", conclusion="failure")
+        _post(client, token, job="pr-gates", claim=C1)
+
+        kept = _end(client, token, job="pr-gates", conclusion="cancelled").json()
+
+        assert (kept["outcome"], kept["conclusion"]) == ("unchanged", "failure")
+        assert _row(client).claimed_by is None
+
+    def test_only_the_holder_releases_and_github_is_not_called(
+        self, client: TestClient, admin_auth: dict[str, str], github: FakeGitHubClient
+    ) -> None:
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        _post(client, token, job="pr-gates", claim=C1)
+        (before,) = _runs(github)
+        before = dict(before)
+
+        other = _post(client, token, job="pr-gates", phase="release", claim=C2)
+        assert other.status_code == 200 and _row(client).claimed_by == C1
+        mine = _post(client, token, job="pr-gates", phase="release", claim=C1)
+        assert mine.status_code == 200 and _row(client).claimed_by is None
+
+        assert [dict(r) for r in _runs(github)] == [before]
+        assert _row(client).status == "in_progress", "a release leaves the check as it was"
+        with client.app.state.db.session() as session:  # type: ignore[attr-defined]
+            actions = [e.action for e in session.execute(
+                select(AuditLogEntry).where(AuditLogEntry.entity_type == "ci_check_run")
+            ).scalars()]
+        assert actions.count("ci_check_run.claim_released") == 1
+
+    def test_a_second_process_creating_the_row_is_held_not_a_5xx(
+        self,
+        client: TestClient,
+        admin_auth: dict[str, str],
+        github: FakeGitHubClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two API processes do not share the asyncio lock. The other one
+        commits the row, with its claim, while this one is posting to GitHub:
+        this insert hits uq_ci_check_run, and the answer is `held`, not 500."""
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        db = client.app.state.db  # type: ignore[attr-defined]
+        real_post = ci_check_run._post
+
+        async def racing_post(*args: Any, **kwargs: Any) -> tuple[str, str]:
+            posted = await real_post(*args, **kwargs)
+            with db.session() as session:
+                session.add(CiCheckRun(
+                    repo_full_name=REPO, head_sha=SHA, name=NAME, external_id="other",
+                    status="in_progress", last_job="pr-gates", claimed_by=C2,
+                    claimed_at=schemas.utcnow(),
+                ))
+            return posted
+
+        monkeypatch.setattr(ci_check_run, "_post", racing_post)
+
+        response = _post(client, token, job="pr-gates", claim=C1)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["claim"] == "held"
+        assert _row(client).claimed_by == C2
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"phase": "release"},
+            {"phase": "release", "claim": C1, "conclusion": "failure"},
+            {"phase": "end", "conclusion": "failure", "claim": C1},
+            {"claim": "short"},
+            {"claim": "pr-gates bad"},
+            {"claim": "-leading-dash-claim"},
+        ],
+    )
+    def test_a_malformed_claim_or_release_is_refused(
+        self, client: TestClient, body: dict[str, Any]
+    ) -> None:
+        token = issue_token(client, REPO)
+
+        assert _post(client, token, job="pr-gates", **body).status_code == 422
+
+    def test_a_row_another_process_inserts_at_our_insert_is_held_not_a_5xx(
+        self,
+        client: TestClient,
+        admin_auth: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The narrower race: the other process commits between this one's
+        read in `_store` and its insert, so the insert itself fails on
+        uq_ci_check_run (IntegrityError). Still `held`, still a 200."""
+        from sqlalchemy import event
+        from sqlalchemy.orm import Session
+
+        onboard(client, admin_auth)
+        token = issue_token(client, REPO)
+        db = client.app.state.db  # type: ignore[attr-defined]
+        fired: list[bool] = []
+
+        def other_process_first(session: Session, *_: Any) -> None:
+            if fired or not any(isinstance(o, CiCheckRun) for o in session.new):
+                return
+            fired.append(True)
+            with db.engine.begin() as connection:
+                connection.execute(CiCheckRun.__table__.insert().values(
+                    id="other-row", repo_full_name=REPO, head_sha=SHA, name=NAME,
+                    external_id="other", status="in_progress", last_job="pr-gates",
+                    claimed_by=C2, claimed_at=schemas.utcnow(),
+                    created_at=schemas.utcnow(), updated_at=schemas.utcnow(),
+                ))
+
+        event.listen(Session, "before_flush", other_process_first)
+        try:
+            response = _post(client, token, job="pr-gates", claim=C1)
+        finally:
+            event.remove(Session, "before_flush", other_process_first)
+
+        assert fired, "the race was not staged"
+        assert response.status_code == 200, response.text
+        assert response.json()["claim"] == "held"
+        assert _row(client).claimed_by == C2

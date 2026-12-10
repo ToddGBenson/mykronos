@@ -37,6 +37,7 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -1608,7 +1609,7 @@ async def ingest_dataflow_reachability(
 @router.post("/check-runs", response_model=CheckRunAccepted)
 async def ingest_check_run(
     request: Request, body: CheckRunReport, token: TokenDep
-) -> CheckRunAccepted:
+) -> JSONResponse:
     """A CI job's start or end, shown on GitHub as one check run (D-136).
 
     Concourse calls this because it cannot call GitHub: its only GitHub
@@ -1625,6 +1626,10 @@ async def ingest_check_run(
     installation) or a 502 (GitHub refused or timed out) is a red step with a
     reason in the build log. Neither carries GitHub's own error text; that is
     in the platform log and the audit log.
+
+    **A start can claim the commit (TheHub #62730).** With `claim`, the
+    answer's `claim` is `granted` or `held`; a `held` start changes nothing,
+    and `release` gives a claim up without touching GitHub.
 
     Registered before the `/{capability}` catch-all below, which would
     otherwise answer this path with a 422.
@@ -1646,16 +1651,21 @@ async def ingest_check_run(
             conclusion=body.conclusion,
             timeout=CHECK_RUN_TIMEOUT,
             detail=body.detail,
+            claim=body.claim,
         )
     except CheckRunNotPostedError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
-    return CheckRunAccepted(
+    accepted = CheckRunAccepted(
         name=posted.name,
         check_run_id=posted.check_run_id,
         status=posted.status,
         conclusion=posted.conclusion,
         outcome=posted.outcome,
+        claim=posted.claim,
     )
+    # [TheHub #62730] No `claim` key when there is no claim to speak of, so a
+    # client that never sends one gets exactly the body it always did.
+    return JSONResponse(accepted.model_dump(exclude={"claim"} if posted.claim is None else None))
 
 
 @router.post("/{capability}", response_model=IngestAccepted)
