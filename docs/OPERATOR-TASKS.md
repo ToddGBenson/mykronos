@@ -1,6 +1,6 @@
 # Operator tasks
 
-Eleven things this platform cannot do for itself. Each needs a credential this
+Twelve things this platform cannot do for itself. Each needs a credential this
 repository must not hold, or a decision only the operator can make.
 
 They are not defects and not unfinished work. Every one of them is a built
@@ -874,6 +874,78 @@ helper refuses to run in Windows PowerShell 5.1.
 - The agents' token still lasts 24 hours. What changed is who can renew it:
   `Connect-AgentFly.ps1` does nothing while the token is valid and logs in
   again when it is not, so agents run it before their fly calls.
+
+---
+
+## 12 · TheHub #61450 — onboard the detector-benchmark corpus as synthetic
+
+**Effort:** ~2 minutes, once. **Unblocks:** the `bench` Concourse job, the recall
+guard on the triage KPI (#60743) and shadow triage (#60748).
+
+`ToddGBenson/mykronos-bench` is a private repository holding deliberately
+vulnerable, entirely synthetic fixtures: eight seeds across `sast` (four),
+`secrets` (one) and `iac` (three), listed in its `bench/manifest.yaml`. It has
+no dependency manifest on purpose (spec 23 §8), and nothing in it is a real
+credential or is ever deployed. The manifest is the schema in
+`bench-manifest.example.yaml`, with real line windows. Its seeding pull request
+must be merged before the steps below, because the grade reads the manifest at
+the corpus's newest scanned commit.
+
+The corpus is onboarded already, as a *real* repository (`synthetic: false`),
+which is why `bench` reports `not_measured` ("onboarded but not as synthetic")
+on every main commit. **`synthetic` is stated at onboarding and never inferred
+from the name** (spec 23 §1.5), so the only fix is to say it.
+
+### Steps
+
+The route is `POST /api/repos`, which is an upsert: calling it again for a repo
+that is already onboarded updates that row in place (audit action
+`repo.reonboard`) and answers `201` with the repo summary. It needs the admin
+token or an agent credential (`WriterDep`).
+
+1. Read the existing row, so the call keeps its installation id and branch:
+
+   ```
+   GET /api/repos
+   ```
+
+   Find the entry whose `github_repo_full_name` is
+   `ToddGBenson/mykronos-bench` and note its `id` and `default_branch`. Then
+   `GET /api/repos/{id}` for its `github_installation_id`.
+2. Re-onboard it with `synthetic` stated:
+
+   ```
+   POST /api/repos
+   {"github_repo_full_name": "ToddGBenson/mykronos-bench",
+    "github_installation_id": <the id from step 1>,
+    "default_branch": "main",
+    "synthetic": true}
+   ```
+
+   Leave `scanned_by` out unless you mean to change it: the body's default
+   (`concourse`) is applied on creation only, and an existing row keeps its own.
+3. Confirm. `GET /api/repos` must show the same `id` as before, with
+   `"synthetic": true`. The corpus stays listed and browsable; only the
+   portfolio summary, trend series and fleet risk mean skip it.
+
+### Expected, and not a bug
+
+- `bench` goes from "onboarded but not as synthetic" to "the lake holds no scan
+  run" on the next build. That is still `not_measured` and still red, by design:
+  a grade of nothing is not 0% recall. It turns green only after a lane has
+  scanned the corpus's default branch and the findings are in the lake.
+- Scanning the corpus is a separate step from onboarding. With
+  `scanned_by: concourse` nothing installs a workflow, so something has to
+  scan it: either the capabilities `sast`, `secrets` and `iac` are enabled with
+  `PATCH /api/repos/{id}/capabilities`, which opens the workflow-install pull
+  request in the corpus repository (merge it, and the next push scans), or a
+  pipeline scans it. Checkov, CodeQL and Gitleaks are the tools whose reports
+  are graded. `containers` is not seeded: no image is built.
+- Findings on the corpus are detector grades, not vulnerabilities. Do not open
+  fix pull requests for them, and do not disposition them as risk.
+- `backend/tests/test_bench_runs.py` fails if the repo the `bench` job names
+  (`bench-repo` in `deploy/concourse/vars/mykronos.yml`) is ever graded without
+  `synthetic: true`, and fails if this section stops naming the route.
 
 ---
 
