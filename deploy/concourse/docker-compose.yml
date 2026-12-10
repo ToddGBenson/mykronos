@@ -731,7 +731,7 @@ services:
   # `ci-scan` resource's in thehub.yml, and test_ci_scan_image.py holds the
   # two to one value and MYKRONOS_REF to the pipelines' mykronos-ref.
   ci-scan:
-    image: ${REGISTRY:-localhost:5000}/mykronos/ci-scan:1-p20261209@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ${REGISTRY:-localhost:5000}/mykronos/ci-scan:1-p20261210@sha256:da010c60e8832113b0ee3b5ed67f3aa164e9af9197665a0eee81f57c625bf430
     x-mykronos-role: tool
     x-mykronos-build:
       context: ../images/ci-scan

@@ -149,8 +149,8 @@ resources:
   - name: ci-scan
     type: registry-image
     icon: shield-search
-    source: { repository: ((registry))/mykronos/ci-scan, tag: 1-p20261209, insecure: true }
-    version: { digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
+    source: { repository: ((registry))/mykronos/ci-scan, tag: 1-p20261210, insecure: true }
+    version: { digest: "sha256:da010c60e8832113b0ee3b5ed67f3aa164e9af9197665a0eee81f57c625bf430" }
 
   - name: python
     type: registry-image
