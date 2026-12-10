@@ -11,7 +11,7 @@
 # CRITICAL, libxml2 CVE-2026-6653, has no Debian fix yet and stays under a risk
 # acceptance until one ships; the `apt-get upgrade` below takes it when it does.
 #
-# The toolchain is the registry-src one (golang:1.27.3, by digest): 1.24 is
+# The toolchain is the registry-src one (golang:1.27.4, by digest): 1.24 is
 # past end of life and never received the CVE-2026-111943 fix, so a 1.24.13
 # build would close the CRITICAL and keep the HIGH. gosu is built CGO-free and
 # static, so an Alpine builder is no different from a Debian one here.
@@ -52,7 +52,7 @@ RUN go get "github.com/moby/sys/user@${MOBY_SYS_USER}" "golang.org/x/sys@${X_SYS
  && go mod tidy
 RUN go build -trimpath -ldflags '-d -w' -o /out/gosu . \
  && go version -m /out/gosu \
- && go version /out/gosu | grep -q ' go1\.27\.3$' \
+ && go version /out/gosu | grep -q ' go1\.27\.4$' \
  && go version -m /out/gosu | grep -qE "^\s+dep\s+github\.com/moby/sys/user\s+${MOBY_SYS_USER}(\s|$)" \
  && go version -m /out/gosu | grep -qE "^\s+dep\s+golang\.org/x/sys\s+${X_SYS}(\s|$)" \
  && /out/gosu --version | grep -q "^${GOSU_TAG} "
