@@ -18,7 +18,7 @@
 #
 # checkov:skip=CKV_DOCKER_2: No HEALTHCHECK here on purpose -- the vendor image declares `silo healthcheck ready` and compose declares the same probe, which overrides an image's anyway.
 # checkov:skip=CKV_DOCKER_3: USER is the vendor's; this layer must not change who the daemon runs as.
-FROM debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS certs
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS certs
 # The fix this build exists for. The build fails rather than ship a bundle
 # older than this, so a Debian mirror that has not caught up is a red build,
 # not a silent no-op.
