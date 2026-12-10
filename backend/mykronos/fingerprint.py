@@ -277,6 +277,75 @@ def v2_predecessor_id(
     return None if old_id == new_id else old_id
 
 
+def alias_ids_of(raw_finding_json: object) -> tuple[str, ...]:
+    """The advisory ids an adapter recorded as one vulnerability, sorted.
+
+    Recorded by `adapters.atlas_osv` from the SARIF rule: its id and its
+    `deprecatedIds`, which osv-scanner fills with every alias in the group
+    the rule stands for. Empty for anything that recorded none.
+    """
+    marker = _identity_marker(raw_finding_json)
+    aliases = marker.get("aliases") if marker else None
+    if not isinstance(aliases, list):
+        return ()
+    return tuple(sorted({a.strip() for a in aliases if isinstance(a, str) and a.strip()}))
+
+
+def alias_predecessor_ids(
+    *,
+    repo_full_name: str,
+    capability: str,
+    rule_id: str,
+    package_name: str | None,
+    image: str | None,
+    raw_finding_json: object,
+) -> list[str]:
+    """The ids this dependency finding has under the other ids of its alias
+    group (TheHub #63215).
+
+    osv-scanner names a rule after one id of an alias group, and the rule id
+    is part of a dependency finding's identity. Which id leads is the
+    scanner's choice: osv-scanner 2.7 regrouped its aliases, so the same
+    vulnerability in the same package can arrive under another member of
+    the same group -- a new id, and the old one closes by absence, without
+    the decision a person recorded against it.
+
+    Identity itself is left alone. Keying on a canonical member instead
+    would re-key every osv-scanner finding once, and again whenever OSV adds
+    an alias that sorts first. This is the exact link instead, as
+    `v2_predecessor_id` is for B-067: the ids the finding would have had if
+    another member had led. The package (and a container's image) is held
+    fixed, so a link never crosses packages; an alias group names one
+    vulnerability, so it never crosses vulnerabilities either. Which of
+    these ids is live, if any, is the lake's to say
+    (`carry_forward.resolve_alias_predecessors`).
+
+    Empty for anything that is not a dependency finding or recorded no
+    aliases.
+    """
+    if not package_name:
+        return []
+    own = compute_finding_id(
+        repo_full_name=repo_full_name,
+        capability=capability,
+        rule_id=rule_id,
+        package_name=package_name,
+        image=image,
+    )[0]
+    ids: list[str] = []
+    for alias in alias_ids_of(raw_finding_json):
+        candidate = compute_finding_id(
+            repo_full_name=repo_full_name,
+            capability=capability,
+            rule_id=alias[:255],
+            package_name=package_name,
+            image=image,
+        )[0]
+        if candidate != own and candidate not in ids:
+            ids.append(candidate)
+    return ids
+
+
 def _digest(*parts: str | None) -> str:
     joined = _SEP.join(_NULL if p is None else p for p in parts)
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
