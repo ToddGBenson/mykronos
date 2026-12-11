@@ -69,6 +69,7 @@ from mykronos.db.models import (
     capability_config_for,
 )
 from mykronos.fingerprint import (
+    alias_predecessor_ids,
     compute_finding_id,
     identity_rule_of,
     image_of,
@@ -76,10 +77,12 @@ from mykronos.fingerprint import (
 )
 from mykronos.github.client import GitHubError
 from mykronos.lake.carry_forward import (
+    HUMAN_DISPOSITIONS,
     INHERITED_ACTION,
     find_moved_decisions,
     inherit_decisions,
     inherit_moved_decisions,
+    resolve_alias_predecessors,
 )
 from mykronos.logsafe import scrub
 from mykronos.notify import Notification
@@ -770,6 +773,9 @@ async def ingest_findings(
     targets = request.app.state.oracle_policy.remediation_targets
     #: Submitted id -> the id the same finding had under `v2-snippet` (D-139).
     predecessors: dict[str, str] = {}
+    #: Submitted id -> its ids under the other members of its alias group
+    #: (TheHub #63215).
+    alias_candidates: dict[str, list[str]] = {}
 
     for finding in batch.findings:
         finding_id, fingerprint_version = compute_finding_id(
@@ -805,6 +811,20 @@ async def ingest_findings(
                 "Decision not inherited: two v2-snippet findings became %s", finding_id[:12]
             )
             predecessors[finding_id] = ""
+        if not predecessor:
+            # TheHub #63215: the same vulnerability in the same package, led
+            # by another id of its alias group. Which candidate is live is
+            # resolved against the lake once, after the loop.
+            aliased = alias_predecessor_ids(
+                repo_full_name=token.repo_full_name,
+                capability=capability,
+                rule_id=finding.rule_id,
+                package_name=finding.package_name,
+                image=image_of(finding.raw_finding_json),
+                raw_finding_json=finding.raw_finding_json,
+            )
+            if aliased:
+                alias_candidates.setdefault(finding_id, aliased)
         owner, owner_source = owner_for_finding(
             file_path=finding.file_path,
             rules=rules,
@@ -872,6 +892,12 @@ async def ingest_findings(
         )
 
     _warn_on_collapse(rows, capability, token.repo_full_name, batch.scan_run_id)
+    # TheHub #63215: a dependency finding whose scanner now leads its alias
+    # group with another id. Audited before it is applied, as a moved
+    # decision is; one the audit could not record lands open.
+    predecessors.update(
+        _alias_predecessors(request, batch, rows, alias_candidates, token.repo_full_name)
+    )
     # Before the buffer, so a finding re-keyed by B-067 is written already
     # carrying its decision and its first sighting rather than as a new open
     # finding a gate would count against this commit (D-139).
@@ -1092,6 +1118,83 @@ def _inherit_moved_decisions(
     inherit_moved_decisions(rows, moved)
     for item in moved:
         logger.info("Carried at ingest: %s", item.carried.describe())
+
+
+def _alias_predecessors(
+    request: Request,
+    batch: FindingBatch,
+    rows: list[dict[str, Any]],
+    candidates: dict[str, list[str]],
+    repo_full_name: str,
+) -> dict[str, str]:
+    """The live finding each incoming dependency finding was under another id
+    of its alias group, for `inherit_decisions` (TheHub #63215).
+
+    A link that carries a person's decision is audited first, naming both
+    ids and the rule each was reported under. If the audit cannot be
+    written, no link is returned and every finding lands open: a decision
+    applied without its audit entry is worse than one a person re-applies.
+    A predecessor two incoming findings claim is left to `inherit_decisions`,
+    which refuses it, so it is not audited as carried either.
+
+    Never fails the ingest: an unreadable lake carries nothing.
+    """
+    if not candidates:
+        return {}
+    try:
+        resolved, _stranded = resolve_alias_predecessors(
+            request.app.state.catalog,
+            candidates,
+            reported={str(r["finding_id"]) for r in rows},
+        )
+    except duckdb.Error:
+        logger.warning("Could not read the lake to carry alias decisions", exc_info=True)
+        return {}
+    if not resolved:
+        return {}
+
+    claims = Counter(old for old, _disposition in resolved.values())
+    by_id = {str(r["finding_id"]): r for r in rows}
+    decided = {
+        new_id: (old_id, disposition)
+        for new_id, (old_id, disposition) in resolved.items()
+        if disposition in HUMAN_DISPOSITIONS and claims[old_id] == 1
+    }
+    if decided:
+        db = request.app.state.db
+        try:
+            with db.session() as session:
+                for new_id, (old_id, disposition) in sorted(decided.items()):
+                    db.audit(
+                        session,
+                        actor=f"ingest:{repo_full_name}",
+                        action=INHERITED_ACTION,
+                        entity_type="finding",
+                        entity_id=new_id,
+                        predecessor_finding_id=old_id,
+                        successor_finding_id=new_id,
+                        disposition=disposition,
+                        link="alias",
+                        rule_id=str(by_id[new_id]["rule_id"]),
+                        package_name=by_id[new_id].get("package_name"),
+                        scan_run_id=batch.scan_run_id,
+                    )
+                session.commit()
+        except SQLAlchemyError:
+            logger.warning(
+                "Could not audit %d alias decision(s); the findings land open",
+                len(decided),
+                exc_info=True,
+            )
+            return {}
+        for new_id, (old_id, disposition) in sorted(decided.items()):
+            logger.info(
+                "Carried at ingest across an alias group: %s %s -> %s",
+                disposition,
+                old_id[:12],
+                new_id[:12],
+            )
+    return {new_id: old_id for new_id, (old_id, _disposition) in resolved.items()}
 
 
 def _warn_on_collapse(
