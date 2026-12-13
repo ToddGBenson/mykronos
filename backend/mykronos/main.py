@@ -29,6 +29,7 @@ from mykronos import (
     environment,
     finding_disposition,
     logsafe,
+    loop_watchdog,
     platform_health,
     premise_monitor,
     reviewer_key,
@@ -604,6 +605,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
 
     if settings.run_jobs_in_background:
+        # If the event loop is held for 10 s, every thread's stack goes to
+        # stderr and names the call holding it (TheHub #63280). Wherever the
+        # scheduler runs; tests drive their jobs by hand and have neither.
+        tasks.append(
+            asyncio.create_task(loop_watchdog.watch(), name="mykronos-loop-watchdog")
+        )
 
         async def _rotate() -> None:
             await rotate_ingestion_tokens(
