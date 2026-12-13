@@ -17,7 +17,10 @@
 #     call;
 #   - Start-Sleep, Invoke-RestMethod, Invoke-WebRequest and git are shadowed
 #     the same way (no wait, no network, no repository);
-#   - the deploy lock is a TestDrive directory (MYKRONOS_DEPLOY_LOCK_DIR).
+#   - the deploy lock is a TestDrive directory (MYKRONOS_DEPLOY_LOCK_DIR);
+#   - [TheHub #62970] a full restore reads the publish record of the sha it
+#     restores: the tree's ConcourseRead.ps1 is PublishedConcourse.ps1, where
+#     every commit was published, never the real reader.
 # Run from the repository root:
 #   pwsh -NoProfile -c "Invoke-Pester deploy/mykronos/tests/DeployRestoreResume.Tests.ps1"
 
@@ -38,9 +41,10 @@ BeforeAll {
     $mk = Join-Path $script:Base 'tree/deploy/mykronos'
     New-Item -ItemType Directory -Path $mk -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $script:Base 'tree/backend') -Force | Out-Null
-    foreach ($f in @('deploy.ps1', 'DeployLock.ps1', 'DeployWatch.ps1')) {
+    foreach ($f in @('deploy.ps1', 'DeployLock.ps1', 'DeployWatch.ps1', 'DeployVerdict.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../$f") -Destination (Join-Path $mk $f)
     }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PublishedConcourse.ps1') -Destination (Join-Path $mk 'ConcourseRead.ps1')
     Set-Content -LiteralPath (Join-Path $script:Base 'tree/backend/.env') -Encoding ascii `
         -Value "MYKRONOS_VIEWER_TOKEN=$($script:Token)"
     $script:Deploy = Join-Path $mk 'deploy.ps1'
@@ -380,6 +384,8 @@ Describe 'deploy.ps1 -Restore still refuses everything that is not a resume (The
             'mykronos-frontend' = (Box running $script:NewFront)
         }
         $r.Text | Should -Match 'Pulling images'
+        # [TheHub #62970] By the digest the previous sha's publish job recorded, never its tag.
+        @($r.Calls | Where-Object { $_ -match '^pull ' }) | Should -Be @("pull localhost:5000/mykronos-backend@sha256:$('b' * 64)")
         $r.Kind | Should -Be 'pull_failed'
         $r.Text | Should -Not -Match 'kind=restore_resume'
         @($r.Ledger | Where-Object { $_.event -eq 'restore' })[0].PSObject.Properties.Name | Should -Not -Contain 'kind'

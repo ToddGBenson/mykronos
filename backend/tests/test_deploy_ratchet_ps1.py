@@ -12,6 +12,11 @@ into a scratch tree with `-NoStart`, with `Invoke-RestMethod`, `docker` and
 `Start-Sleep` shadowed, so it reaches a real verdict and a real ledger line
 and pulls nothing. The `Invoke-RestMethod` stand-in serves the ratchet's
 answers in order and records every URL it was asked.
+
+[TheHub #62970] A deploy past the ratchet pulls by the digests the publish
+jobs recorded, read from Concourse. The tree's `ConcourseRead.ps1` is a
+stand-in in which every commit was published (PUBLISHED_CONCOURSE), so the
+real reader (`DeployVerdict.ps1`) answers clean, and the -Tag is a full sha.
 """
 
 from __future__ import annotations
@@ -28,8 +33,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy" / "mykronos" / "deploy.ps1"
-TAG = "abc1234"
+# [TheHub #62970] A full sha: a forward deploy pulls the digests recorded for
+# one commit. It is also the stamp the deploy under test leaves running.
+TAG = "abc1234" + "0" * 33
 RUNNING = "0e9a8886" + "0" * 32
+
+#: [TheHub #62970] Concourse as deploy.ps1's reader sees it, where every
+#: commit asked about was published (sha256:b..b, f..f). Copied into the tree
+#: as ConcourseRead.ps1; the real one reads the host's Concourse.
+PUBLISHED_CONCOURSE = ROOT / "deploy" / "mykronos" / "tests" / "PublishedConcourse.ps1"
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not on PATH")
 
@@ -89,6 +101,8 @@ def deploy(
     (tree / "backend").mkdir(exist_ok=True)
     shutil.copy(SCRIPT, tree / "deploy" / "mykronos" / "deploy.ps1")
     shutil.copy(SCRIPT.parent / "DeployLock.ps1", tree / "deploy" / "mykronos" / "DeployLock.ps1")
+    shutil.copy(SCRIPT.parent / "DeployVerdict.ps1", tree / "deploy" / "mykronos" / "DeployVerdict.ps1")
+    shutil.copy(PUBLISHED_CONCOURSE, tree / "deploy" / "mykronos" / "ConcourseRead.ps1")
     (tree / "backend" / ".env").write_text(env, encoding="utf-8")
     fixture = tmp_path / "answers.json"
     fixture.write_text(json.dumps(answers), encoding="utf-8")
@@ -200,7 +214,7 @@ class TestTheRatchetDecides:
         code, output, ledger, urls = deploy(tmp_path, [ALLOW])
 
         assert code == 0, output
-        assert "Risk gate: allow for abc1234 over 0e9a88860000" in output
+        assert f"Risk gate: allow for {TAG} over 0e9a88860000" in output
         assert "Pulling images" in output
         assert "BANNER" not in output and "REFUSED" not in output
         assert [(e["event"], e["state"]) for e in ledger] == [("checked", "allow")]
@@ -450,7 +464,7 @@ def test_the_fail_open_path_is_gone() -> None:
 
 # -- D-183 restore (operator decision 2026-11-15: "Allow restore of the prior sha")
 
-FAILED = "abc1234" + "0" * 33  # the stamp of the deploy that failed health
+FAILED = TAG  # the stamp of the deploy that failed health
 OTHER = "5" * 40
 
 
@@ -621,7 +635,7 @@ class TestTheRestoreIsBoundToWhatRuns:
         path = _ledger_path(tmp_path)
         first = next(line for line in path.read_text(encoding="utf-8").splitlines()
                      if json.loads(line)["event"] == "deploying")
-        second_tag = "def5678"
+        second_tag = "def5678" + "0" * 33
         code, output, _, _ = deploy(tmp_path, [ALLOW], tag=second_tag, running=FAILED)
         assert code == 0, output
         replay = json.loads(first)
@@ -634,7 +648,7 @@ class TestTheRestoreIsBoundToWhatRuns:
             f.write(json.dumps(replay) + "\n")
 
         code, output, _, _ = deploy(
-            tmp_path, [], "-Restore", tag=RUNNING, running=second_tag + "0" * 33, down=True
+            tmp_path, [], "-Restore", tag=RUNNING, running=second_tag, down=True
         )
 
         assert code == 3, output
