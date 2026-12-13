@@ -34,6 +34,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.pipeline_steps import job_hook
+
 ROOT = Path(__file__).resolve().parents[2]
 PIPELINES = ROOT / "deploy" / "concourse" / "pipelines"
 COMPOSE = ROOT / "deploy" / "concourse" / "docker-compose.yml"
@@ -303,7 +305,7 @@ def _run(step: Any, outcomes: dict[str, str]) -> str:
 def _build(job: dict[str, Any], plan: str, outcomes: dict[str, str]) -> str:
     hook = {"succeeded": "on_success", "failed": "on_failure", "errored": "on_error",
             "aborted": "on_abort"}[plan]
-    status = _run(job.get(hook), outcomes)
+    status = _run(job_hook(job, hook), outcomes)
     return plan if status == "succeeded" else "failed"
 
 
@@ -324,11 +326,11 @@ def test_a_report_that_times_out_leaves_the_build_as_its_plan_ended(job: str, pl
 
 def test_pr_gates_posts_no_check_after_a_passing_plan() -> None:
     """The check posted from the plan stands: nothing in on_success touches it."""
-    names = [t["task"] for t in _walk(_job("pr-gates")["on_success"])]
+    names = [t["task"] for t in _walk(job_hook(_job("pr-gates"), "on_success"))]
     assert names == ["report-to-hub"]
 
 
 @pytest.mark.parametrize("hook", ["on_failure", "on_error"])
 def test_pr_gates_still_posts_its_check_before_the_report(hook: str) -> None:
-    names = [t["task"] for t in _walk(_job("pr-gates")[hook])]
+    names = [t["task"] for t in _walk(job_hook(_job("pr-gates"), hook))]
     assert names[0] == "report-check-run" and "report-to-hub" in names, names
