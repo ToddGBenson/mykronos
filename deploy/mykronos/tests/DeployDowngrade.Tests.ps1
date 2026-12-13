@@ -18,7 +18,10 @@
 #   - [TheHub #62920] a run with -Force goes past the ratchet, takes the deploy
 #     lock (a TestDrive directory via MYKRONOS_DEPLOY_LOCK_DIR, never the
 #     host's) and meets the second check; one that passes it stops at the
-#     stub's failed `docker pull` (`pull_failed`), so nothing is ever pulled.
+#     stub's failed `docker pull` (`pull_failed`), so nothing is ever pulled;
+#   - [TheHub #62970] before that pull it reads the publish record: the tree's
+#     ConcourseRead.ps1 is PublishedConcourse.ps1, where every commit was
+#     published, never the real reader.
 # Run from the repository root:
 #   pwsh -NoProfile -c "Invoke-Pester deploy/mykronos/tests/DeployDowngrade.Tests.ps1"
 
@@ -62,6 +65,9 @@ BeforeAll {
     # lock, so the lock helper travels with the script. The lock directory is
     # always a TestDrive one (MYKRONOS_DEPLOY_LOCK_DIR), never the host's.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\DeployLock.ps1') -Destination (Join-Path $deployDir 'DeployLock.ps1')
+    # [TheHub #62970] The publish record the pull is bound to, from a stand-in.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\DeployVerdict.ps1') -Destination (Join-Path $deployDir 'DeployVerdict.ps1')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PublishedConcourse.ps1') -Destination (Join-Path $deployDir 'ConcourseRead.ps1')
     $script:LockDir = Join-Path $script:Base 'deploy.lock'
     $script:Deploy = Join-Path $deployDir 'deploy.ps1'
     $script:Ledger = Join-Path $deployDir 'deploy-risk-log.jsonl'
@@ -156,9 +162,11 @@ Describe 'deploy.ps1 refuses a downgrade unless -AllowDowngrade (TheHub #62904)'
         $line[0].tag | Should -Be $script:C[0]
         $line[0].deployed | Should -Be $script:C[2]
     }
-    It 'refuses a short -Tag of an ancestor too' {
+    It 'refuses a short -Tag before the check, as usage: a forward deploy names the full sha (TheHub #62970)' {
         $r = Invoke-Deploy -Running $script:C[2] -DeployArgs @('-Tag', $script:C[1].Substring(0, 12), '-GateWaitMinutes', '0')
-        $r.Kind | Should -Be 'downgrade_refused'
+        $r.Kind | Should -Be 'usage'
+        $r.Text | Should -Match '40-character'
+        @($r.DockerCalls | Where-Object { $_ -match '^(pull|tag) ' }).Count | Should -Be 0
     }
     It 'refuses with -Fast as well, before the stored verdict is read' {
         $r = Invoke-Deploy -Running $script:C[2] -DeployArgs @('-Tag', $script:C[0], '-Fast')

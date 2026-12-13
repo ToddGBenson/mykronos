@@ -91,9 +91,9 @@
     set by the scheduled task.
 
 .PARAMETER NoFast
-    TheHub #62424's way back: run deploy.ps1 without -Fast (a tag pull, the
-    ratchet with its wait, the three-minute health wait and no watch). A
-    switch-back inside deploy.ps1 -Fast leaves the old stack healthy, which
+    TheHub #62424's way back: run deploy.ps1 without -Fast (a pull by the
+    publish job's digest, the ratchet with its wait, the three-minute health
+    wait and no watch). A switch-back inside deploy.ps1 -Fast leaves the old stack healthy, which
     this watcher reads as `failed` with nothing more to roll back. If the
     switch-back itself fails, the stack is not healthy on either sha and the
     -Restore rollback below runs, and what it does depends on where the

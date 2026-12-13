@@ -517,3 +517,92 @@ Describe 'Get-DeployVerdict: the reads, and what it does when it cannot read' {
         $text | Should -Match 'UseProxy = \$false'
     }
 }
+
+Describe 'Get-PublishedDigest: the publish record a deploy without -Fast pulls (TheHub #62970)' {
+
+    BeforeEach {
+        $script:W = Get-World
+        $script:Reads = New-Object System.Collections.Generic.List[string]
+        Mock Read-ConcourseJson {
+            param($Path)
+            $script:Reads.Add($Path)
+            if ($Path -like '*/versions?filter=ref:*') { return @([pscustomobject]@{ id = 7; version = @{ ref = $script:Sha } }) }
+            if ($Path -like '*/versions/7/input_to') { return @($script:W.Builds) }
+            if ($Path -match '/builds/(\d+)/plan$') { return $script:W.Plans[[int]$Matches[1]] }
+            throw "unexpected $Path"
+        }
+        Mock Read-ConcourseEvents {
+            param($Path)
+            $script:Reads.Add($Path)
+            if ($Path -match '/builds/(\d+)/events$') { return $script:W.Events[[int]$Matches[1]] }
+        }
+    }
+
+    It 'is clean with the digests the kaniko steps printed, and reads no verdict' {
+        $v = Get-PublishedDigest -Sha $script:Sha
+        $v.State | Should -Be 'clean'
+        $v.Kind | Should -Be 'published'
+        $v.Backend | Should -Be $script:Back
+        $v.Frontend | Should -Be $script:Front
+        $v.Build | Should -Be 'publish-backend #10 and publish-frontend #11'
+        @($script:Reads | Where-Object { $_ -match '/builds/(20|30)/' }) | Should -BeNullOrEmpty
+    }
+    It 'needs no promote and no judgement: a record is what CI pushed, not that it passed' {
+        $script:W.Builds = @($script:W.Builds | Where-Object { $_.job_name -like 'publish-*' })
+        (Get-PublishedDigest -Sha $script:Sha).State | Should -Be 'clean'
+    }
+    It 'is pending while a publish build for the commit is running again' {
+        $script:W.Builds += (Get-FakeBuild -Id 12 -Job 'publish-backend' -Status 'started')
+        $v = Get-PublishedDigest -Sha $script:Sha
+        $v.State | Should -Be 'pending'
+        $v.Kind | Should -Be 'running'
+        $v.Backend | Should -BeNullOrEmpty
+    }
+    It 'is not-built-by-ci with no succeeded publish build' {
+        $script:W.Builds = @($script:W.Builds | Where-Object { $_.job_name -ne 'publish-frontend' })
+        $v = Get-PublishedDigest -Sha $script:Sha
+        $v.State | Should -Be 'unjudged'
+        $v.Kind | Should -Be 'not-built-by-ci'
+        $v.Detail | Should -Match 'publish-frontend'
+    }
+    It 'is not-built-by-ci when the kaniko step printed two pushed lines' {
+        $script:W.Events[10] = (Get-FakeEventStream @(, @('pb-kaniko', ("pushed 192.0.2.14:5000/mykronos-backend:$($script:Sha) at $($script:Back)`n" +
+                        "pushed 192.0.2.14:5000/mykronos-backend:$($script:Sha) at $($script:Hand)`n"))))
+        (Get-PublishedDigest -Sha $script:Sha).Kind | Should -Be 'not-built-by-ci'
+    }
+    It 'reads the newest succeeded build: a re-run that pushed again is what it names' {
+        $script:W.Builds += (Get-FakeBuild -Id 13 -Job 'publish-backend')
+        $script:W.Plans[13] = (Get-FakePlan @('resolve-sha', 'kaniko') 'pb2')
+        $script:W.Events[13] = (Get-FakeEventStream @(, @('pb2-kaniko', "pushed 192.0.2.14:5000/mykronos-backend:$($script:Sha) at $($script:Hand)`n")))
+        $v = Get-PublishedDigest -Sha $script:Sha
+        $v.State | Should -Be 'clean'
+        $v.Backend | Should -Be $script:Hand
+    }
+    It 'never takes a line another step printed' {
+        $script:W.Events[10] = (Get-FakeEventStream @(, @('pb-resolve-sha', "pushed 192.0.2.14:5000/mykronos-backend:$($script:Sha) at $($script:Back)`n")))
+        (Get-PublishedDigest -Sha $script:Sha).Kind | Should -Be 'not-built-by-ci'
+    }
+    It 'is unasked/unreadable when Concourse does not answer' {
+        Mock Read-ConcourseJson { throw 'No connection could be made' }
+        $v = Get-PublishedDigest -Sha $script:Sha
+        $v.State | Should -Be 'unasked'
+        $v.Kind | Should -Be 'unreadable'
+    }
+    It 'is unjudged/missing when no source version carries the sha' {
+        Mock Read-ConcourseJson { param($Path) if ($Path -like '*filter=ref:*') { return @() } ; throw 'no' }
+        $v = Get-PublishedDigest -Sha $script:Sha
+        $v.State | Should -Be 'unjudged'
+        $v.Kind | Should -Be 'missing'
+    }
+    It 'refuses anything but a full lower-case sha before asking' {
+        foreach ($bad in @('fcdfff1', $script:Sha.ToUpperInvariant(), "$($script:Sha)&x=1", '')) {
+            (Get-PublishedDigest -Sha $bad).State | Should -Be 'unasked'
+        }
+        Should -Invoke Read-ConcourseJson -Times 0
+    }
+    It 'takes no address and no pipeline from its caller' {
+        $names = @((Get-Command Get-PublishedDigest -ErrorAction Stop).Parameters.Keys)
+        $names | Should -Contain 'Sha'
+        foreach ($n in @('ConcourseUrl', 'BaseUrl', 'Pipeline', 'Registry')) { $names | Should -Not -Contain $n }
+    }
+}

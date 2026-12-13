@@ -176,6 +176,7 @@ def deploy(
     frontend_stays_new: bool = False, registry: str | None = "localhost:5000",
     running_image: str = NEW_BACK_ID, image_unreadable_after_swap: bool = False,
     pulled_id_unreadable: bool = False, superseded_at: int = 0, tag_throws: bool = False,
+    tag_moved: bool = False, ledger_lines: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -192,6 +193,10 @@ def deploy(
     `pulled_id_unreadable` makes the pulled images' ids unreadable.
     `superseded_at` puts another sha in the backend at the watch's Nth sample.
     `tag_throws` makes the first re-tag throw: an error outside the swap.
+    `tag_moved` [TheHub #62970]: the registry's `mykronos-backend:<sha>` was
+    pushed again after publish, so a pull BY TAG gets an image stamped OTHER;
+    by digest, BACK is still SHA. `ledger_lines` are written to the ledger
+    before the run (a restore needs the deploy it rolls back).
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
@@ -208,6 +213,11 @@ def deploy(
         encoding="utf-8",
     )
     (tree / "backend" / ".env").write_text("MYKRONOS_VIEWER_TOKEN=t\n", encoding="utf-8")
+    ledger_file = mk / "deploy-risk-log.jsonl"
+    ledger_file.unlink(missing_ok=True)
+    if ledger_lines:
+        ledger_file.write_text(
+            "".join(json.dumps(e) + "\n" for e in ledger_lines), encoding="utf-8")
     answers_path = tmp_path / "answers.json"
     answers_path.write_text(json.dumps(answers or [ALLOW]), encoding="utf-8")
     access_path = tmp_path / "access.json"
@@ -285,8 +295,16 @@ function docker {{
   }}
   if ({ps_bool[tag_throws]} -and $a -like 'tag *') {{ throw 'simulated: docker tag failed' }}
   if ($a -like 'tag * mykronos-backend:latest') {{
-    if ($args[1] -like '*@sha256:*') {{ $global:Next = '{tag}' }}
+    # TheHub #62970: `:latest` then runs what its source holds. A digest holds
+    # what was pushed at it; a tag, whatever was pushed under it LAST.
+    if ($args[1] -like '*@{BACK}') {{ $global:Next = '{SHA}' }}
+    elseif ($args[1] -like '*@{HAND}') {{ $global:Next = '{OTHER}' }}
+    elseif ($args[1] -like '*@sha256:*') {{ $global:Next = '{tag}' }}
     elseif ($args[1] -eq '{PREV_BACK}') {{ $global:Next = '{RUNNING}' }}
+    elseif ($args[1] -like '*/mykronos-backend:*') {{
+      $byTag = "$($args[1])".Split(':')[-1]
+      $global:Next = $(if ({ps_bool[tag_moved]}) {{ '{OTHER}' }} else {{ $byTag }})
+    }}
     return
   }}
   if ($a -like 'compose *up -d*') {{
@@ -376,14 +394,21 @@ def moved(docker_calls: list[str]) -> list[str]:
     return [c for c in docker_calls if c.split(" ", 1)[0] in {"pull", "tag", "compose", "start"}]
 
 
-class TestTheWaitingPathIsUnchanged:
-    def test_without_fast_nothing_reads_concourse_and_pulls_by_tag(self, tmp_path: Path) -> None:
+class TestTheWaitingPathReadsThePublishRecord:
+    def test_without_fast_it_reads_the_publish_builds_not_the_verdict(self, tmp_path: Path) -> None:
+        """[TheHub #62970] It used to pull `:<sha>` by tag and read nothing.
+        Now it reads what publish-backend and publish-frontend recorded, and
+        pulls those digests; promote's verdict is still -Fast's alone."""
         r = deploy(tmp_path, world(), fast=False, start=False)
 
         assert r["code"] == 0, r["output"]
-        assert r["reads"] == []
-        assert f"pull localhost:5000/mykronos-backend:{SHA}" in r["docker"]
-        assert not any("@sha256:" in c for c in r["docker"])
+        assert "/api/v1/builds/10/events" in r["reads"]
+        assert "/api/v1/builds/11/events" in r["reads"]
+        assert not [x for x in r["reads"] if "/builds/30/" in x], "promote's verdict is not read"
+        assert [c for c in r["docker"] if c.startswith("pull ")] == [
+            f"pull localhost:5000/mykronos-backend@{BACK}",
+            f"pull localhost:5000/mykronos-frontend@{FRONT}",
+        ]
 
 
 class TestAMissingOrOtherVerdictChangesNothing:

@@ -1,7 +1,9 @@
 <#
 .SYNOPSIS
     The stored deploy verdict for a MyKronos commit (TheHub #62424, FD-4 of
-    epic 61328). Dot-sourced by deploy.ps1 -Fast.
+    epic 61328). Dot-sourced by deploy.ps1 -Fast. Also the publish record
+    (Get-PublishedDigest, TheHub #62970): the digests the publish jobs
+    printed, which deploy.ps1 pulls when it does not deploy on the verdict.
 
 .DESCRIPTION
     WHERE IT IS COMPUTED. Concourse pipeline mykronos. publish-backend and
@@ -149,6 +151,62 @@ function Get-DeployVerdictField {
     return $null
 }
 
+function Get-PublishJobDigest {
+    <#
+        PURE. [TheHub #62970] What CI pushed for -Sha as mykronos-<image>,
+        from one publish job's own record: the NEWEST succeeded -Job build
+        that took the commit printed, exactly once, from its kaniko step,
+          pushed <registry>/mykronos-<image>:<sha> at sha256:<64 hex>
+        Returns State, Kind, Detail, Digest and Label (the build). clean only
+        with a digest; a -Job build still running for the commit is pending
+        (its push would replace the image); anything else is not-built-by-ci.
+        One definition for both readers: the stored verdict compares its
+        digests with these, and deploy.ps1 without -Fast pulls these.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Sha,
+        [Parameter(Mandatory = $true)][string]$Job,
+        [object[]]$Builds = @(),
+        [Parameter(Mandatory = $true)][scriptblock]$PlanOf,
+        [Parameter(Mandatory = $true)][scriptblock]$EventsOf
+    )
+    $short = $Sha.Substring(0, [Math]::Min(12, $Sha.Length))
+    $image = $Job -replace '^publish-', ''
+    $byId = @{ Expression = { [long]$_.id } }
+    $runs = @(@($Builds | Where-Object { $null -ne $_ -and [string]$_.job_name -ceq $Job }) |
+        Sort-Object -Property $byId -Descending)
+    $busy = @($runs | Where-Object { [string]$_.status -in @('started', 'pending') })
+    if ($busy.Count -gt 0) {
+        return [pscustomobject]@{ State = 'pending'; Kind = 'running'; Digest = $null; Label = "$Job #$($busy[0].name)"
+            Detail = "$Job #$($busy[0].name) is running for $short again; its push would replace the image it published" }
+    }
+    $done = @($runs | Where-Object { [string]$_.status -ceq 'succeeded' })
+    if ($done.Count -eq 0) {
+        return [pscustomobject]@{ State = 'unjudged'; Kind = 'not-built-by-ci'; Digest = $null; Label = $Job
+            Detail = "no succeeded $Job build for $short printed the digest it pushed" }
+    }
+    $pb = $done[0]
+    $pl = "$Job #$($pb.name)"
+    $pushOrigins = @(Get-ConcourseStepId -Plan (& $PlanOf $pb) -Name $script:DeployVerdictPushStep)
+    $pushLog = $null
+    if ($pushOrigins.Count -gt 0) {
+        $pushLog = Get-ConcourseStepLog -Events ([string](& $EventsOf $pb)) -Origins $pushOrigins
+    }
+    if ($null -eq $pushLog) {
+        return [pscustomobject]@{ State = 'unjudged'; Kind = 'not-built-by-ci'; Digest = $null; Label = $pl
+            Detail = "$pl has no kaniko log to say what it pushed" }
+    }
+    $pattern = '(?m)^pushed \S+/mykronos-' + [regex]::Escape($image) + ':' + [regex]::Escape($Sha) + ' at (sha256:[0-9a-f]{64})$'
+    $lines = [regex]::Matches($pushLog, $pattern)
+    if ($lines.Count -ne 1) {
+        return [pscustomobject]@{ State = 'unjudged'; Kind = 'not-built-by-ci'; Digest = $null; Label = $pl
+            Detail = ("$pl's kaniko step printed $($lines.Count) pushed lines for mykronos-${image}:${short}; exactly one " +
+                "says what CI pushed (a build from before TheHub #62424 prints none)") }
+    }
+    return [pscustomobject]@{ State = 'clean'; Kind = 'published'; Digest = $lines[0].Groups[1].Value; Label = $pl
+        Detail = "$pl pushed mykronos-${image}:$short at $($lines[0].Groups[1].Value)" }
+}
+
 function Get-DeployVerdictClassification {
     <#
         PURE. Classifies what Concourse holds about -Sha. -Builds are the
@@ -285,40 +343,15 @@ function Get-DeployVerdictClassification {
     foreach ($job in ($script:DeployVerdictPublishJobs -split ',')) {
         $image = $job -replace '^publish-', ''
         $want = $digests[$image]
-        $runs = @($all | Where-Object { [string]$_.job_name -ceq $job } | Sort-Object -Property $byId -Descending)
-        $busy = @($runs | Where-Object { [string]$_.status -in @('started', 'pending') })
-        if ($busy.Count -gt 0) {
-            return (New-DeployVerdictResult -State 'pending' -Kind 'running' -Detail ("$job #$($busy[0].name) is running for $short " +
-                "again; its push would replace the image the verdict names") -Build $label)
+        $pub = Get-PublishJobDigest -Sha $Sha -Job $job -Builds $all -PlanOf $PlanOf -EventsOf $EventsOf
+        if ($pub.State -cne 'clean') {
+            return (New-DeployVerdictResult -State $pub.State -Kind $pub.Kind -Detail $pub.Detail -Build $label)
         }
-        $done = @($runs | Where-Object { [string]$_.status -ceq 'succeeded' })
-        if ($done.Count -eq 0) {
-            return (New-DeployVerdictResult -State 'unjudged' -Kind 'not-built-by-ci' -Detail ("no succeeded $job build for $short " +
-                "printed the digest it pushed") -Build $label)
+        if ($pub.Digest -cne $want) {
+            return (New-DeployVerdictResult -State 'unjudged' -Kind 'not-built-by-ci' -Detail ("$($pub.Label) pushed mykronos-$image at " +
+                "$($pub.Digest), and the verdict names $want; an image CI did not push is never deployed") -Build $label)
         }
-        $pb = $done[0]
-        $pl = "$job #$($pb.name)"
-        $pushOrigins = @(Get-ConcourseStepId -Plan (& $PlanOf $pb) -Name $script:DeployVerdictPushStep)
-        $pushLog = $null
-        if ($pushOrigins.Count -gt 0) {
-            $pushLog = Get-ConcourseStepLog -Events ([string](& $EventsOf $pb)) -Origins $pushOrigins
-        }
-        if ($null -eq $pushLog) {
-            return (New-DeployVerdictResult -State 'unjudged' -Kind 'not-built-by-ci' -Detail "$pl has no kaniko log to say what it pushed" -Build $label)
-        }
-        $pattern = '(?m)^pushed \S+/mykronos-' + $image + ':' + $Sha + ' at (sha256:[0-9a-f]{64})$'
-        $lines = [regex]::Matches($pushLog, $pattern)
-        if ($lines.Count -ne 1) {
-            return (New-DeployVerdictResult -State 'unjudged' -Kind 'not-built-by-ci' -Detail ("$pl's kaniko step printed " +
-                "$($lines.Count) pushed lines for mykronos-${image}:${short}; exactly one says what CI " +
-                "pushed (a build from before TheHub #62424 prints none)") -Build $label)
-        }
-        $got = $lines[0].Groups[1].Value
-        if ($got -cne $want) {
-            return (New-DeployVerdictResult -State 'unjudged' -Kind 'not-built-by-ci' -Detail ("$pl pushed mykronos-$image at $got, " +
-                "and the verdict names $want; an image CI did not push is never deployed") -Build $label)
-        }
-        $pushedBy += $pl
+        $pushedBy += $pub.Label
     }
     return (New-DeployVerdictResult -State 'clean' -Kind 'green' -Detail ("$label (deploy-verdict) for ${short}: backend " +
         "$($digests.backend), frontend $($digests.frontend); pushed by $($pushedBy -join ' and ')") `
@@ -336,26 +369,90 @@ function Get-DeployVerdict {
     }
     $short = $Sha.Substring(0, 12)
     try {
-        $base = "/api/v1/teams/main/pipelines/$($script:DeployVerdictPipeline)/resources/source/versions"
-        $versions = @(Read-ConcourseJson -Path ($base + '?filter=ref:' + $Sha) | Where-Object {
-                $null -ne $_ -and $null -ne $_.version -and [string]$_.version.ref -ceq $Sha })
-        if ($versions.Count -eq 0) {
+        $read = Read-CommitBuild -Sha $Sha
+        if ($null -eq $read) {
             return (New-DeployVerdictResult -State 'unjudged' -Kind 'missing' -Detail ("Concourse has no source version for $short in " +
                 "pipeline $($script:DeployVerdictPipeline) (not on main yet, or a [skip ci] commit)"))
         }
-        $builds = @()
-        $seen = @{}
-        foreach ($v in $versions) {
-            foreach ($b in @(Read-ConcourseJson -Path "$base/$([long]$v.id)/input_to")) {
-                if ($null -eq $b -or $seen.ContainsKey([string]$b.id)) { continue }
-                $seen[[string]$b.id] = $true
-                $builds += $b
-            }
+        $planOf = { param($b) Read-ConcourseJson -Path "/api/v1/builds/$([long]$b.id)/plan" }
+        $eventsOf = { param($b) Read-ConcourseEvents -Path "/api/v1/builds/$([long]$b.id)/events" }
+        return (Get-DeployVerdictClassification -Sha $Sha -Builds $read.Builds -PlanOf $planOf -EventsOf $eventsOf `
+                -NowEpoch $NowEpoch -MaxAgeSeconds $script:DeployVerdictMaxAgeSeconds)
+    } catch {
+        return (New-DeployVerdictResult -State 'unasked' -Kind 'unreadable' -Detail ("Concourse at $($script:ConcourseReadBase) could not " +
+            "be read for ${short}: $($_.Exception.Message)"))
+    }
+}
+
+function Read-CommitBuild {
+    <#
+        Every build of pipeline mykronos that took -Sha's source version, as
+        .Builds, or $null when Concourse has no source version for it.
+        Throws when Concourse cannot be read; the callers turn that into
+        unasked.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Sha)
+    $base = "/api/v1/teams/main/pipelines/$($script:DeployVerdictPipeline)/resources/source/versions"
+    $versions = @(Read-ConcourseJson -Path ($base + '?filter=ref:' + $Sha) | Where-Object {
+            $null -ne $_ -and $null -ne $_.version -and [string]$_.version.ref -ceq $Sha })
+    if ($versions.Count -eq 0) { return $null }
+    $builds = @()
+    $seen = @{}
+    foreach ($v in $versions) {
+        foreach ($b in @(Read-ConcourseJson -Path "$base/$([long]$v.id)/input_to")) {
+            if ($null -eq $b -or $seen.ContainsKey([string]$b.id)) { continue }
+            $seen[[string]$b.id] = $true
+            $builds += $b
+        }
+    }
+    return [pscustomobject]@{ Builds = $builds }
+}
+
+function Get-PublishedDigest {
+    <#
+        [TheHub #62970] The digests CI's own publish jobs recorded for -Sha:
+        what deploy.ps1 pulls when it does not deploy on the stored verdict
+        (a forward deploy without -Fast, and -Restore). Never throws. clean
+        carries Backend and Frontend; pending, unjudged and unasked carry a
+        Detail, and the caller pulls on clean alone.
+
+        Why: a tag names whatever was pushed under it LAST, and the registry
+        takes anonymous pushes, so `docker pull <registry>/<image>:<sha>`
+        deploys what anyone chose. The digest a publish job's kaniko step
+        printed is what CI built from the commit; a tag moved after that
+        cannot change it.
+
+        Not the verdict: this names the bytes CI built for the commit, not
+        that oracle-gate passed them. The risk gate and the ratchet judge
+        the commit, as before; this pins which image they judged.
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$Sha)
+    if ("$Sha" -cnotmatch '^[0-9a-f]{40}$') {
+        return (New-DeployVerdictResult -State 'unasked' -Kind 'unreadable' -Detail ("'$Sha' is not a full lower-case commit sha; a " +
+            "publish record names one commit"))
+    }
+    $short = $Sha.Substring(0, 12)
+    try {
+        $read = Read-CommitBuild -Sha $Sha
+        if ($null -eq $read) {
+            return (New-DeployVerdictResult -State 'unjudged' -Kind 'missing' -Detail ("Concourse has no source version for $short in " +
+                "pipeline $($script:DeployVerdictPipeline) (not on main yet, or a [skip ci] commit), so no publish job recorded a digest"))
         }
         $planOf = { param($b) Read-ConcourseJson -Path "/api/v1/builds/$([long]$b.id)/plan" }
         $eventsOf = { param($b) Read-ConcourseEvents -Path "/api/v1/builds/$([long]$b.id)/events" }
-        return (Get-DeployVerdictClassification -Sha $Sha -Builds $builds -PlanOf $planOf -EventsOf $eventsOf `
-                -NowEpoch $NowEpoch -MaxAgeSeconds $script:DeployVerdictMaxAgeSeconds)
+        $digests = @{}
+        $by = @()
+        foreach ($job in ($script:DeployVerdictPublishJobs -split ',')) {
+            $pub = Get-PublishJobDigest -Sha $Sha -Job $job -Builds $read.Builds -PlanOf $planOf -EventsOf $eventsOf
+            if ($pub.State -cne 'clean') {
+                return (New-DeployVerdictResult -State $pub.State -Kind $pub.Kind -Detail $pub.Detail -Build $pub.Label)
+            }
+            $digests[($job -replace '^publish-', '')] = $pub.Digest
+            $by += $pub.Label
+        }
+        return (New-DeployVerdictResult -State 'clean' -Kind 'published' -Detail ("$($by -join ' and ') pushed $short as backend " +
+            "$($digests.backend), frontend $($digests.frontend)") -Backend $digests.backend -Frontend $digests.frontend `
+                -Build ($by -join ' and '))
     } catch {
         return (New-DeployVerdictResult -State 'unasked' -Kind 'unreadable' -Detail ("Concourse at $($script:ConcourseReadBase) could not " +
             "be read for ${short}: $($_.Exception.Message)"))

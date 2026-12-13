@@ -642,10 +642,43 @@ one of these kinds:
 
 | Kind | Ledger lines | What happened |
 |---|---|---|
-| restore | `event=restore` (no `kind`) | the backend still ran the failed sha: the previous sha was pulled by tag and brought up in full |
+| restore | `event=restore` (no `kind`) | the backend still ran the failed sha: the previous sha was pulled by the digest the publish job recorded for it (not by tag; the digests are in the line) and brought up in full |
 | `restore_resume` | `event=restore, kind=restore_resume` before, `event=resumed, kind=restore_resume` (`ok`, `result`) after | the backend already ran the previous sha: only the containers on that sha that were not running were started (or an absent one recreated); nothing was pulled |
 | `restore_refused` | `event=refused, kind=restore_refused` (`resume: true` when it refused a resume) | nothing moved: another sha, a ledger that does not verify, or a container that a resume may not touch |
 | `restore_unrecorded` | none (it could not write one) | nothing moved: the restore could not be recorded |
+| `digest_unverified` | `event=refused, kind=digest_unverified` | nothing moved: a full restore found no published digest for the sha (see below) |
+
+**A full restore pulls by digest, not by tag (TheHub #62970).** The LAN
+registry takes anonymous pushes, so a tag names whatever was pushed under it
+last. `-Restore` (and a deploy without `-Fast`) therefore reads the digests
+that `publish-backend` and `publish-frontend` printed for the full sha (the
+`pushed ... at sha256:...` line), from Concourse on `127.0.0.1:8080`, and pulls
+`<registry>/<image>@<digest>`. A resume pulls nothing and needs no Concourse.
+
+`digest_unverified` means the script could not name the published image for
+that sha, so it moved nothing. The causes are: no `pushed` line for the sha (a
+publish build older than TheHub #62424, or a sha that never published), a
+publish build for it still running, no source version for the sha, or a
+Concourse that cannot be read. What to do:
+
+1. Read the `refused` line's message (and the rollback log): it names which of
+   those it was.
+2. A publish build still running: wait for it to finish, then run the same
+   `deploy.ps1 -Restore` again.
+3. Concourse unreadable: make it readable on loopback (it must be up and
+   answering on `127.0.0.1:8080`), then run the same command again.
+4. `-Force` does not bypass it: `-Restore` refuses `-Force` outright, and a
+   forward `-Force` overrides the ratchet's judgement of a commit, not which
+   bytes ship as that commit.
+
+**Known gap: with Concourse unreadable there is currently no scripted way
+back.** A full `-Restore`, a hand `-Tag <previous sha> -AllowDowngrade` and
+`-Force` all refuse as `digest_unverified`. Before TheHub #62970 the path
+without `-Fast` pulled by tag and was the way back from `-Fast`'s own
+dependency on Concourse; it no longer is. A switch-back by image id (inside a
+`-Fast` deploy) and a resume need neither Concourse nor the registry. Story
+63292 tracks an explicit `-Digest` escape hatch. Until it lands, make
+Concourse readable first; there is no scripted procedure to follow without it.
 
 ### Switch-back left a container unstarted
 
@@ -725,7 +758,7 @@ together; the memo then
 records `result: not_attempted`, `attempted: false` and `reason: <kind>`
 (`risk_refused`, `risk_not_judged`, `lock_held`, `pull_failed`,
 `override_unrecorded`, `env_missing`, `usage`, `downgrade_refused`,
-`downgrade_unverified`), the Hub run summary carries
+`downgrade_unverified`, `digest_unverified`), the Hub run summary carries
 `attempted` and `reason`, the decision ignores that entry, and the next tick
 that passes every rule tries the same head again. No hand edit is needed.
 Anything else is an attempt: once `deploy.ps1` is past those checks, a
@@ -778,6 +811,10 @@ one waited for the gate is the one it switches back to.
 
 Before it deploys, the watcher checks that both images of the running sha
 are still on this host and in the registry (`rollback_unavailable` if not).
+That check looks for the images by tag; it does not ask whether `-Restore` can
+name a published digest for the running sha, so a `rollback_available` answer
+does not promise a restore will pass (it may still refuse as
+`digest_unverified`).
 `deploy.ps1` has no option to protect a sha from registry retention, so do not
 run `deploy\concourse\Invoke-RegistryRetention.ps1 -Apply` while a deploy is
 running, and always pass it `-KeepShas` with the running sha.

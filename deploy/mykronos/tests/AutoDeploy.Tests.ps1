@@ -297,8 +297,15 @@ Describe 'a pre-move refusal is not an attempt; a post-move failure is (61644)' 
         $up | Should -BeGreaterThan 0
         $last = $script:DeployPs1.LastIndexOf('Stop-BeforeMove -Kind')
         $last | Should -BeLessThan $up
+        # [TheHub #62970] Both paths pull by digest and retag from it: the -Fast
+        # block first, then the one without -Fast. In each, the pull's refusal
+        # comes before the first retag.
+        $retag = 'docker tag $ref "$name`:latest"'
         $script:DeployPs1.IndexOf('Stop-BeforeMove -Kind "pull_failed"') |
-            Should -BeLessThan $script:DeployPs1.IndexOf('docker tag "$Registry/$name`:$Tag"')
+            Should -BeLessThan $script:DeployPs1.IndexOf($retag)
+        $script:DeployPs1.LastIndexOf('Stop-BeforeMove -Kind "pull_failed"') |
+            Should -BeLessThan $script:DeployPs1.LastIndexOf($retag)
+        $script:DeployPs1.IndexOf($retag) | Should -BeLessThan $script:DeployPs1.LastIndexOf('Stop-BeforeMove -Kind "pull_failed"')
         # The risk gate refusals go through the marker, not a bare throw.
         $script:DeployPs1 | Should -Not -Match 'Out-Null\s+throw \(\$lines'
     }
