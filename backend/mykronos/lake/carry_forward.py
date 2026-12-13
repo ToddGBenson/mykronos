@@ -828,6 +828,83 @@ def inherit_decisions(
     return stranded
 
 
+_ALIASED = (
+    "{} live findings are one alias group of one package "
+    "-- refusing to choose which decision applies"
+)
+
+
+def resolve_alias_predecessors(
+    catalog: Catalog,
+    candidates: dict[str, list[str]],
+    reported: set[str],
+) -> tuple[dict[str, tuple[str, str]], list[Stranded]]:
+    """Which one live finding each incoming dependency finding was, before its
+    scanner led its alias group with another id (TheHub #63215).
+
+    `candidates` maps a submitted `finding_id` to the ids it has under the
+    other members of its alias group (`fingerprint.alias_predecessor_ids`).
+    A candidate counts only if the lake holds it in a status worth carrying
+    (`CARRIED_STATUSES`) and this upload does not report it: one still
+    reported has gone nowhere. An incoming id the lake already holds is
+    skipped too -- compaction keeps its stored values, so nothing would move.
+
+    Exactly one live candidate is the same finding, re-keyed. More than one
+    is two findings the group now joins, and which decision applies is a
+    person's question: nothing is inherited, and each dispositioned one is
+    returned as stranded rather than guessed at. Returns incoming id ->
+    (predecessor id, the predecessor's status) for `inherit_decisions`,
+    which also refuses one predecessor claimed twice.
+    """
+    wanted_new = sorted(candidates)
+    wanted_old = sorted({old for olds in candidates.values() for old in olds} - reported)
+    if not wanted_new or not wanted_old or not catalog.all_files("findings"):
+        return {}, []
+    held = {
+        str(row[0])
+        for row in catalog.query(
+            "SELECT DISTINCT finding_id FROM findings "
+            f"WHERE finding_id IN ({', '.join('?' for _ in wanted_new)})",
+            wanted_new,
+        )
+    }
+    live = {
+        str(row[0]): row
+        for row in catalog.query(
+            "SELECT finding_id, status, asset_id, capability, rule_id, "
+            "       coalesce(file_path, '') "
+            f"FROM findings WHERE finding_id IN ({', '.join('?' for _ in wanted_old)}) "
+            f"  AND status IN ({', '.join('?' for _ in CARRIED_STATUSES)})",
+            [*wanted_old, *CARRIED_STATUSES],
+        )
+    }
+    resolved: dict[str, tuple[str, str]] = {}
+    stranded: list[Stranded] = []
+    for new_id in wanted_new:
+        if new_id in held:
+            continue
+        found = [old for old in candidates[new_id] if old in live]
+        if len(found) == 1:
+            resolved[new_id] = (found[0], str(live[found[0]][1]))
+        elif found:
+            stranded.extend(
+                Stranded(
+                    finding_id=old,
+                    asset_id=str(live[old][2]),
+                    capability=str(live[old][3]),
+                    rule_id=str(live[old][4]),
+                    file_path=str(live[old][5]),
+                    status=str(live[old][1]),
+                    reason=_ALIASED.format(len(found)),
+                )
+                for old in sorted(found)
+                if live[old][1] in HUMAN_DISPOSITIONS
+            )
+    for item in stranded:
+        logger.warning("Decision stranded: %s", item.describe())
+    return resolved, stranded
+
+
 #: The audit action an ingest-time carry records (TheHub #61129).
 INHERITED_ACTION = "finding.disposition_inherited"
 

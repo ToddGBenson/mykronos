@@ -33,6 +33,7 @@ from typing import Any, Literal
 from mykronos import atlas_baseline, atlas_constraints, atlas_source, cvss_vectors
 from mykronos.adapters.base import AdapterResult, ScanContext, warn_if_identity_degrades
 from mykronos.adapters.sarif import sarif_to_findings
+from mykronos.fingerprint import IDENTITY_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -282,6 +283,45 @@ def _fixed_versions(raw_output: bytes) -> dict[tuple[str, str], str]:
     return table
 
 
+def _alias_groups(raw_output: bytes) -> dict[str, list[str]]:
+    """Rule id -> every id of the alias group the rule stands for, sorted.
+
+    osv-scanner 2.x names a rule after one member of an alias group and puts
+    the group in the rule's `deprecatedIds` (2.2.3 includes the leading id
+    there too; it is added either way). Which member leads is the scanner's
+    choice, and 2.7 changed it (TheHub #63215).
+    """
+    groups: dict[str, list[str]] = {}
+    for rule in _rules(raw_output):
+        rule_id = str(rule.get("id") or "").strip()
+        if not rule_id:
+            continue
+        members = {rule_id}
+        deprecated = rule.get("deprecatedIds")
+        if isinstance(deprecated, list):
+            members |= {str(a).strip() for a in deprecated if str(a).strip()}
+        groups[rule_id] = sorted(members)
+    return groups
+
+
+def _record_aliases(findings: list[Any], raw_output: bytes) -> None:
+    """Write each dependency finding's alias group into its identity marker.
+
+    Only where the group has another member: a lone id has nothing to be
+    re-keyed from. Read by `fingerprint.alias_predecessor_ids` at ingestion.
+    The finding's own identity is unchanged.
+    """
+    groups = _alias_groups(raw_output)
+    for finding in findings:
+        group = groups.get(finding.rule_id)
+        if not finding.package_name or not group or len(group) < 2:
+            continue
+        raw = finding.raw_finding_json if isinstance(finding.raw_finding_json, dict) else {}
+        marker = raw.get(IDENTITY_KEY)
+        raw[IDENTITY_KEY] = {**(marker if isinstance(marker, dict) else {}), "aliases": group}
+        finding.raw_finding_json = raw
+
+
 def _rules(raw_output: bytes) -> list[dict[str, Any]]:
     try:
         document = json.loads(raw_output.decode("utf-8"))
@@ -393,6 +433,11 @@ def normalize(raw_output: bytes, context: ScanContext) -> AdapterResult:
             continue
         finding.package_name, finding.package_version = _split(match.group("spec"))
         enriched += 1
+
+    # TheHub #63215: the alias group each finding's rule stands for, so a
+    # change in which id osv-scanner leads it with links the new id to the
+    # old one instead of closing one finding and opening another.
+    _record_aliases(outcome.findings, raw_output)
 
     # Separate pass: every finding gets a basis, including the ones that
     # already carried a package name and skipped the enrichment above.
