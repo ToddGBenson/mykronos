@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import sys
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
@@ -159,6 +161,47 @@ from mykronos.threat_intel import refresh_job as refresh_threat_intel
 
 logger = logging.getLogger(__name__)
 
+#: One line as each scheduled job starts and one as it ends, with how long it
+#: took (TheHub #63280). The backend stopped answering /healthz for up to three
+#: minutes at a time and no line in the log could say which job was running.
+#: A stall now sits between a job's `started` and its `finished`.
+_job_log = logging.getLogger("mykronos.scheduler")
+
+
+class _ToStderr(logging.Handler):
+    """Writes to `sys.stderr` as it is at each record, not as it was when the
+    handler was made, so a replaced stream (a test's capture) is followed."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            sys.stderr.write(self.format(record) + "\n")
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - the logging module's own contract
+            self.handleError(record)
+
+
+def show_job_lines() -> None:
+    """Give the scheduler's lines a handler of their own, at INFO. Idempotent.
+
+    Without one they would be dropped. Uvicorn configures only its own
+    loggers, so this package's records reach a root logger that sits at
+    WARNING with no handler (measured on the running container for #409), and
+    every INFO line it writes is lost. That is a wider gap than this one; the
+    scheduler's lines are given a way out because the stall they diagnose is
+    only ever seen in the container log. UTC-stamped, so a line reads against
+    `docker logs -t` and the healthcheck's times without a conversion.
+    """
+    if not any(isinstance(h, _ToStderr) for h in _job_log.handlers):
+        handler = _ToStderr()
+        formatter = logging.Formatter(
+            "%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s: %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S",
+        )
+        formatter.converter = time.gmtime
+        handler.setFormatter(formatter)
+        _job_log.addHandler(handler)
+    _job_log.setLevel(logging.INFO)
+
 
 def _record_run(
     db: Any, name: str, interval: int, error: str | None, *, skipped: str = ""
@@ -250,15 +293,22 @@ async def _every(
     # ticks often and acts daily records the day (TheHub #60864).
     recorded = RECORDED_INTERVAL_SECONDS.get(name, interval)
     while True:
+        # Written before the job's first await (TheHub #63280): if the job
+        # then blocks the loop, this line is already in the log naming it.
+        _job_log.info("Scheduled job %r started", name)
+        started = time.monotonic()
+        outcome = "failed"
         try:
             await run()
         except asyncio.CancelledError:
+            outcome = "cancelled"
             raise
         except JobNotDue:
             # Not a run: nothing is recorded, so the row stays the last time
             # the job actually did its work.
-            pass
+            outcome = "not due"
         except JobSkipped as skip:
+            outcome = "skipped"
             reason = scrub(str(skip), max_length=2000) or "skipped"
             logger.warning("Scheduled job %r skipped: %s", name, reason)
             if db is not None:
@@ -268,8 +318,16 @@ async def _every(
             if db is not None:
                 _record_run(db, name, recorded, scrub(str(exc)) or exc.__class__.__name__)
         else:
+            outcome = "ok"
             if db is not None:
                 _record_run(db, name, recorded, None)
+        finally:
+            _job_log.info(
+                "Scheduled job %r finished (%s) after %.3fs",
+                name,
+                outcome,
+                time.monotonic() - started,
+            )
         await asyncio.sleep(interval)
 
 
@@ -414,6 +472,11 @@ def _build_github_factory(settings: Settings) -> GitHubClientFactory:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
+    # Where the scheduler runs, its start and end lines reach the container
+    # log (TheHub #63280). Before `logsafe.install()`, so its filter covers
+    # this handler too.
+    if settings.run_jobs_in_background:
+        show_job_lines()
     # Before anything else logs. Untrusted text is scrubbed at the call sites
     # that handle it, but only the ones somebody remembered; this covers the
     # rest, including uvicorn's own request logging (spec 12 §8).
@@ -618,6 +681,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await asyncio.to_thread(_sweep)
 
         async def _verify_fixes() -> None:
+            # Both put their lake reads, buffer writes and Concourse triggers
+            # in a thread; awaited here, they ran on the loop and blocked
+            # /healthz (TheHub #63280).
             await verify_merged_fixes(
                 app.state.db,
                 app.state.catalog,
@@ -633,9 +699,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
 
         async def _deployment_probe() -> None:
-            # Awaited rather than threaded: it is a handful of HTTP GETs with
-            # their own timeout, and the DB write at the end is four columns
-            # on a few rows.
+            # Awaited rather than threaded: its probes are async HTTP GETs with
+            # their own timeout. Its lake read and database reads and writes
+            # go to a thread inside it (TheHub #63280).
             # The perimeter tokens (D-157) per origin, and the App client for
             # the compare that turns a revision into "N commits behind" (#452).
             sweep = await run_probe_sweep(
