@@ -10,17 +10,21 @@
     §7 raises about a worker sitting inside the LAN. A registry is a one-way
     handoff, and that property is what survived the move to Actions unchanged.
 
-    Pulls from GHCR since spec 32 §4.1. It used to pull `localhost:5000` - a
-    registry with no TLS and no authentication, reachable only from this LAN
-    and therefore unreachable from a GitHub-hosted runner. GHCR is reachable
-    from both ends, and authenticates, which the LAN registry never did.
-
-    Two things that can go wrong here and did not before, both handled below:
-
-    A GHCR package is **private by default even in a public repository**.
-    Publishing from Actions does not make it public; that is a separate switch
-    in the package's settings. A private package needs `docker login ghcr.io`
-    on this host with a token carrying `read:packages`.
+    BY DIGEST, NEVER BY TAG (TheHub #62970). Every path pulls
+    `<registry>/<image>@sha256:...`, never `<registry>/<image>:<sha>`. The
+    LAN registry (localhost:5000, the default) takes anonymous pushes, so a
+    tag names whatever was pushed under it last: anyone who can reach the
+    registry could have chosen what a by-tag deploy shipped. -Fast pulls the
+    digests promote's verdict names (below); a deploy without -Fast, and
+    -Restore, pull the digests publish-backend and publish-frontend's kaniko
+    steps printed for the commit, read from Concourse (DeployVerdict.ps1,
+    Get-PublishedDigest). No record, a publish build still running, or a
+    Concourse that cannot be read refuses before anything moves
+    (`digest_unverified`); -Force does not pass it. The digests are in the
+    ledger's `deploying` (or `restore`) line. A tag moved after publish
+    changes nothing that deploys. GHCR (spec 32 section 4.1, the old default) is
+    not a source any more: its images are separate builds whose digests no
+    record names.
 
     THERE IS NO `:latest` ANY MORE (D-125). `delivery.yml` publishes `:${SHA}`
     on every push and that is the whole tagging model. The `promote` workflow
@@ -98,14 +102,16 @@
     #61703) run only after the watch held. Without -Fast nothing here
     changes: that is the way back.
 
-    SCOPE. D-125 retired the GHCR `:latest`, which is what this script pulls by
-    default. A SECOND promote exists in the Concourse `mykronos.yml` pipeline
-    and still retags `:latest` on the LAN registry (the hub host, port 5000). If you
-    pass `-Registry localhost:5000` you are on that path, and a `:latest` may
-    still exist there. `-Tag` is mandatory either way.
+    SCOPE. D-125 retired the GHCR `:latest`. A SECOND promote exists in the
+    Concourse `mykronos.yml` pipeline and still retags `:latest` on the LAN
+    registry (the hub host, port 5000); nothing here pulls a tag from it.
+    `-Tag` is mandatory either way.
 
 .PARAMETER Tag
-    REQUIRED. The commit sha to deploy - 7 to 40 hex characters, validated.
+    REQUIRED. The commit sha to deploy: the full 40 lowercase hex
+    characters (TheHub #62970: the publish record names one commit). Only
+    -Restore still takes a prefix of 7 or more, the sha its ledger line
+    recorded.
 
     Rollback after a failed deploy is -Restore with the previous sha: see
     .PARAMETER Restore. Any other deploy of a sha production already
@@ -199,7 +205,7 @@
     the gate, then watch 15 minutes and switch back on a breach (TheHub
     #62424; see THE FAST PATH above). Opt-in. Needs the full 40-character
     -Tag, and pulls from the LAN registry the pipeline pushes to
-    (localhost:5000 unless -Registry says otherwise); refuses with
+    (localhost:5000, the default for every path since TheHub #62970); refuses with
     -Restore, and refuses when the running
     containers' images cannot be read (`no_way_back`), so a first deploy on
     an empty host takes the path without -Fast. Watch-AutoDeploy.ps1 passes
@@ -217,10 +223,10 @@
 
 [CmdletBinding()]
 param(
-    # `ghcr.io/<owner>` - the owner segment is part of the path, so the
-    # `$Registry/$name` join below is unchanged. Pass `localhost:5000` to pull
-    # from the old LAN registry while both are still publishing.
-    [string]$Registry = "ghcr.io/toddgbenson",
+    # [TheHub #62970] The LAN registry the pipeline pushes to, and the only
+    # one whose digests a publish record names. Every pull is by digest, so a
+    # registry here decides availability, never content.
+    [string]$Registry = "localhost:5000",
     # Which published image to deploy. REQUIRED, and a commit sha (D-125).
     #
     # There is no default and `latest` is no longer a thing to pass. `:latest`
@@ -918,10 +924,14 @@ if ($Fast -and $Restore) {
 if ($Fast -and $Tag -cnotmatch '^[0-9a-f]{40}$') {
     Stop-BeforeMove -Kind "usage" -Message "-Fast needs the full 40-character lowercase commit sha the stored verdict names, not '$Tag'."
 }
-# The verdict names the digests the pipeline pushed to the LAN registry; GHCR's
-# images are other builds with other digests. Pulled by digest, the registry
-# decides availability, not content.
-if ($Fast -and -not $PSBoundParameters.ContainsKey("Registry")) { $Registry = "localhost:5000" }
+# [TheHub #62970] A forward deploy pulls the digests the publish jobs recorded
+# for one commit, so it names the commit in full. Refused here, before the
+# risk gate's wait. -Restore keeps its prefix: the ledger line it is bound to
+# names the full sha, and that is what it looks up.
+if (-not $Restore -and $Tag -cnotmatch '^[0-9a-f]{40}$') {
+    Stop-BeforeMove -Kind "usage" -Message ("-Tag needs the full 40-character lowercase commit sha, not '$Tag': the deploy " +
+        "pulls the digests CI's publish jobs recorded for that commit, never a tag (TheHub #62970).")
+}
 if ($ForceReason -and -not $Force) {
     Write-Host "-ForceReason was given without -Force; it will only be recorded if the gate actually refuses." -ForegroundColor DarkGray
 }
@@ -1094,6 +1104,36 @@ if ($Fast) {
     $GateWaitMinutes = 0
 }
 
+function Get-PublishRecord {
+    <#
+        [TheHub #62970] The digests CI's publish jobs recorded for -Sha
+        (Get-PublishedDigest, DeployVerdict.ps1): what a deploy without -Fast
+        and a -Restore pull, instead of the tag. Anything but clean is
+        recorded and refused before anything moves (`digest_unverified`),
+        -Force or not: -Force overrides the ratchet's judgement of a commit,
+        not which bytes ship as that commit.
+          Path   tag | restore, for the ledger line
+    #>
+    param([string]$Sha, [string]$Path, [string]$Deployed)
+    . (Join-Path $here "DeployVerdict.ps1")
+    $record = Get-PublishedDigest -Sha $Sha
+    if ($record.State -ne "clean") {
+        Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "digest_unverified"; path = $Path;
+            publish_state = $record.State; publish_kind = $record.Kind; reason = $record.Detail; deployed = $Deployed } | Out-Null
+        Stop-BeforeMove -Kind "digest_unverified" -Message ((@(
+                    "NO PUBLISH RECORD - $($record.State)/$($record.Kind) for $(Format-Short $Sha).",
+                    $record.Detail,
+                    "",
+                    "The deploy pulls only the digests publish-backend and publish-frontend's kaniko steps printed for the",
+                    "commit, never a tag: the registry takes anonymous pushes, so a tag names whatever was pushed last.",
+                    "Nothing has been pulled. Wait for the publish jobs (pending), or check Concourse at 127.0.0.1:8080."
+                )) -join [Environment]::NewLine)
+    }
+    Write-Host "Publish record: $($record.Build) pushed $(Format-Short $Sha) as backend $($record.Backend), frontend $($record.Frontend)." -ForegroundColor DarkGray
+    return $record
+}
+$published = $null
+
 if ($Restore) {
     # D-183, operator decision 2026-11-15: "Allow restore of the prior sha".
     # The ratchet is not asked: the backend that answers it may be the thing
@@ -1139,6 +1179,14 @@ if ($Restore) {
         $restoreEntry["kind"] = "restore_resume"
         $restoreEntry["start"] = @($resumePlan.Start)
         $restoreEntry["recreate"] = @($resumePlan.Recreate)
+    } else {
+        # [TheHub #62970] A restore pulls the recorded sha's images, so it
+        # pulls them by the digests its publish jobs recorded, like a forward
+        # deploy: the full sha from the ledger, whatever prefix -Tag gave.
+        $published = Get-PublishRecord -Sha $target.Sha -Path "restore" -Deployed $runningAtGate
+        $restoreEntry["backend_digest"] = $published.Backend
+        $restoreEntry["frontend_digest"] = $published.Frontend
+        $restoreEntry["publish_build"] = $published.Build
     }
     $recorded = Write-RiskLedger $restoreEntry
     if (-not $recorded) {
@@ -1239,7 +1287,7 @@ if ($verdict.State -eq "allow") {
                 "  * Wait. The gate answers about 30 minutes after Delivery goes",
                 "    green; re-run, or pass a larger -GateWaitMinutes.",
                 "  * Or deploy the last green sha - the newest one the gate DID score:",
-                $(if ($nearest.Found) { "      .\deploy.ps1 -Tag $($nearest.Sha.Substring(0, 12))   ($($nearest.Verdict))" } else { "      (none found above; check the lanes for the newest green head)" })
+                $(if ($nearest.Found) { "      .\deploy.ps1 -Tag $($nearest.Sha)   ($($nearest.Verdict))" } else { "      (none found above; check the lanes for the newest green head)" })
             )
         }
         "unasked" {
@@ -1384,6 +1432,11 @@ if ($Fast) {
         Stop-BeforeMove -Kind "no_way_back" -Message ("-Fast keeps the running images as its way back, and $why. " +
             "Nothing has been pulled. Deploy without -Fast (a first deploy on an empty host), or fix the stack first.")
     }
+} elseif (-not $Restore) {
+    # [TheHub #62970] Read under the lock, after the risk gate's wait, so a
+    # publish job that was still running when this run started has finished,
+    # and nothing it pushes later is what this run pulls.
+    $published = Get-PublishRecord -Sha $Tag -Path "tag" -Deployed $previousSha
 }
 
 # What this deploy replaces, recorded BEFORE the pull and signed, so a
@@ -1412,6 +1465,11 @@ if (-not $Restore) {
         $deployingEntry["verdict_build"] = $fastVerdict.Build
         $deployingEntry["switch_back_backend"] = $switchBack.Backend
         $deployingEntry["switch_back_frontend"] = $switchBack.Frontend
+    } else {
+        # [TheHub #62970] What this deploy pulls. Not under the MAC either.
+        $deployingEntry["backend_digest"] = $published.Backend
+        $deployingEntry["frontend_digest"] = $published.Frontend
+        $deployingEntry["publish_build"] = $published.Build
     }
     $recorded = Write-RiskLedger $deployingEntry
     if (-not $recorded) {
@@ -1471,42 +1529,37 @@ if ($Fast) {
     Write-Host "No pull: a resume starts or recreates only containers on $(Format-Short $target.Sha), from images already here." -ForegroundColor DarkGray
 } else {
 
-Write-Host "Pulling images from $Registry at tag $Tag..." -ForegroundColor Cyan
+# [TheHub #62970] By the digests the publish jobs recorded (Get-PublishRecord,
+# above), never by tag: content-addressed, so a tag moved after publish
+# changes nothing that is pulled.
+$publishedImages = [ordered]@{ "mykronos-backend" = $published.Backend; "mykronos-frontend" = $published.Frontend }
+Write-Host "Pulling images from $Registry by the digests $($published.Build) recorded for $(Format-Short $Tag)..." -ForegroundColor Cyan
 # [TheHub #61644] Both are pulled before either is retagged, so a failed pull
 # leaves even the local `:latest` pointers where they were: a pre-move refusal.
-foreach ($name in @("mykronos-backend", "mykronos-frontend")) {
-    docker pull "$Registry/$name`:$Tag"
+foreach ($name in $publishedImages.Keys) {
+    docker pull "$Registry/$name@$($publishedImages[$name])"
     if ($LASTEXITCODE -ne 0) {
-        # Named causes rather than "could not pull". Each of these fails the
-        # same way at the daemon and needs a different thing done about it,
-        # and the first cutover to GHCR is exactly when somebody will meet
-        # one of them for the first time.
-        $lines = @(
-            "Could not pull $Registry/$name`:$Tag.",
-            ""
-        )
-        $lines += @(
-            "  * Is that a commit the pipeline built? Only commits whose",
-            "    publish-backend job succeeded have an image. A merged",
-            "    commit whose build failed or never ran has no tag.",
-            "  * Is the package public? A GHCR package is private by default",
-            "    even in a public repository. Either make it public in the",
-            "    package settings, or run: docker login ghcr.io",
-            "    with a token carrying read:packages.",
-            "  * Still on the old registry? Pass -Registry localhost:5000."
-        )
-        Stop-BeforeMove -Kind "pull_failed" -Message ($lines -join [Environment]::NewLine)
+        Stop-BeforeMove -Kind "pull_failed" -Message ((@(
+                    "Could not pull $Registry/$name@$($publishedImages[$name]).",
+                    "",
+                    "  * The publish record names the digest the pipeline pushed to the LAN",
+                    "    registry. Is -Registry the registry it pushed to (localhost:5000)?",
+                    "  * Is the registry up? docker ps --filter name=mykronos-registry"
+                )) -join [Environment]::NewLine)
     }
 }
-foreach ($name in @("mykronos-backend", "mykronos-frontend")) {
+foreach ($name in $publishedImages.Keys) {
+    $ref = "$Registry/$name@$($publishedImages[$name])"
     # Retagged to `:latest` locally because compose defaults to
     # `mykronos-backend:latest` and takes no tag of its own. The local tag is
     # the deploy's own pointer, not the registry's -- which is the whole reason
     # this works without touching the compose file or the env file.
-    docker tag "$Registry/$name`:$Tag" "$name`:latest"
+    docker tag $ref "$name`:latest"
+    # The watcher's rollback supply (AutoDeploy.ps1) looks for the sha's tag here.
+    docker tag $ref "$Registry/$name`:$Tag"
 }
 
-}  # end of: the pull by tag, without -Fast
+}  # end of: the pull by the publish record, without -Fast
 
 # The App private key stays on the host and is bind-mounted read-only. Spec 12
 # section 2 keeps it out of repositories and out of image layers, and an image
