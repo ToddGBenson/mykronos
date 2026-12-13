@@ -20,8 +20,8 @@
     Re-running it replaces the task, so switching mode is the same command.
 
     THE WAY BACK FROM -Fast (TheHub #62424). The watcher deploys with
-    deploy.ps1 -Fast unless it is given -NoFast; to go back to the tag pull
-    and the gate wait, re-register with it:
+    deploy.ps1 -Fast unless it is given -NoFast; to go back to the pull by the
+    publish job's digest and the gate wait, re-register with it:
 
         .\deploy\mykronos\Register-AutoDeploy.ps1 -Live -NoFast
 

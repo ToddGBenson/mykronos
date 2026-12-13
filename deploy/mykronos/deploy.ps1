@@ -99,8 +99,14 @@
     (DeployWatch.ps1). A failure or breach anywhere after the swap switches
     back to the previous images and exits non-zero, with an `event=switch_back`
     line in the ledger. The Hub recorder and the release notes (TheHub
-    #61703) run only after the watch held. Without -Fast nothing here
-    changes: that is the way back.
+    #61703) run only after the watch held. Without -Fast the stage above
+    (verdict, the digests pulled, the switch-back) does not run; that path
+    pulls by the digest the publish job recorded for the commit, read from
+    Concourse under the lock, and refuses as `digest_unverified` when it
+    cannot (TheHub #62970). It is no longer a way back from a Concourse
+    that cannot be read: with Concourse unreadable neither path deploys,
+    and no scripted way back exists yet (TheHub #63292 tracks an explicit
+    -Digest escape hatch).
 
     SCOPE. D-125 retired the GHCR `:latest`. A SECOND promote exists in the
     Concourse `mykronos.yml` pipeline and still retags `:latest` on the LAN
@@ -172,6 +178,17 @@
     A container on any other sha, a :latest on another sha, or nothing to
     start refuses (`restore_refused`): a resume never moves forward and
     never touches a third sha.
+
+    A FULL restore pulls by digest, not by tag (TheHub #62970). It reads the
+    digests publish-backend and publish-frontend's kaniko steps printed for
+    the full sha in the ledger line, from Concourse on loopback, and pulls
+    `<registry>/<image>@<digest>`; the digests are recorded in the `restore`
+    line. No record, a publish build still running, no source version for
+    the sha, or a Concourse that cannot be read refuses as
+    `digest_unverified` before anything moves; -Force does not pass it. A
+    resume pulls nothing and needs no Concourse.
+    Known gap: with Concourse unreadable there is no scripted way back yet
+    (TheHub #63292 tracks an explicit -Digest escape hatch).
     Cannot be combined with -Force.
 
 .PARAMETER ForceReason
