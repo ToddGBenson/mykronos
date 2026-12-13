@@ -1070,20 +1070,30 @@ async def verify_merged_fixes(
     same reason: a repository is scanned by Actions or by Concourse, and the
     verification of a fix has to run wherever the scan that found it runs.
 
+    Every synchronous call is made in a thread: the database read, the lake
+    reads and buffer writes (`dispatch_pending`, `resolve_pending`) and the
+    Concourse POST. Made on the event loop, they stopped the backend
+    answering /healthz while they ran (TheHub #63280).
+
     Nothing here raises. A fix whose verification cannot be dispatched stays
     `pending` and is retried on the next pass — the deadline in
     `verification.py` is what eventually calls it `not_scanned`, so a broken
     dispatcher degrades into "we never checked" rather than into a wrong
     verdict.
     """
-    onboardings: dict[str, Any] = {}
-    with db.session() as session:
-        for row in session.execute(select(RepoOnboarding)).scalars():
-            onboardings[row.github_repo_full_name] = {
-                "scanned_by": row.scanned_by,
-                "installation_id": row.github_installation_id,
-                "default_branch": row.default_branch,
-            }
+
+    def read_onboardings() -> dict[str, Any]:
+        found: dict[str, Any] = {}
+        with db.session() as session:
+            for row in session.execute(select(RepoOnboarding)).scalars():
+                found[row.github_repo_full_name] = {
+                    "scanned_by": row.scanned_by,
+                    "installation_id": row.github_installation_id,
+                    "default_branch": row.default_branch,
+                }
+        return found
+
+    onboardings = await asyncio.to_thread(read_onboardings)
 
     concourse = ConcourseClient(
         settings.concourse_url,
@@ -1117,13 +1127,17 @@ async def verify_merged_fixes(
         if not concourse.configured or not settings.concourse_api_token:
             return False
         pipeline = pipeline_name_for(repo_full_name)
-        return any(
-            concourse.trigger_job(pipeline, job, token=settings.concourse_api_token)
-            for job in jobs_for_capability(pipeline, capability)
-        )
+        # The first job that accepts, as `any()` had it; each POST blocks for
+        # up to its 3 s timeout, so it waits in a thread.
+        for job in jobs_for_capability(pipeline, capability):
+            if await asyncio.to_thread(
+                concourse.trigger_job, pipeline, job, token=settings.concourse_api_token
+            ):
+                return True
+        return False
 
     result = await dispatch_pending(catalog, buffer, dispatch=dispatch)
-    return resolve_pending(catalog, buffer, result=result)
+    return await asyncio.to_thread(resolve_pending, catalog, buffer, result=result)
 
 
 async def rescan_fix_branches(
@@ -1136,20 +1150,28 @@ async def rescan_fix_branches(
     writes the verdict onto the pull request. Nothing here raises: a
     repository whose installation cannot be built is skipped and retried on
     the next pass, and a pull request with no scan yet waits.
+
+    The database read is made in a thread, as `rescan_open_fixes` makes its
+    lake reads, so neither blocks the event loop (TheHub #63280).
     """
+
+    def read_installations() -> list[tuple[str, int]]:
+        with db.session() as session:
+            return [
+                (row.github_repo_full_name, row.github_installation_id)
+                for row in session.execute(select(RepoOnboarding)).scalars()
+            ]
+
     clients: dict[str, Any] = {}
-    with db.session() as session:
-        for row in session.execute(select(RepoOnboarding)).scalars():
-            try:
-                clients[row.github_repo_full_name] = factory.for_installation(
-                    row.github_installation_id
-                )
-            except Exception:  # noqa: BLE001 - see the docstring
-                logger.warning(
-                    "No installation client for %s; its fix branches wait",
-                    row.github_repo_full_name,
-                    exc_info=True,
-                )
+    for repo, installation_id in await asyncio.to_thread(read_installations):
+        try:
+            clients[repo] = factory.for_installation(installation_id)
+        except Exception:  # noqa: BLE001 - see the docstring
+            logger.warning(
+                "No installation client for %s; its fix branches wait",
+                repo,
+                exc_info=True,
+            )
     return await rescan_open_fixes(catalog, clients)
 
 

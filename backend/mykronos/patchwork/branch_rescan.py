@@ -32,6 +32,7 @@ merge operation at all (spec 08 §3).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -321,9 +322,14 @@ async def rescan_open_fixes(
     none is skipped. A pull request already carrying `MARKER` is not
     re-recorded, and one with no verdict yet (`waiting`) is left for the next
     pass.
+
+    The lake reads are made in a thread; only the GitHub calls are awaited on
+    the event loop. Made on the loop, the reads blocked /healthz (TheHub
+    #63280).
     """
     result = result or BranchRescanResult()
-    for (repo, number), finding_ids in sorted(open_fix_pull_requests(catalog).items()):
+    pending = await asyncio.to_thread(open_fix_pull_requests, catalog)
+    for (repo, number), finding_ids in sorted(pending.items()):
         github = clients.get(repo)
         if github is None:
             continue
@@ -334,7 +340,8 @@ async def rescan_open_fixes(
             continue
         if pr is None or pr.state != "open" or pr.merged or MARKER in (pr.body or ""):
             continue
-        verdict = branch_verdict(
+        verdict = await asyncio.to_thread(
+            branch_verdict,
             catalog,
             repo_full_name=repo,
             finding_ids=finding_ids,

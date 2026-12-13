@@ -51,6 +51,7 @@ wrong answer about what is deployed is the thing being fixed.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1002,9 +1003,13 @@ async def run_probe_sweep(
 
     With `settings`, derived probes are swept too (TheHub #60918), and each
     repository that has none is logged with what it is missing.
+
+    The lake read and the database reads and writes are made in a thread; the
+    probes and the GitHub compares are awaited on the event loop. Made on the
+    loop, the synchronous calls blocked /healthz (TheHub #63280).
     """
     if settings is not None:
-        setups = probe_setups(db, settings)
+        setups = await asyncio.to_thread(probe_setups, db, settings)
         for setup in setups:
             if setup.missing:
                 logger.info(
@@ -1015,25 +1020,24 @@ async def run_probe_sweep(
         configured = [s for s in setups if s.configured]
         if not configured:
             return ProbeSweep()
+        scanned = await asyncio.to_thread(latest_scanned_revisions, catalog)
         result = ProbeSweep(
-            states=await sweep_setups(
-                configured, latest_scanned_revisions(catalog), timeout=timeout, tokens=tokens
-            )
+            states=await sweep_setups(configured, scanned, timeout=timeout, tokens=tokens)
         )
         probed: set[str] | None = {s.repo_full_name for s in configured}
     else:
-        targets = probe_targets(db)
+        targets = await asyncio.to_thread(probe_targets, db)
         if not targets:
             logger.info(
                 "No deployment probes configured; nothing compares the running "
                 "artifact to the scanned one."
             )
             return ProbeSweep()
-        result = await sweep(
-            targets, latest_scanned_revisions(catalog), timeout=timeout, tokens=tokens
-        )
+        scanned = await asyncio.to_thread(latest_scanned_revisions, catalog)
+        result = await sweep(targets, scanned, timeout=timeout, tokens=tokens)
         probed = None
-    record(db, result.states)
-    result.lags = await measure_lags(result.states, lag_targets(db, probed), github_factory)
-    record_lags(db, result.lags)
+    await asyncio.to_thread(record, db, result.states)
+    targets_by_repo = await asyncio.to_thread(lag_targets, db, probed)
+    result.lags = await measure_lags(result.states, targets_by_repo, github_factory)
+    await asyncio.to_thread(record_lags, db, result.lags)
     return result

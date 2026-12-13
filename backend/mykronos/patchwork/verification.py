@@ -48,6 +48,7 @@ the file in question, so the absence of a finding proves nothing — that is
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -179,9 +180,13 @@ async def dispatch_pending(
     `scan_now` uses, and a test supplies a recording stub. Keeping it out of
     here is what lets this module be about *what to verify* rather than about
     two dispatch mechanisms.
+
+    The lake reads and buffer writes are made in a thread; only `dispatch` is
+    awaited on the event loop. Each read opens a DuckDB and re-reads every
+    view, and made on the loop they blocked /healthz (TheHub #63280).
     """
     result = result or VerificationResult()
-    for event in _event_rows(catalog, PENDING):
+    for event in await asyncio.to_thread(_event_rows, catalog, PENDING):
         if event["verification_dispatched_at"] is not None:
             continue
         if not event["verification_commit_sha"]:
@@ -189,7 +194,8 @@ async def dispatch_pending(
             # branch can look like this. Nothing to scan against, and saying so
             # is better than scanning the branch head and attributing whatever
             # it finds to this fix.
-            _write(
+            await asyncio.to_thread(
+                _write,
                 buffer,
                 event,
                 verification_outcome=NOT_SCANNED,
@@ -198,15 +204,17 @@ async def dispatch_pending(
             result.not_scanned += 1
             continue
 
-        capability = _capability_of(catalog, str(event["finding_id"]))
+        capability = await asyncio.to_thread(_capability_of, catalog, str(event["finding_id"]))
         if capability is None:
-            _write(buffer, event, verification_outcome=INCONCLUSIVE, verified_at=utcnow())
+            await asyncio.to_thread(
+                _write, buffer, event, verification_outcome=INCONCLUSIVE, verified_at=utcnow()
+            )
             result.inconclusive += 1
             continue
 
         ok = await dispatch(str(event["repo_full_name"]), capability)
         if ok:
-            _write(buffer, event, verification_dispatched_at=utcnow())
+            await asyncio.to_thread(_write, buffer, event, verification_dispatched_at=utcnow())
             result.dispatched += 1
         else:
             result.dispatch_failed += 1
@@ -225,7 +233,10 @@ def resolve_pending(
     result: VerificationResult | None = None,
     now: Any = None,
 ) -> VerificationResult:
-    """Turn dispatched verifications into verdicts, where the evidence is in."""
+    """Turn dispatched verifications into verdicts, where the evidence is in.
+
+    Synchronous throughout; the scheduled job runs it in a thread.
+    """
     result = result or VerificationResult()
     moment = now or utcnow()
 
