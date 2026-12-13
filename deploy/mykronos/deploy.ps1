@@ -1073,6 +1073,39 @@ if (-not $Restore) {
 # behind a pull, a health wait and a briefing; this does not.
 $riskSummary = ""
 
+# [TheHub #62970] Defined here, outside the -Fast block below: its refusal is
+# the path without -Fast's and -Restore's (AutoDeploy.Tests.ps1 pins the
+# -Fast block's own refusals).
+function Get-PublishRecord {
+    <#
+        [TheHub #62970] The digests CI's publish jobs recorded for -Sha
+        (Get-PublishedDigest, DeployVerdict.ps1): what a deploy without -Fast
+        and a -Restore pull, instead of the tag. Anything but clean is
+        recorded and refused before anything moves (`digest_unverified`),
+        -Force or not: -Force overrides the ratchet's judgement of a commit,
+        not which bytes ship as that commit.
+          Path   tag | restore, for the ledger line
+    #>
+    param([string]$Sha, [string]$Path, [string]$Deployed)
+    . (Join-Path $here "DeployVerdict.ps1")
+    $record = Get-PublishedDigest -Sha $Sha
+    if ($record.State -ne "clean") {
+        Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "digest_unverified"; path = $Path;
+            publish_state = $record.State; publish_kind = $record.Kind; reason = $record.Detail; deployed = $Deployed } | Out-Null
+        Stop-BeforeMove -Kind "digest_unverified" -Message ((@(
+                    "NO PUBLISH RECORD - $($record.State)/$($record.Kind) for $(Format-Short $Sha).",
+                    $record.Detail,
+                    "",
+                    "The deploy pulls only the digests publish-backend and publish-frontend's kaniko steps printed for the",
+                    "commit, never a tag: the registry takes anonymous pushes, so a tag names whatever was pushed last.",
+                    "Nothing has been pulled. Wait for the publish jobs (pending), or check Concourse at 127.0.0.1:8080."
+                )) -join [Environment]::NewLine)
+    }
+    Write-Host "Publish record: $($record.Build) pushed $(Format-Short $Sha) as backend $($record.Backend), frontend $($record.Frontend)." -ForegroundColor DarkGray
+    return $record
+}
+$published = $null
+
 # [TheHub #62424] THE STORED VERDICT, read before the ratchet and before
 # anything moves. Only `clean` proceeds: a missing verdict, one that names
 # another digest, one Concourse is still computing, or a Concourse that
@@ -1103,36 +1136,6 @@ if ($Fast) {
     }
     $GateWaitMinutes = 0
 }
-
-function Get-PublishRecord {
-    <#
-        [TheHub #62970] The digests CI's publish jobs recorded for -Sha
-        (Get-PublishedDigest, DeployVerdict.ps1): what a deploy without -Fast
-        and a -Restore pull, instead of the tag. Anything but clean is
-        recorded and refused before anything moves (`digest_unverified`),
-        -Force or not: -Force overrides the ratchet's judgement of a commit,
-        not which bytes ship as that commit.
-          Path   tag | restore, for the ledger line
-    #>
-    param([string]$Sha, [string]$Path, [string]$Deployed)
-    . (Join-Path $here "DeployVerdict.ps1")
-    $record = Get-PublishedDigest -Sha $Sha
-    if ($record.State -ne "clean") {
-        Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "digest_unverified"; path = $Path;
-            publish_state = $record.State; publish_kind = $record.Kind; reason = $record.Detail; deployed = $Deployed } | Out-Null
-        Stop-BeforeMove -Kind "digest_unverified" -Message ((@(
-                    "NO PUBLISH RECORD - $($record.State)/$($record.Kind) for $(Format-Short $Sha).",
-                    $record.Detail,
-                    "",
-                    "The deploy pulls only the digests publish-backend and publish-frontend's kaniko steps printed for the",
-                    "commit, never a tag: the registry takes anonymous pushes, so a tag names whatever was pushed last.",
-                    "Nothing has been pulled. Wait for the publish jobs (pending), or check Concourse at 127.0.0.1:8080."
-                )) -join [Environment]::NewLine)
-    }
-    Write-Host "Publish record: $($record.Build) pushed $(Format-Short $Sha) as backend $($record.Backend), frontend $($record.Frontend)." -ForegroundColor DarkGray
-    return $record
-}
-$published = $null
 
 if ($Restore) {
     # D-183, operator decision 2026-11-15: "Allow restore of the prior sha".
