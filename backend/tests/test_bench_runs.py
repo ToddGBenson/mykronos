@@ -451,3 +451,83 @@ class TestOneMatchingRule:
         assert ours.unmatched_findings == len(unmatched)
         assert bench.LINE_TOLERANCE == bench_grade.LINE_TOLERANCE
 
+
+# -- the corpus the pipeline names, onboarded through the real route ----------
+# TheHub #61450. The tests above insert RepoOnboarding rows directly under a
+# made-up name, so none of them says that *the repository the `bench` job names*
+# is onboarded as synthetic by the route an operator actually calls. These do.
+
+OPERATOR_TASKS = ROOT / "docs" / "OPERATOR-TASKS.md"
+
+
+def _pipeline_corpus() -> str:
+    return str(yaml.safe_load(VARS.read_text(encoding="utf-8"))["bench-repo"])
+
+
+def _onboard_by_route(
+    client: TestClient, admin_auth: dict[str, str], repo: str, **extra: Any
+) -> dict[str, Any]:
+    response = client.post(
+        "/api/repos",
+        json={"github_repo_full_name": repo, "github_installation_id": INSTALLATION, **extra},
+        headers=admin_auth,
+    )
+    assert response.status_code == 201, response.text
+    return dict(response.json())
+
+
+class TestThePipelineCorpusIsSynthetic:
+    def test_the_corpus_the_pipeline_names_is_not_graded_unless_synthetic(
+        self, client: TestClient, admin_auth: dict[str, str]
+    ) -> None:
+        """The state the estate was in until #61450: onboarded, not synthetic.
+        The grade must refuse it, naming the reason, whatever the repo is
+        called."""
+        corpus_repo = _pipeline_corpus()
+        assert _onboard_by_route(client, admin_auth, corpus_repo)["synthetic"] is False
+
+        run = _grade(client, bench_repo=corpus_repo).json()
+
+        assert run["status"] == "not_measured"
+        assert "synthetic" in run["reason"]
+        assert run["capabilities"] == [] and run["rules"] == []
+
+    def test_re_onboarding_it_synthetic_lifts_exactly_that_refusal(
+        self, client: TestClient, admin_auth: dict[str, str]
+    ) -> None:
+        """The one call the operator script makes: the same route, again, with
+        `synthetic: true`. The row is updated in place (never a second one),
+        the listing shows it, and the next grade gets past the synthetic check
+        to the next honest answer: nothing has scanned the corpus yet."""
+        corpus_repo = _pipeline_corpus()
+        first = _onboard_by_route(client, admin_auth, corpus_repo)
+        second = _onboard_by_route(client, admin_auth, corpus_repo, synthetic=True)
+
+        assert second["id"] == first["id"]
+        assert second["synthetic"] is True
+        listed = {
+            r["github_repo_full_name"]: r
+            for r in client.get("/api/repos", headers=admin_auth).json()
+        }
+        assert listed[corpus_repo]["synthetic"] is True
+
+        run = _grade(client, bench_repo=corpus_repo).json()
+
+        assert run["status"] == "not_measured"
+        assert "synthetic" not in run["reason"]
+        assert "no scan run" in run["reason"]
+
+
+class TestTheOnboardingIsWrittenDown:
+    def test_the_operator_tasks_name_the_corpus_the_route_and_synthetic(self) -> None:
+        text = OPERATOR_TASKS.read_text(encoding="utf-8")
+        assert "#61450" in text, "OPERATOR-TASKS.md has no section for the corpus onboarding"
+        section = text.split("#61450", 1)[1].split("\n---", 1)[0]
+        for needle in (
+            _pipeline_corpus(),
+            "POST /api/repos",
+            '"synthetic": true',
+            "GET /api/repos",
+            "bench/manifest.yaml",
+        ):
+            assert needle in section, needle
