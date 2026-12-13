@@ -101,7 +101,8 @@ def deploy(
     (tree / "backend").mkdir(exist_ok=True)
     shutil.copy(SCRIPT, tree / "deploy" / "mykronos" / "deploy.ps1")
     shutil.copy(SCRIPT.parent / "DeployLock.ps1", tree / "deploy" / "mykronos" / "DeployLock.ps1")
-    shutil.copy(SCRIPT.parent / "DeployVerdict.ps1", tree / "deploy" / "mykronos" / "DeployVerdict.ps1")
+    shutil.copy(SCRIPT.parent / "DeployVerdict.ps1",
+                tree / "deploy" / "mykronos" / "DeployVerdict.ps1")
     shutil.copy(PUBLISHED_CONCOURSE, tree / "deploy" / "mykronos" / "ConcourseRead.ps1")
     (tree / "backend" / ".env").write_text(env, encoding="utf-8")
     fixture = tmp_path / "answers.json"

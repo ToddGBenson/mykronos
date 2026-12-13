@@ -216,7 +216,8 @@ def deploy(
     ledger_file = mk / "deploy-risk-log.jsonl"
     ledger_file.unlink(missing_ok=True)
     if ledger_lines:
-        ledger_file.write_text("".join(json.dumps(e) + "\n" for e in ledger_lines), encoding="utf-8")
+        ledger_file.write_text(
+            "".join(json.dumps(e) + "\n" for e in ledger_lines), encoding="utf-8")
     answers_path = tmp_path / "answers.json"
     answers_path.write_text(json.dumps(answers or [ALLOW]), encoding="utf-8")
     access_path = tmp_path / "access.json"
@@ -301,7 +302,8 @@ function docker {{
     elseif ($args[1] -like '*@sha256:*') {{ $global:Next = '{tag}' }}
     elseif ($args[1] -eq '{PREV_BACK}') {{ $global:Next = '{RUNNING}' }}
     elseif ($args[1] -like '*/mykronos-backend:*') {{
-      $global:Next = $(if ({ps_bool[tag_moved]}) {{ '{OTHER}' }} else {{ "$($args[1])".Split(':')[-1] }})
+      $byTag = "$($args[1])".Split(':')[-1]
+      $global:Next = $(if ({ps_bool[tag_moved]}) {{ '{OTHER}' }} else {{ $byTag }})
     }}
     return
   }}
@@ -404,7 +406,9 @@ class TestTheWaitingPathReadsThePublishRecord:
         assert "/api/v1/builds/11/events" in r["reads"]
         assert not [x for x in r["reads"] if "/builds/30/" in x], "promote's verdict is not read"
         assert [c for c in r["docker"] if c.startswith("pull ")] == [
-            f"pull localhost:5000/mykronos-backend@{BACK}", f"pull localhost:5000/mykronos-frontend@{FRONT}"]
+            f"pull localhost:5000/mykronos-backend@{BACK}",
+            f"pull localhost:5000/mykronos-frontend@{FRONT}",
+        ]
 
 
 class TestAMissingOrOtherVerdictChangesNothing:

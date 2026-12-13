@@ -42,7 +42,10 @@ from tests.test_deploy_fast_path import (
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not on PATH")
 
-BY_DIGEST = [f"pull localhost:5000/mykronos-backend@{BACK}", f"pull localhost:5000/mykronos-frontend@{FRONT}"]
+BY_DIGEST = [
+    f"pull localhost:5000/mykronos-backend@{BACK}",
+    f"pull localhost:5000/mykronos-frontend@{FRONT}",
+]
 
 
 def pulls(r: dict[str, Any]) -> list[str]:
@@ -107,7 +110,8 @@ class TestATagMovedAfterPublishChangesNothing:
         assert pulls(r) == BY_DIGEST
         assert r["running_after"] == SHA
         restore = [e for e in r["ledger"] if e.get("event") == "restore"]
-        assert [(e["restores"], e["backend_digest"], e["frontend_digest"]) for e in restore] == [(SHA, BACK, FRONT)]
+        assert [(e["restores"], e["backend_digest"], e["frontend_digest"]) for e in restore] == [
+            (SHA, BACK, FRONT)]
 
     def test_the_local_tags_it_leaves_point_at_the_digests(self, tmp_path: Path) -> None:
         """compose runs `:latest`; the watcher's rollback supply looks for the
@@ -145,14 +149,16 @@ class TestNoRecordRefusesBeforeAnythingMoves:
         assert moved(r["docker"]) == [], r["docker"]
         assert r["running_after"] == RUNNING
         refused = [e for e in r["ledger"] if e.get("event") == "refused"]
-        assert [(e["kind"], e["path"], e["publish_kind"]) for e in refused] == [("digest_unverified", "tag", kind)]
+        assert [(e["kind"], e["path"], e["publish_kind"]) for e in refused] == [
+            ("digest_unverified", "tag", kind)]
         assert not [e for e in r["ledger"] if e.get("event") == "deploying"]
 
     def test_force_does_not_pass_it(self, tmp_path: Path) -> None:
         """-Force overrides the ratchet's judgement of a commit, not which
         bytes ship as that commit."""
-        r = deploy(tmp_path, world(down=True), "-Force", "-ForceReason", "the score rose and this must ship",
-                   fast=False, tag_moved=True, answers=[ratchet(False, "score_raised")])
+        r = deploy(tmp_path, world(down=True), "-Force", "-ForceReason",
+                   "the score rose and this must ship", fast=False, tag_moved=True,
+                   answers=[ratchet(False, "score_raised")])
 
         assert r["code"] == 3, r["output"]
         assert "OVERRIDDEN" in r["output"], "the ratchet refused and -Force overrode it"
@@ -167,7 +173,8 @@ class TestNoRecordRefusesBeforeAnythingMoves:
         assert "DEPLOY-PRE-MOVE-REFUSAL kind=digest_unverified" in r["output"]
         assert moved(r["docker"]) == []
         assert r["running_after"] == RUNNING
-        assert not [e for e in r["ledger"] if e.get("event") == "restore"], "no restore line for a restore that did not happen"
+        assert not [e for e in r["ledger"] if e.get("event") == "restore"], (
+            "no restore line for a restore that did not happen")
         refused = [e for e in r["ledger"] if e.get("event") == "refused"]
         assert [(e["kind"], e["path"]) for e in refused] == [("digest_unverified", "restore")]
 
