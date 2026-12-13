@@ -601,7 +601,8 @@ Describe 'Get-PublishedDigest: the publish record a deploy without -Fast pulls (
         Should -Invoke Read-ConcourseJson -Times 0
     }
     It 'takes no address and no pipeline from its caller' {
-        $names = @((Get-Command Get-PublishedDigest).Parameters.Keys)
+        $names = @((Get-Command Get-PublishedDigest -ErrorAction Stop).Parameters.Keys)
+        $names | Should -Contain 'Sha'
         foreach ($n in @('ConcourseUrl', 'BaseUrl', 'Pipeline', 'Registry')) { $names | Should -Not -Contain $n }
     }
 }
