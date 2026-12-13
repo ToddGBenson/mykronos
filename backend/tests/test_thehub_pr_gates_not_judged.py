@@ -119,7 +119,8 @@ class _Mykronos(BaseHTTPRequestHandler):
     detail with it. [TheHub #62730] And the claim, with no lease (every claim
     in these tests is live): a start with `claim` is granted the commit unless
     another claim holds it, a start without one is told `held` when one does,
-    and any end gives it up."""
+    and any end gives it up. A test ends a claim's lease by removing it from
+    `claims`, as MyKronos stops honouring a claim older than CLAIM_LEASE."""
 
     state: dict[str, dict[str, Any]] = {}
     posted: list[dict[str, Any]] = []
@@ -366,6 +367,8 @@ def test_with_no_linux_worker_the_head_it_would_have_judged_gets_a_not_judged_fa
     would_judge = _plan_pick(tmp_path / "probe" / "pick" / "memo", url).split()[1]
     server.state.clear()
     server.posted.clear()
+    # [TheHub #63201] That pick only names the head; no build holds it.
+    server.claims.clear()
 
     build = FakeBuild(tmp_path / "build", tmp_path / "caches", url)
     build.run_hook(_probe_wrapper().get(how))
@@ -435,29 +438,87 @@ def test_a_head_whose_run_died_in_progress_is_judged_after_a_not_judged_report(
     tmp_path: Path, mykronos: Any
 ) -> None:
     """The plan's pick handed #10 to the gates (memo/picked) and the run died
-    with its check in progress (an aborted build posts no end). The next tick
-    finds no linux worker: the not-judged report lands on #10 and drops it from
-    memo/picked, so the tick after, with a worker, judges #10 again instead of
-    remembering that failure as its own."""
+    with its check in progress (a build lost with its worker posts no end).
+    [TheHub #63201] While its claim is live, a not-judged run cannot tell it
+    from a build still judging #10, and leaves it alone. Once the claim's
+    lease has run out, the next tick with no linux worker reports #10 and drops
+    it from memo/picked, so the tick after, with a worker, judges #10 again
+    instead of remembering that failure as its own."""
     _needs_shells()
     url, server = mykronos
     caches = tmp_path / "caches"
+    picked = caches / "pick" / "memo" / "picked"
     assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
-    assert OLDER_HEAD in (caches / "pick" / "memo" / "picked").read_text(encoding="utf-8")
+    assert OLDER_HEAD in picked.read_text(encoding="utf-8")
     assert server.state[OLDER_HEAD]["status"] == "in_progress"
     # [TheHub #62730] The dead run's claim is still live: it never ended.
-    assert OLDER_HEAD in server.claims
+    claim = server.claims[OLDER_HEAD]
 
+    build = FakeBuild(tmp_path / "within-lease", caches, url)
+    build.run_hook(_probe_wrapper()["on_error"])
+    assert server.state[OLDER_HEAD]["status"] == "in_progress", build.log()
+    assert server.claims.get(OLDER_HEAD) == claim, build.log()
+    assert OLDER_HEAD in picked.read_text(encoding="utf-8")
+
+    # The lease runs out: MyKronos no longer answers `held` for it.
+    del server.claims[OLDER_HEAD]
     build = FakeBuild(tmp_path / "outage", caches, url)
     build.run_hook(_probe_wrapper()["on_error"])
     assert server.state[OLDER_HEAD]["conclusion"] == "failure", build.log()
     assert NOT_JUDGED in server.state[OLDER_HEAD]["detail"]
-    assert OLDER_HEAD not in (caches / "pick" / "memo" / "picked").read_text(encoding="utf-8")
-    # [TheHub #62730] The not-judged end released it: a dead build's claim
-    # never parks the head behind its lease.
+    assert OLDER_HEAD not in picked.read_text(encoding="utf-8")
     assert OLDER_HEAD not in server.claims
 
     assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
+
+
+def test_a_head_another_build_is_judging_keeps_its_check_and_claim(
+    tmp_path: Path, mykronos: Any
+) -> None:
+    """[TheHub #63201] Two pr-gates builds run at once. One found a linux
+    worker, claimed #10 and is judging it; the other's probe found none. The
+    not-judged run's start on #10 is answered `held`: it posts no end there (no
+    false red over a head being judged) and clears no claim (no third build
+    judges #10 beside the second). #12, in progress with no live claim (a run
+    that died, its lease run out), still gets the not-judged end: it is the
+    claim that spares a head, not its being in progress. And the build that
+    holds #10 still ends it with its own verdict."""
+    _needs_shells()
+    url, server = mykronos
+    caches = tmp_path / "caches"
+    assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
+    claim = server.claims[OLDER_HEAD]
+    server.state[OPEN_HEAD] = {"status": "in_progress", "conclusion": None, "detail": None}
+    assert OPEN_HEAD not in server.claims
+    server.posted.clear()
+
+    build = FakeBuild(tmp_path / "outage", caches, url)
+    build.run_hook(_probe_wrapper()["on_error"])
+
+    on_older = [p for p in server.posted if p["commit_sha"] == OLDER_HEAD]
+    assert [p["phase"] for p in on_older] == ["start"], build.log()
+    assert "claim" not in on_older[0], "the not-judged mode claims nothing"
+    assert server.state[OLDER_HEAD] == {"status": "in_progress", "conclusion": None,
+                                        "detail": None}
+    assert server.claims.get(OLDER_HEAD) == claim
+    assert OLDER_HEAD in (caches / "pick" / "memo" / "picked").read_text(encoding="utf-8")
+    assert "being judged by another run" in build.log()
+
+    assert server.state[OPEN_HEAD]["status"] == "completed", build.log()
+    assert server.state[OPEN_HEAD]["conclusion"] == "failure"
+    assert NOT_JUDGED in server.state[OPEN_HEAD]["detail"]
+
+    # The other run's own verdict ends #10, and a real failure is remembered.
+    judged = FakeBuild(tmp_path / "judged", caches, url)
+    (check,) = [s["try"] for s in _job()["on_failure"]["do"]
+                if s["try"].get("task") == "report-check-run"]
+    _report(judged, check, OLDER_HEAD)
+    assert server.state[OLDER_HEAD]["conclusion"] == "failure"
+    assert NOT_JUDGED not in (server.state[OLDER_HEAD]["detail"] or "")
+    assert OLDER_HEAD not in server.claims
+    # memo/picked kept #10, so its failure is a verdict this job reached; #12's
+    # not-judged failure is not, and #12 is judged next.
+    assert _plan_pick(caches / "pick" / "memo", url) == f"12 {OPEN_HEAD}\n"
 
 
 def test_a_head_that_already_shows_a_result_is_left_as_it_is(tmp_path: Path, mykronos: Any) -> None:

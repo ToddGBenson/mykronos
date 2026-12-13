@@ -1537,7 +1537,8 @@ anchors:
   #   the probe's on_failure and on_error, with NOT_JUDGED set: no linux
   #       worker took the build, so it lists the same open heads (by pull
   #       request number: no commit times are fetched) and posts a `failure` saying "not judged: no Linux worker" on each
-  #       one that shows no result yet, the head a run with a worker would
+  #       one that shows no result yet and that no other build holds (TheHub
+  #       #63201: a live claim is a build judging it), the head a run with a worker would
   #       judge among them. It fetches no head (nor, skipping the head-times
   #       block, any commit object) and hands nothing on.
   #
@@ -1759,7 +1760,8 @@ anchors:
             # [TheHub #63033] NOT JUDGED: set only in the linux-worker probe's
             # hooks. No linux worker took this build, so nothing will judge a head
             # on it. Each open head that shows no result (no check yet, or one left
-            # in progress by a run that died) gets a FAILURE that says so, the head
+            # in progress by a run that died) and that no other build holds
+            # (TheHub #63201) gets a FAILURE that says so, the head
             # a run with a worker would judge among them: a required check nobody posts
             # sits pending with no explanation. A head with a result keeps it: a
             # verdict stands, and a cancelled already says nothing was judged. Each
@@ -1789,14 +1791,26 @@ anchors:
                 for n, sha, br in heads:
                     if sha in judged:
                         continue
-                    # [TheHub #62730] A head another build claimed is reported too: with
-                    # no linux worker that build is not judging it either. This end gives
-                    # the claim up (any end does), so the head is never parked behind a
-                    # dead build's claim, and the next run with a worker claims it.
                     answer = start(sha)
+                    # [TheHub #63201] A head another build holds is that build's to
+                    # end. Two builds run at once (#62730): its probe found a linux
+                    # worker even though this build's did not, so it may be judging
+                    # the head now. MyKronos answers this unclaimed start `held` while
+                    # that claim is live. An end here would post a false red over a
+                    # head being judged and clear the claim, so a third build could
+                    # judge it beside the second. Nothing is posted, no claim is
+                    # cleared, and memo/picked keeps the head. A build that died holding
+                    # it holds it only until the claim's lease runs out; the next
+                    # not-judged run after that reports it below.
+                    if answer.get("claim") == "held":
+                        print(f"#{n} ({br}) {sha[:12]}: being judged by another run, left alone")
+                        continue
                     if answer.get("status") == "completed":
                         print(f"#{n} ({br}) {sha[:12]}: {answer.get('conclusion')} stands")
                         continue
+                    # No live claim and no result: no check yet, or one left in progress
+                    # by a run that died (its lease ran out). The end gives up any
+                    # lapsed claim with it (any end does).
                     try:
                         post(sha, "end", "failure", detail)
                     except SystemExit as exc:
