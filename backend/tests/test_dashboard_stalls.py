@@ -193,6 +193,35 @@ async def test_two_dashboard_writes_never_overlap(
         assert running["most"] == 1, "two dashboard writes ran at the same time"
 
 
+async def test_a_cancelled_write_keeps_the_slot_until_its_thread_ends() -> None:
+    """A read frees its slot when its request is cancelled and lets its thread
+    run on. A write must not: the next write would overlap the one still
+    running, which is what the write slot is for."""
+    first_started = threading.Event()
+    first_may_end = threading.Event()
+    order: list[str] = []
+
+    def first() -> None:
+        first_started.set()
+        first_may_end.wait(timeout=5.0)
+        order.append("first ended")
+
+    def second() -> None:
+        order.append("second started")
+
+    cancelled = asyncio.ensure_future(dashboard._in_the_write_slot(first))
+    await asyncio.to_thread(first_started.wait, 5.0)
+    cancelled.cancel()  # the client went away; its thread has not
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    following = asyncio.ensure_future(dashboard._in_the_write_slot(second))
+    await asyncio.sleep(0.2)
+    assert order == [], "a write started while a cancelled one was still writing"
+    first_may_end.set()
+    await asyncio.wait_for(following, timeout=5.0)
+    assert order == ["first ended", "second started"]
+
+
 def _methods(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     return {
         d.func.attr

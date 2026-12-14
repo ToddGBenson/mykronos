@@ -18,7 +18,7 @@ import time
 import weakref
 from collections.abc import Callable, Coroutine
 from datetime import UTC, date, datetime
-from typing import Annotated, Any, Literal, ParamSpec, TypeVar
+from typing import Annotated, Any, Literal, ParamSpec, TypeVar, overload
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, Response
@@ -140,20 +140,51 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
-#: How many dashboard reads run at once, each on a worker thread (TheHub
+#: How many dashboard routes run at once, each on a worker thread (TheHub
 #: #63285). The portfolio page asks for about 38 together; on the event loop
 #: they ran one after another and /healthz waited behind them all. Off it and
 #: unbounded, they would open 38 DuckDBs at once and take every worker of the
-#: default executor, which the scheduled jobs use too (18 on the production
-#: host). A request past the bound waits on the loop, where waiting is free.
+#: default executor, which the scheduled jobs use too. That executor has
+#: min(32, cpus + 4) workers: 18 on the production host today, but only 8 on a
+#: 4-CPU host, where the dashboard could hold every one. A request past the
+#: bound waits on the loop, where waiting is free.
+#:
+#: The slots carry every threaded route, the writes included: a write also
+#: holds the one write slot (`DASHBOARD_WRITE_SLOTS`), so this stays the bound
+#: on the dashboard's threads, reads and writes together.
+#:
+#: Eight slow requests (a non-dry-run `reindex_inventory`, a large
+#: `repo_findings_export`) hold every slot, and the rest of the dashboard then
+#: waits for one with no timeout. /healthz is not a dashboard route and keeps
+#: answering, which is what this bound is for.
 DASHBOARD_READ_SLOTS = 8
 
-_read_slots: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
-    weakref.WeakKeyDictionary()
-)
+#: How many dashboard writes run at once: one (Fable F1 on #1339). On the
+#: loop they ran one after another, and code under them relies on it: two
+#: `update_findings` at once (`reopen_finding`, `set_finding_owner`) give one
+#: of them a DuckDB "Catalog write-write conflict" on the writable catalog,
+#: after the partition may already be rewritten and before the route's audit
+#: row; `claim_finding` reads the holder before it writes ("first write
+#: wins"). This restores that order among the dashboard's own writes. It does
+#: not order them against compaction or the sweeps, which write from their
+#: own threads; that was so before #63285 too.
+DASHBOARD_WRITE_SLOTS = 1
+
+_Slots = weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]
+_read_slots: _Slots = weakref.WeakKeyDictionary()
+_write_slots: _Slots = weakref.WeakKeyDictionary()
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+
+
+def _slots_on_this_loop(slots: _Slots, size: int) -> asyncio.Semaphore:
+    """The loop's own semaphore: an asyncio primitive never crosses loops."""
+    loop = asyncio.get_running_loop()
+    semaphore = slots.get(loop)
+    if semaphore is None:
+        semaphore = slots[loop] = asyncio.Semaphore(size)
+    return semaphore
 
 
 async def _in_a_read_slot(work: Callable[_P, _R], *args: _P.args, **kwargs: _P.kwargs) -> _R:
@@ -164,31 +195,101 @@ async def _in_a_read_slot(work: Callable[_P, _R], *args: _P.args, **kwargs: _P.k
     reads the lake through `Catalog.query`, which opens its own DuckDB per
     call: nothing it holds crosses threads, and no ORM object leaves it.
     `to_thread` copies the context, so the caller's principal goes with it.
+
+    A cancelled request (a client that disconnects behind a
+    `BaseHTTPMiddleware`, as the perimeter gate is, may cancel the handler)
+    frees its slot at once while its thread runs on to the end, as
+    `_in_a_worker` does: after a burst of abandoned requests more than
+    `DASHBOARD_READ_SLOTS` threads can be busy for a while. Writes do not do
+    this; see `_in_the_write_slot`.
     """
-    loop = asyncio.get_running_loop()
-    slots = _read_slots.get(loop)
-    if slots is None:
-        slots = _read_slots[loop] = asyncio.Semaphore(DASHBOARD_READ_SLOTS)
-    async with slots:
+    async with _slots_on_this_loop(_read_slots, DASHBOARD_READ_SLOTS):
         return await asyncio.to_thread(work, *args, **kwargs)
 
 
-def off_the_loop(route: Callable[_P, _R]) -> Callable[_P, Coroutine[Any, Any, _R]]:
-    """Serve a synchronous route body through `_in_a_read_slot`.
+async def _in_the_write_slot(
+    work: Callable[_P, _R], *args: _P.args, **kwargs: _P.kwargs
+) -> _R:
+    """Run a synchronous dashboard write on a worker thread, holding the one
+    write slot and a read slot until the thread has finished.
+
+    The write slot is taken first, so a write waiting its turn does not hold
+    a read slot meanwhile. Unlike a read, a cancelled request keeps both
+    slots until its thread ends: freeing the write slot while the write runs
+    on would let the next write overlap it, which is the thing this slot is
+    for. Cancelled while still waiting, it takes nothing and writes nothing.
+    """
+    writes = _slots_on_this_loop(_write_slots, DASHBOARD_WRITE_SLOTS)
+    reads = _slots_on_this_loop(_read_slots, DASHBOARD_READ_SLOTS)
+    await writes.acquire()
+    try:
+        await reads.acquire()
+    except BaseException:
+        writes.release()
+        raise
+
+    def release(thread: asyncio.Future[_R]) -> None:
+        reads.release()
+        writes.release()
+        if not thread.cancelled():
+            thread.exception()  # retrieved, if its request has gone
+
+    try:
+        thread = asyncio.ensure_future(asyncio.to_thread(work, *args, **kwargs))
+    except BaseException:
+        reads.release()
+        writes.release()
+        raise
+    thread.add_done_callback(release)
+    return await asyncio.shield(thread)
+
+
+def _served_off_the_loop(
+    route: Callable[_P, _R], *, write: bool
+) -> Callable[_P, Coroutine[Any, Any, _R]]:
+    slot = _in_the_write_slot if write else _in_a_read_slot
+
+    async def serve(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        return await slot(route, *args, **kwargs)
+
+    functools.update_wrapper(serve, route)
+    del serve.__dict__["__wrapped__"]
+    serve.__dict__["__signature__"] = inspect.signature(route)
+    return serve
+
+
+@overload
+def off_the_loop(route: Callable[_P, _R]) -> Callable[_P, Coroutine[Any, Any, _R]]: ...
+
+
+@overload
+def off_the_loop(
+    *, write: bool
+) -> Callable[[Callable[_P, _R]], Callable[_P, Coroutine[Any, Any, _R]]]: ...
+
+
+def off_the_loop(
+    route: Callable[_P, _R] | None = None, *, write: bool = False
+) -> (
+    Callable[_P, Coroutine[Any, Any, _R]]
+    | Callable[[Callable[_P, _R]], Callable[_P, Coroutine[Any, Any, _R]]]
+):
+    """Serve a synchronous route body on a worker thread, in a read slot;
+    `@off_the_loop(write=True)` for a route that writes, which also holds the
+    one write slot so the dashboard's writes run one at a time.
 
     FastAPI sees the route's own signature, name and docstring, so the
     OpenAPI document does not change. `__wrapped__` is dropped so that it
     judges the wrapper, a coroutine function, and awaits it on the loop: a
     plain `def` route would go to its own pool instead, unbounded by the slots.
     """
+    if route is not None:
+        return _served_off_the_loop(route, write=write)
 
-    async def serve(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        return await _in_a_read_slot(route, *args, **kwargs)
+    def decorate(route: Callable[_P, _R]) -> Callable[_P, Coroutine[Any, Any, _R]]:
+        return _served_off_the_loop(route, write=write)
 
-    functools.update_wrapper(serve, route)
-    del serve.__dict__["__wrapped__"]
-    serve.__dict__["__signature__"] = inspect.signature(route)
-    return serve
+    return decorate
 
 #: Dispositions a human may set from the dashboard (spec 10 §2.2).
 #:
@@ -2234,7 +2335,7 @@ def triage_throughput(
 
 
 @router.post("/triage/{finding_id}/claim", response_model=TriageStateOut)
-@off_the_loop
+@off_the_loop(write=True)
 def claim_finding(
     request: Request, finding_id: str, body: ClaimRequest, principal: PrincipalDep
 ) -> TriageStateOut:
@@ -2262,7 +2363,7 @@ def claim_finding(
 
 
 @router.delete("/triage/{finding_id}/claim", response_model=TriageStateOut)
-@off_the_loop
+@off_the_loop(write=True)
 def release_finding(
     request: Request, finding_id: str, principal: PrincipalDep
 ) -> TriageStateOut:
@@ -2274,7 +2375,7 @@ def release_finding(
 
 
 @router.post("/triage/{finding_id}/snooze", response_model=TriageStateOut)
-@off_the_loop
+@off_the_loop(write=True)
 def snooze_finding(
     request: Request, finding_id: str, body: SnoozeRequest, principal: PrincipalDep
 ) -> TriageStateOut:
@@ -2300,7 +2401,7 @@ def snooze_finding(
 
 
 @router.delete("/triage/{finding_id}/snooze", response_model=TriageStateOut)
-@off_the_loop
+@off_the_loop(write=True)
 def wake_finding(
     request: Request, finding_id: str, principal: PrincipalDep
 ) -> TriageStateOut:
@@ -3078,7 +3179,7 @@ class RegressionLinkResult(BaseModel):
 @router.post(
     "/findings/{finding_id}/regression-test", response_model=RegressionLinkResult
 )
-@off_the_loop
+@off_the_loop(write=True)
 def link_regression_test(
     request: Request,
     finding_id: str,
@@ -4474,7 +4575,7 @@ def repo_surfaces(
 
 
 @router.post("/repos/{repo_id}/surfaces", response_model=SurfaceOut)
-@off_the_loop
+@off_the_loop(write=True)
 def declare_surface(
     request: Request, repo_id: str, body: SurfaceRequest, principal: PrincipalDep
 ) -> SurfaceOut:
@@ -4527,7 +4628,7 @@ def declare_surface(
 
 
 @router.delete("/repos/{repo_id}/surfaces/{surface_id}", status_code=204)
-@off_the_loop
+@off_the_loop(write=True)
 def remove_surface(
     request: Request, repo_id: str, surface_id: str, principal: PrincipalDep
 ) -> None:
@@ -4614,7 +4715,7 @@ def repo_controls(
 
 
 @router.post("/repos/{repo_id}/controls", response_model=ControlOut)
-@off_the_loop
+@off_the_loop(write=True)
 def declare_control(
     request: Request, repo_id: str, body: ControlRequest, principal: PrincipalDep
 ) -> ControlOut:
@@ -4667,7 +4768,7 @@ def declare_control(
 
 
 @router.post("/repos/{repo_id}/controls/{control_id}/confirm", response_model=ControlOut)
-@off_the_loop
+@off_the_loop(write=True)
 def confirm_control(
     request: Request, repo_id: str, control_id: str, principal: PrincipalDep
 ) -> ControlOut:
@@ -4708,7 +4809,7 @@ def confirm_control(
 
 
 @router.delete("/repos/{repo_id}/controls/{control_id}", status_code=204)
-@off_the_loop
+@off_the_loop(write=True)
 def withdraw_control(
     request: Request, repo_id: str, control_id: str, principal: PrincipalDep
 ) -> None:
@@ -6078,7 +6179,7 @@ REOPENABLE = (FindingStatus.FALSE_POSITIVE.value, FindingStatus.SUPPRESSED.value
 
 
 @router.post("/findings/{finding_id}/reopen", response_model=ReopenOut)
-@off_the_loop
+@off_the_loop(write=True)
 def reopen_finding(
     request: Request, finding_id: str, body: ReopenIn, principal: PrincipalDep
 ) -> ReopenOut:
@@ -6363,7 +6464,7 @@ async def apply_finding_status(
 
 
 @router.patch("/findings/{finding_id}/owner", response_model=OwnerChangeResult)
-@off_the_loop
+@off_the_loop(write=True)
 def set_finding_owner(
     request: Request, finding_id: str, body: OwnerChange, principal: PrincipalDep
 ) -> OwnerChangeResult:
@@ -7202,7 +7303,7 @@ class ReindexOut(BaseModel):
 
 
 @router.post("/inventory/reindex", response_model=ReindexOut)
-@off_the_loop
+@off_the_loop(write=True)
 def reindex_inventory(
     request: Request,
     principal: PrincipalDep,
