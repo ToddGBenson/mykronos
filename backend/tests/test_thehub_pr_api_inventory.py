@@ -32,7 +32,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.pipeline_steps import find, flat
+from tests.pipeline_steps import find, flat, job_plan
 
 PIPELINE = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 JOB = "pr-gates"
@@ -49,7 +49,7 @@ def _job() -> dict[str, Any]:
 
 def _wrapper() -> dict[str, Any]:
     """The top-level plan step that holds the api-inventory task."""
-    (step,) = [s for s in _job()["plan"]
+    (step,) = [s for s in job_plan(_job())
                if s.get("do") and any(t.get("task") == TASK for t in s["do"])]
     return step
 
@@ -105,7 +105,7 @@ def test_the_serialized_job_names_the_develop_image_exactly_where_pinned() -> No
 
 
 def test_exactly_one_develop_image_is_named_and_fetched() -> None:
-    plan = _job()["plan"]
+    plan = job_plan(_job())
     steps = flat(plan)
     assert [s.get("task") for s in steps if s.get("task") == "fetch-image"] == ["fetch-image"]
     builts = [s for s in plan if s.get("get") == "built"]
@@ -152,7 +152,7 @@ def test_the_image_fetch_holds_no_credential_either() -> None:
 def test_the_remote_step_is_wrapped_like_the_gates() -> None:
     """A linux worker that never ran it is an outage, not a verdict
     (linux_absent), and this host checks what it wrote (linux-verdict)."""
-    plan = _job()["plan"]
+    plan = job_plan(_job())
     wrapper = _wrapper()
     assert wrapper["on_failure"]["task"] == "linux-worker-absent"
     assert wrapper["on_error"]["task"] == "linux-worker-absent"

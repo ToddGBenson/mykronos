@@ -674,6 +674,8 @@ def test_no_task_in_the_job_gains_a_credential() -> None:
         "((mykronos-url))", "((thehub-ingestion-token))", "((source-deploy-key))",
         "((thehub-branch))", "((thehub-url))", "((hub-deploy-token))", "((registry))",
         "((.:built_sha))", "((mykronos-ref))",
+        # [TheHub #63296] pick's list, loaded and run `across`: no credential.
+        "((.:judge))",
     }
 
 

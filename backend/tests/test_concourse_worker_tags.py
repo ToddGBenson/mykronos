@@ -56,6 +56,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.pipeline_steps import job_plan
+
 ROOT = Path(__file__).resolve().parents[2]
 CONCOURSE = ROOT / "deploy" / "concourse"
 COMPOSE = CONCOURSE / "docker-compose.yml"
@@ -511,7 +513,7 @@ def test_a_remote_task_is_bounded_by_a_wrapping_timeout(where: tuple[str, str, s
     pipeline, job_name, task_name = where
     doc = _load(CONCOURSE / "pipelines" / f"{pipeline}.yml")
     job = next(j for j in doc["jobs"] if j["name"] == job_name)
-    assert _timeout_wrapped(job["plan"], task_name) is True, (
+    assert _timeout_wrapped(job_plan(job), task_name) is True, (
         f"{job_name}/{task_name} must sit in a `do:` or `try:` that carries `timeout:`"
     )
 
@@ -771,7 +773,7 @@ def test_linux_absent_reads_the_rc_file_not_the_directory() -> None:
 def test_this_host_decides_a_gating_remote_tasks_exit_code(where: tuple[str, str, str]) -> None:
     """The step after the remote task's wrapper is the host-side decider, and
     it runs on this host."""
-    plan = _job(where)["plan"]
+    plan = job_plan(_job(where))
     holder = next(i for i, s in enumerate(plan) if any(x.get("task") == where[2]
                                                        for x in _every_step([s])))
     after = plan[holder + 1] if holder + 1 < len(plan) else {}

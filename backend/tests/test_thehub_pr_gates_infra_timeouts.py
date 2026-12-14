@@ -39,6 +39,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.pipeline_steps import job_hook, job_plan
+
 PIPELINE = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 JOB = "pr-gates"
 HEAD = "a" * 40
@@ -53,12 +55,12 @@ def _job() -> dict[str, Any]:
 
 def _hook_steps(hook: str) -> list[dict[str, Any]]:
     """A hook's steps, with a `try:` unwrapped to the step it guards."""
-    return [s.get("try", s) for s in _job().get(hook, {}).get("do", [])]
+    return [s.get("try", s) for s in (job_hook(_job(), hook) or {}).get("do", [])]
 
 
 def _step(task: str) -> dict[str, Any]:
     """A plan step by task name, inside a `do:` wrapper too."""
-    for s in _job()["plan"]:
+    for s in job_plan(_job()):
         if s.get("task") == task:
             return s
         for inner in s.get("do") or []:
@@ -153,7 +155,7 @@ def test_the_check_run_is_posted_before_the_hub_report(hook: str) -> None:
 def test_a_refused_check_post_cannot_skip_the_hub_report(hook: str) -> None:
     """Review of #1175, N4: the check step is first, so it is wrapped in
     `try:`; a refused or unreachable post still lets the Hub hear the result."""
-    first = _job()[hook]["do"][0]
+    first = job_hook(_job(), hook)["do"][0]
     assert set(first) == {"try"} and first["try"]["task"] == CHECK
 
 
@@ -175,7 +177,7 @@ def test_the_pick_keeps_its_cap() -> None:
 
 def _wrapper() -> dict[str, Any]:
     """The timed `do:` that holds `gates`, with its linux_absent hooks."""
-    return next(s for s in _job()["plan"]
+    return next(s for s in job_plan(_job())
                 if any(i.get("task") == "gates" for i in s.get("do") or []))
 
 

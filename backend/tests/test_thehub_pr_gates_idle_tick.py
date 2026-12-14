@@ -53,6 +53,12 @@ REAL = frozenset({"linux-worker-absent", "linux-verdict", "report-check-run"})
 HOOKS = ("ensure", "on_error", "on_abort", "on_failure", "on_success")
 
 
+class _Build(FakeBuild):
+    """FakeBuild, also running linux-verdict from its own script."""
+
+    RUNNABLE = FakeBuild.RUNNABLE | REAL
+
+
 class _Error(Exception):
     """A Concourse error (a lost worker, no worker): not a failed step."""
 
@@ -189,7 +195,7 @@ class Run:
 
 def _build(job: dict[str, Any], tmp_path: Path, url: str, *, picked: bool,
            outcomes: dict[str, str] | None = None) -> Run:
-    run = Run(FakeBuild(tmp_path / "build", tmp_path / "caches", url), outcomes or {}, picked)
+    run = Run(_Build(tmp_path / "build", tmp_path / "caches", url), outcomes or {}, picked)
     whole = {k: v for k, v in job.items() if k in HOOKS}
     with contextlib.suppress(_Error):  # the build errored; its hooks have run
         run.step({**whole, "do": job["plan"]})

@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.pipeline_steps import job_plan
 from tests.pr_gates_replay import Arrival, Replay, percentile, replay
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -73,7 +74,7 @@ def _pipeline_settings() -> tuple[float, int]:
     """(tick minutes, builds in flight), as thehub.yml sets them."""
     doc = yaml.safe_load(PIPELINE.read_text(encoding="utf-8"))
     job = next(j for j in doc["jobs"] if j["name"] == "pr-gates")
-    trigger = next(s for s in job["plan"] if s.get("trigger"))
+    trigger = next(s for s in job_plan(job) if s.get("trigger"))
     clock = next(r for r in doc["resources"] if r["name"] == trigger["get"])
     assert clock["type"] == "time"
     tick = _minutes(clock["source"]["interval"])
