@@ -426,6 +426,12 @@ async def test_the_probe_sweep_leaves_the_loop_free(
 # Dependabot autopilot (13-20 s) block the same way. These run the job exactly
 # as the scheduler does, from the closure the app hands `_every`, with a slow
 # fake that blocks for up to 3 s inside the job's synchronous body.
+#
+# Then stale-drafts: 16.4 s after a restart, the watchdog dumping the loop
+# thread in `stewardship.py` `close_superseded_drafts`, at its lake query. And
+# fix-verification, which ran 62-298 s but never on the loop thread: every
+# dump in that window has its lake reads in a worker, as 63280 left them. Its
+# case pins that the scheduled closure keeps it so; it is not moved again.
 
 #: How long each slow fake blocks if the probe never comes: Docker's timeout.
 SLOW_FAKE_SECONDS = 3.0
@@ -469,15 +475,47 @@ def _block_in(job: str, gate: Gate, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(main, "OracleService", lambda *a, **k: SlowOracle(gate, *a, **k))
     elif job == "library-checks":
         monkeypatch.setattr(libraries, "entries", _slow(gate, libraries.entries))
-    else:
+    elif job == jobs.DEPENDABOT_AUTOPILOT_JOB:
         monkeypatch.setattr(
             jobs, "_requests_by_pull_request", _slow(gate, jobs._requests_by_pull_request)
         )
 
 
+def _block_in_the_lake(
+    job: str, catalog: Any, gate: Gate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The jobs whose slow part is the app's own lake: its first read of the
+    fix events, where the watchdog caught stale-drafts."""
+    if job == "stale-drafts":
+        real_query = catalog.query
+
+        def query(sql: str, params: list[Any] | None = None) -> list[tuple[Any, ...]]:
+            if "FROM remediation_events e" in sql:  # `close_superseded_drafts`
+                gate.hold()
+            return real_query(sql, params)
+
+        monkeypatch.setattr(catalog, "query", query)
+    elif job == "fix-verification":
+        real_all_files = catalog.all_files
+
+        def all_files(table: str) -> list[Any]:
+            if table == "remediation_events":  # `_event_rows`: what is pending
+                gate.hold()
+            return real_all_files(table)
+
+        monkeypatch.setattr(catalog, "all_files", all_files)
+
+
 @pytest.mark.parametrize(
     "job",
-    ["pull-request-stamps", "portfolio", "library-checks", jobs.DEPENDABOT_AUTOPILOT_JOB],
+    [
+        "pull-request-stamps",
+        "portfolio",
+        "library-checks",
+        jobs.DEPENDABOT_AUTOPILOT_JOB,
+        "stale-drafts",
+        "fix-verification",
+    ],
 )
 async def test_the_remaining_jobs_leave_the_loop_free(
     job: str, settings: Settings, monkeypatch: pytest.MonkeyPatch
@@ -498,8 +536,8 @@ async def test_the_remaining_jobs_leave_the_loop_free(
     )
     async with app.router.lifespan_context(app):
         await asyncio.sleep(0)  # the scheduler's tasks, each handing `record` its job
-        if job == "portfolio":
-            # One repository the score is for, so the scorer is reached.
+        if job in ("portfolio", "stale-drafts"):
+            # One active repository, so the scorer and the draft sweep reach it.
             with app.state.db.session() as session:
                 org = Organization(github_org_login=REPO.split("/")[0])
                 session.add(org)
@@ -515,6 +553,7 @@ async def test_the_remaining_jobs_leave_the_loop_free(
                     )
                 )
                 session.commit()
+        _block_in_the_lake(job, app.state.catalog, gate, monkeypatch)
         await _loop_answers_while_blocked(app, gate, captured[job]())
 
 
