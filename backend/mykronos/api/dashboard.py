@@ -165,9 +165,19 @@ DASHBOARD_READ_SLOTS = 8
 #: of them a DuckDB "Catalog write-write conflict" on the writable catalog,
 #: after the partition may already be rewritten and before the route's audit
 #: row; `claim_finding` reads the holder before it writes ("first write
-#: wins"). This restores that order among the dashboard's own writes. It does
-#: not order them against compaction or the sweeps, which write from their
-#: own threads; that was so before #63285 too.
+#: wins"). The threaded write routes hold it for their whole body; the write
+#: routes still on the loop (`apply_finding_status`, so the status, the
+#: classification-review, the batch-disposition and the cluster routes;
+#: `reown_findings`; `triage_batch`'s worklist actions) hold it around their
+#: synchronous write with `async with _the_write_slot()` (Fable D1). That
+#: restores the order among the findings and worklist writes of the dashboard
+#: and the cluster route. It does not order them against compaction or the
+#: sweeps, which write from their own threads; that was so before #63285 too.
+#:
+#: A write whose thread never ends holds the slot until the process restarts,
+#: and a slow one queues every other dashboard write behind it: a non-dry-run
+#: `reindex_inventory` holds every claim, snooze, status and owner change
+#: until it finishes.
 DASHBOARD_WRITE_SLOTS = 1
 
 _Slots = weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]
@@ -207,6 +217,14 @@ async def _in_a_read_slot(work: Callable[_P, _R], *args: _P.args, **kwargs: _P.k
         return await asyncio.to_thread(work, *args, **kwargs)
 
 
+def _the_write_slot() -> asyncio.Semaphore:
+    """The loop's one write slot, for a write that runs on the loop's thread:
+    `async with _the_write_slot():` around the synchronous write, with no
+    `await` inside, so it can neither be cancelled part-way nor wait on
+    another write while it holds the slot."""
+    return _slots_on_this_loop(_write_slots, DASHBOARD_WRITE_SLOTS)
+
+
 async def _in_the_write_slot(
     work: Callable[_P, _R], *args: _P.args, **kwargs: _P.kwargs
 ) -> _R:
@@ -219,7 +237,7 @@ async def _in_the_write_slot(
     on would let the next write overlap it, which is the thing this slot is
     for. Cancelled while still waiting, it takes nothing and writes nothing.
     """
-    writes = _slots_on_this_loop(_write_slots, DASHBOARD_WRITE_SLOTS)
+    writes = _the_write_slot()
     reads = _slots_on_this_loop(_read_slots, DASHBOARD_READ_SLOTS)
     await writes.acquire()
     try:
@@ -231,8 +249,17 @@ async def _in_the_write_slot(
     def release(thread: asyncio.Future[_R]) -> None:
         reads.release()
         writes.release()
-        if not thread.cancelled():
-            thread.exception()  # retrieved, if its request has gone
+        if thread.cancelled():
+            return
+        failure = thread.exception()  # retrieved, so asyncio does not complain
+        if failure is not None and abandoned:
+            # Its request has gone, so nobody else will see this. The type
+            # only, scrubbed: a database error's text can carry the query.
+            logger.warning(
+                "An abandoned dashboard write %s failed: %s",
+                scrub(getattr(work, "__name__", "?")),
+                scrub(type(failure).__name__),
+            )
 
     try:
         thread = asyncio.ensure_future(asyncio.to_thread(work, *args, **kwargs))
@@ -240,8 +267,13 @@ async def _in_the_write_slot(
         reads.release()
         writes.release()
         raise
+    abandoned = False
     thread.add_done_callback(release)
-    return await asyncio.shield(thread)
+    try:
+        return await asyncio.shield(thread)
+    except asyncio.CancelledError:
+        abandoned = not thread.done()
+        raise
 
 
 def _served_off_the_loop(
@@ -2504,30 +2536,34 @@ async def triage_batch(
 
     applied: list[str] = []
     refused: dict[str, str] = {}
-    with request.app.state.db.session() as session:
-        for finding_id in body.finding_ids:
-            try:
-                if body.action == "claim":
-                    if not (body.by or "").strip():
-                        raise worklist.WorklistError("`by` is required to claim.")
-                    repo = _finding_repo(request, finding_id)
-                    worklist.claim(session, finding_id, repo, by=str(body.by).strip())
-                elif body.action == "release":
-                    worklist.release(session, finding_id)
-                elif body.action == "snooze":
-                    if body.until is None:
-                        raise worklist.WorklistError("`until` is required to snooze.")
-                    repo = _finding_repo(request, finding_id)
-                    worklist.snooze(
-                        session, finding_id, repo, until=body.until, reason=body.reason
-                    )
-                else:
-                    worklist.wake(session, finding_id)
-                applied.append(finding_id)
-            except worklist.WorklistError as exc:
-                refused[finding_id] = str(exc)
-            except HTTPException as exc:
-                refused[finding_id] = str(exc.detail)
+    # On the loop's thread, so in the write slot: a threaded claim reads the
+    # holder and writes, and the two must not interleave (Fable D1). The
+    # `disposition` action above takes the slot per finding instead.
+    async with _the_write_slot():
+        with request.app.state.db.session() as session:
+            for finding_id in body.finding_ids:
+                try:
+                    if body.action == "claim":
+                        if not (body.by or "").strip():
+                            raise worklist.WorklistError("`by` is required to claim.")
+                        repo = _finding_repo(request, finding_id)
+                        worklist.claim(session, finding_id, repo, by=str(body.by).strip())
+                    elif body.action == "release":
+                        worklist.release(session, finding_id)
+                    elif body.action == "snooze":
+                        if body.until is None:
+                            raise worklist.WorklistError("`until` is required to snooze.")
+                        repo = _finding_repo(request, finding_id)
+                        worklist.snooze(
+                            session, finding_id, repo, until=body.until, reason=body.reason
+                        )
+                    else:
+                        worklist.wake(session, finding_id)
+                    applied.append(finding_id)
+                except worklist.WorklistError as exc:
+                    refused[finding_id] = str(exc)
+                except HTTPException as exc:
+                    refused[finding_id] = str(exc.detail)
 
     logger.info(
         "Batch %s over %d finding(s) by %s: %d applied, %d refused",
@@ -6277,7 +6313,26 @@ async def apply_finding_status(
     `audit_extra` lands in the per-finding audit entry beside the status and
     the reason, so a disposition made for a cluster says which cluster, on
     every member's own history.
+
+    Still on the loop's thread (moving it off is TheHub #63367), so it holds
+    the write slot from its read of the finding to its audit row: a threaded
+    `reopen_finding` or `set_finding_owner` cannot write in between (Fable D1
+    on #1339). The decision itself does not await.
     """
+    async with _the_write_slot():
+        return _apply_finding_status(
+            request, finding_id, body, principal, audit_extra=audit_extra
+        )
+
+
+def _apply_finding_status(
+    request: Request,
+    finding_id: str,
+    body: StatusChange,
+    principal: Any,
+    *,
+    audit_extra: dict[str, Any] | None,
+) -> StatusChangeResult:
     if not principal.may_write:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -6672,13 +6727,16 @@ async def reown_findings(
         for change in changes:
             key = (change["owner"], change["owner_source"])
             grouped.setdefault(key, []).append(change["finding_id"])
-        for (owner, source), finding_ids in grouped.items():
-            update_findings(
-                catalog,
-                locate_findings(catalog, finding_ids),
-                "owner = ?, owner_source = ?",
-                [owner, source],
-            )
+        # On the loop's thread, so in the write slot: a threaded owner change
+        # or reopen must not write the lake at the same moment (Fable D1).
+        async with _the_write_slot():
+            for (owner, source), finding_ids in grouped.items():
+                update_findings(
+                    catalog,
+                    locate_findings(catalog, finding_ids),
+                    "owner = ?, owner_source = ?",
+                    [owner, source],
+                )
 
     return ReownOut(
         scanned=report.scanned,

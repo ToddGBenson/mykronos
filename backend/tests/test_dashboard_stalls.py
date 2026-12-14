@@ -484,7 +484,8 @@ def _unordered_writes(sources: list[str]) -> set[str]:
     unordered, outside an `async with _the_write_slot():` block, unless it is
     itself a threaded write route (`@off_the_loop(write=True)`), which holds
     the slot for its whole body. The routes reached that way are named; so is
-    a helper that writes unordered and that nothing here calls.
+    a helper that writes unordered and that nothing here calls. A helper
+    called only inside the slot is ordered by its callers.
     """
     functions: dict[str, _Function] = {}
     routes: set[str] = set()
@@ -512,7 +513,12 @@ def _unordered_writes(sources: list[str]) -> set[str]:
         if not more:
             break
         writers |= more
-    called = {_called_name(call) for calls in outside.values() for call in calls}
+    called = {
+        _called_name(node)
+        for f in functions.values()
+        for node in ast.walk(f)
+        if isinstance(node, ast.Call)
+    }
     return {name for name in writers if name in routes or name not in called}
 
 
@@ -569,6 +575,13 @@ async def other(request):
 async def fine(request):
     async with _the_write_slot():
         worklist.wake(None, "f")
+        _ordered_helper(request)
+
+def _ordered_helper(request):
+    update_findings(request.app.state.catalog, [], "owner = ?", ["x"])
+
+def _nobody_calls_this(request):
+    worklist.claim(None, "f", "acme/x", by="@a")
 
 @router.post("/triage/threaded")
 @off_the_loop(write=True)
@@ -585,7 +598,11 @@ async def reentrant(request):
 
 
 def test_the_guard_names_an_async_write_route_without_the_slot() -> None:
-    assert _unordered_writes([_AN_ASYNC_WRITE_WITHOUT_THE_SLOT]) == {"thing", "other"}
+    assert _unordered_writes([_AN_ASYNC_WRITE_WITHOUT_THE_SLOT]) == {
+        "thing",
+        "other",
+        "_nobody_calls_this",
+    }
     assert _awaits_in_the_slot([_AN_AWAIT_IN_THE_SLOT]) == {"reentrant"}
 
 
