@@ -16,4 +16,15 @@
     # pinned) and in the verification hints of Set-AppPortScope.ps1 and
     # Set-RegistryScope.ps1.
     HubLanAddress = '192.0.2.10'
+
+    # Concourse (TheHub #63313), read by Get-ConcourseEndpoint: the fly
+    # logins (Connect-AgentFly.ps1, set-*-pipeline.ps1), the deploy verdict
+    # (deploy/mykronos/ConcourseRead.ps1) and Auto Deploy. Unlike the value
+    # above these have a default, today's loopback address with no CA,
+    # so they stay commented out until Concourse moves. Then set both: the
+    # web node's https base URL and the PEM file of the CA that signed its
+    # certificate (empty = the Windows trust store). CONCOURSE_URL and
+    # CONCOURSE_CA_CERT in the environment override the pair for one run.
+    # ConcourseUrl = 'https://192.0.2.20'
+    # ConcourseCaCert = '<path to the operator CA, ca.crt>'
 }

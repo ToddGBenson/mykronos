@@ -1677,6 +1677,7 @@ async def _portfolio_lanes(
             settings.concourse_url,
             team=settings.concourse_team,
             external_url=settings.concourse_external_url,
+            ca_cert=settings.concourse_ca_cert,
         )
 
         def read_concourse() -> dict[str, dict[str, LaneResult]]:
@@ -2693,6 +2694,7 @@ async def _ci_status(
         settings.concourse_url,
         team=settings.concourse_team,
         external_url=settings.concourse_external_url,
+        ca_cert=settings.concourse_ca_cert,
     ).status_for(repo_full_name)
 
 
@@ -2789,7 +2791,9 @@ async def repo_ci(request: Request, repo_id: str, principal: PrincipalDep) -> Ci
             source=source,
             cache=request.app.state.ci_why_cache,
             concourse=(
-                ConcourseWhyReader(settings.concourse_url) if settings.concourse_url else None
+                ConcourseWhyReader(settings.concourse_url, ca_cert=settings.concourse_ca_cert)
+                if settings.concourse_url
+                else None
             ),
             github=github,
         ),
@@ -2800,7 +2804,11 @@ async def repo_ci(request: Request, repo_id: str, principal: PrincipalDep) -> Ci
             cache=request.app.state.ci_record_cache,
             pipeline=status.pipeline,
             concourse=(
-                ConcourseClient(settings.concourse_url, team=settings.concourse_team)
+                ConcourseClient(
+                    settings.concourse_url,
+                    team=settings.concourse_team,
+                    ca_cert=settings.concourse_ca_cert,
+                )
                 if settings.concourse_url
                 else None
             ),
@@ -8106,6 +8114,7 @@ async def _ci_stall_now(request: Request) -> CiStallOut:
             settings.concourse_url,
             team=settings.concourse_team,
             external_url=settings.concourse_external_url,
+            ca_cert=settings.concourse_ca_cert,
         )
         payload = await asyncio.to_thread(client.all_jobs)
         stall = platform_health.assess_ci_stall(payload, link=client.build_url)

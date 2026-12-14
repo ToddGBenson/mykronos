@@ -822,6 +822,7 @@ async def _deploy_facts(state: Any, now: datetime) -> DeployFacts:
             settings.concourse_url,
             team=settings.concourse_team,
             external_url=settings.concourse_external_url,
+            ca_cert=settings.concourse_ca_cert,
         )
         jobs = await asyncio.to_thread(concourse.jobs, DEPLOY_PIPELINE)
         if jobs is None:

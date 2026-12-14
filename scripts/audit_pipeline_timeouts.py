@@ -14,12 +14,17 @@ knows about every pipeline instead of the two that were hardcoded here.
 
     python scripts/audit_pipeline_timeouts.py
     CONCOURSE_URL=http://elsewhere:8080 python scripts/audit_pipeline_timeouts.py
+    CONCOURSE_URL=https://elsewhere CONCOURSE_CA_CERT=ca.crt python scripts/...
+
+CONCOURSE_URL and CONCOURSE_CA_CERT are the names every host script reads
+Concourse from (TheHub #63313); unset, today's address and the system's trust.
 
 Exit 0 when every cap clears its observed worst run with margin, 1 when a cap
 should be raised, 2 when Concourse could not be read -- which is NOT clean.
 """
 import json
 import os
+import ssl
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -63,13 +68,18 @@ def _http_base(value, name):
 
 CONCOURSE = _http_base(os.environ.get("CONCOURSE_URL", "http://127.0.0.1:8080"), "CONCOURSE_URL")
 TEAM = os.environ.get("CONCOURSE_TEAM", "main")
+#: The PEM file of the CA that signed an https Concourse's certificate
+#: (TheHub #63313): that CA and only it is trusted, and the host name is still
+#: checked. Empty is the system's trust store; nothing here skips verification.
+CA_CERT = os.environ.get("CONCOURSE_CA_CERT", "").strip()
 #: Pipelines this repository holds the definition for. A pipeline Concourse
 #: knows about and this checkout does not is somebody else's to audit.
 PIPELINE_DIR = Path("deploy/concourse/pipelines")
 
 
 def _api(path):
-    with urlopen(f"{CONCOURSE}{path}", timeout=20) as response:
+    context = ssl.create_default_context(cafile=CA_CERT) if CA_CERT else None
+    with urlopen(f"{CONCOURSE}{path}", timeout=20, context=context) as response:
         return json.load(response)
 
 

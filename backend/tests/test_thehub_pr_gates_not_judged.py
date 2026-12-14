@@ -676,6 +676,9 @@ def test_no_task_in_the_job_gains_a_credential() -> None:
         "((.:built_sha))", "((mykronos-ref))",
         # [TheHub #63296] pick's list, loaded and run `across`: no credential.
         "((.:judge))",
+        # TheHub #63313: not a credential. Concourse's own address, for the
+        # job links in TheHub's reports, committed in vars/thehub.yml.
+        "((concourse-url))",
     }
 
 

@@ -1115,7 +1115,7 @@ function Get-PublishRecord {
                     "",
                     "The deploy pulls only the digests publish-backend and publish-frontend's kaniko steps printed for the",
                     "commit, never a tag: the registry takes anonymous pushes, so a tag names whatever was pushed last.",
-                    "Nothing has been pulled. Wait for the publish jobs (pending), or check Concourse at 127.0.0.1:8080."
+                    "Nothing has been pulled. Wait for the publish jobs (pending), or check Concourse at $($script:ConcourseReadBase)."
                 )) -join [Environment]::NewLine)
     }
     Write-Host "Publish record: $($record.Build) pushed $(Format-Short $Sha) as backend $($record.Backend), frontend $($record.Frontend)." -ForegroundColor DarkGray

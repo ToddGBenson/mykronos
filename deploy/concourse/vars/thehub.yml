@@ -52,6 +52,15 @@ thehub-demo-public-url: https://demo.toddbenson.net
 
 # TheHub's own API, where this pipeline reports its stages back to.
 thehub-url: http://192.168.65.254:8000
+
+# The base of the Concourse job links TheHub's failure reports carry
+# (hub_params' CONCOURSE_URL; TheHub #63313). A link a person opens, so not
+# necessarily where a task or fly reaches Concourse. Today's value, which
+# set-thehub-pipeline.ps1's -ConcourseLinkUrl also defaults to. When
+# Concourse moves, this one line changes (or the line goes and the value is
+# put in Vault as concourse/main/thehub/concourse-url, if the new address
+# should not be in this public repository).
+concourse-url: http://localhost:8080
 thehub-release-bucket: thehub-releases
 
 # Headroom over a demo rebuild from empty volumes: poll interval, stack
