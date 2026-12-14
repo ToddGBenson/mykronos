@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
+import inspect
 import json
 import logging
 import time
+import weakref
+from collections.abc import Callable, Coroutine
 from datetime import UTC, date, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, ParamSpec, TypeVar
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, Response
@@ -135,6 +139,56 @@ from mykronos.threat_intel import extract_cve
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
+
+#: How many dashboard reads run at once, each on a worker thread (TheHub
+#: #63285). The portfolio page asks for about 38 together; on the event loop
+#: they ran one after another and /healthz waited behind them all. Off it and
+#: unbounded, they would open 38 DuckDBs at once and take every worker of the
+#: default executor, which the scheduled jobs use too (18 on the production
+#: host). A request past the bound waits on the loop, where waiting is free.
+DASHBOARD_READ_SLOTS = 8
+
+_read_slots: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+async def _in_a_read_slot(work: Callable[_P, _R], *args: _P.args, **kwargs: _P.kwargs) -> _R:
+    """Run synchronous database or lake work on a worker thread, once one of
+    the loop's read slots is free.
+
+    Safe for work that opens and closes its own session (`db.session()`) and
+    reads the lake through `Catalog.query`, which opens its own DuckDB per
+    call: nothing it holds crosses threads, and no ORM object leaves it.
+    `to_thread` copies the context, so the caller's principal goes with it.
+    """
+    loop = asyncio.get_running_loop()
+    slots = _read_slots.get(loop)
+    if slots is None:
+        slots = _read_slots[loop] = asyncio.Semaphore(DASHBOARD_READ_SLOTS)
+    async with slots:
+        return await asyncio.to_thread(work, *args, **kwargs)
+
+
+def off_the_loop(route: Callable[_P, _R]) -> Callable[_P, Coroutine[Any, Any, _R]]:
+    """Serve a synchronous route body through `_in_a_read_slot`.
+
+    FastAPI sees the route's own signature, name and docstring, so the
+    OpenAPI document does not change. `__wrapped__` is dropped so that it
+    judges the wrapper, a coroutine function, and awaits it on the loop: a
+    plain `def` route would go to its own pool instead, unbounded by the slots.
+    """
+
+    async def serve(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        return await _in_a_read_slot(route, *args, **kwargs)
+
+    functools.update_wrapper(serve, route)
+    del serve.__dict__["__wrapped__"]
+    serve.__dict__["__signature__"] = inspect.signature(route)
+    return serve
 
 #: Dispositions a human may set from the dashboard (spec 10 §2.2).
 #:
@@ -1596,6 +1650,16 @@ def _queries(request: Request) -> DashboardQueries:
     return DashboardQueries(request.app.state.catalog)
 
 
+def _an_installation(request: Request) -> int | None:
+    with request.app.state.db.session() as session:
+        row = (
+            session.execute(select(RepoOnboarding).where(RepoOnboarding.status != "removed"))
+            .scalars()
+            .first()
+        )
+        return row.github_installation_id if row else None
+
+
 async def _estate(request: Request, onboarded: set[str]) -> EstateOut:
     """Read the installation's scope and compare it to what is onboarded.
 
@@ -1607,15 +1671,7 @@ async def _estate(request: Request, onboarded: set[str]) -> EstateOut:
     visible: list[str] | None = None
     factory = getattr(request.app.state, "github_factory", None)
     if factory is not None:
-        with request.app.state.db.session() as session:
-            row = (
-                session.execute(
-                    select(RepoOnboarding).where(RepoOnboarding.status != "removed")
-                )
-                .scalars()
-                .first()
-            )
-            installation_id = row.github_installation_id if row else None
+        installation_id = await _in_a_read_slot(_an_installation, request)
         if installation_id is not None:
             try:
                 client = factory.for_installation(installation_id)
@@ -1729,13 +1785,15 @@ async def _portfolio_lanes(
     return out
 
 
-@router.get("/portfolio", response_model=PortfolioOut)
-async def portfolio(
-    request: Request,
-    principal: PrincipalDep,
-    include_removed: Annotated[bool, Query()] = False,
-) -> PortfolioOut:
-    """The landing page (spec 10 §2.1)."""
+def _portfolio_reads(
+    request: Request, include_removed: bool
+) -> tuple[
+    list[Any],
+    PortfolioSummary,
+    dict[str, DeployLagOut | None],
+    list[tuple[str, str, int | None]],
+]:
+    """The portfolio's database and lake reads, on a worker thread."""
     with request.app.state.db.session() as session:
         rows, summary = _queries(request).portfolio(session, include_removed=include_removed)
         onboardings = session.scalars(select(RepoOnboarding)).all()
@@ -1747,7 +1805,19 @@ async def portfolio(
             (o.github_repo_full_name, o.scanned_by, o.github_installation_id)
             for o in onboardings
         ]
+    return rows, summary, lags, ci_targets
 
+
+@router.get("/portfolio", response_model=PortfolioOut)
+async def portfolio(
+    request: Request,
+    principal: PrincipalDep,
+    include_removed: Annotated[bool, Query()] = False,
+) -> PortfolioOut:
+    """The landing page (spec 10 §2.1)."""
+    rows, summary, lags, ci_targets = await _in_a_read_slot(
+        _portfolio_reads, request, include_removed
+    )
     lanes = await _portfolio_lanes(request, ci_targets)
     for row in rows:
         with_lanes(row.capability_states, lanes.get(row.repo_full_name))
@@ -1854,7 +1924,8 @@ class EstateToxicCombinationsOut(BaseModel):
 
 
 @router.get("/toxic-combinations", response_model=EstateToxicCombinationsOut)
-async def toxic_combinations(
+@off_the_loop
+def toxic_combinations(
     request: Request,
     principal: PrincipalDep,
     repo: Annotated[str | None, Query(max_length=255)] = None,
@@ -1895,7 +1966,8 @@ async def toxic_combinations(
 
 
 @router.get("/triage", response_model=TriageQueue)
-async def triage(
+@off_the_loop
+def triage(
     request: Request,
     principal: PrincipalDep,
     severity: Annotated[Severity | None, Query()] = None,
@@ -1972,7 +2044,8 @@ async def triage(
 
 
 @router.get("/trends")
-async def trends(
+@off_the_loop
+def trends(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -2050,7 +2123,8 @@ async def trends(
 
 
 @router.get("/maturity")
-async def maturity(
+@off_the_loop
+def maturity(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -2139,7 +2213,8 @@ def _require_writer(principal: Any, verb: str) -> None:
 
 
 @router.get("/triage/throughput")
-async def triage_throughput(
+@off_the_loop
+def triage_throughput(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -2159,7 +2234,8 @@ async def triage_throughput(
 
 
 @router.post("/triage/{finding_id}/claim", response_model=TriageStateOut)
-async def claim_finding(
+@off_the_loop
+def claim_finding(
     request: Request, finding_id: str, body: ClaimRequest, principal: PrincipalDep
 ) -> TriageStateOut:
     """Take a row (spec 27 §3.1).
@@ -2186,7 +2262,8 @@ async def claim_finding(
 
 
 @router.delete("/triage/{finding_id}/claim", response_model=TriageStateOut)
-async def release_finding(
+@off_the_loop
+def release_finding(
     request: Request, finding_id: str, principal: PrincipalDep
 ) -> TriageStateOut:
     """Hand a row back. The snooze, if any, is a separate decision and stays."""
@@ -2197,7 +2274,8 @@ async def release_finding(
 
 
 @router.post("/triage/{finding_id}/snooze", response_model=TriageStateOut)
-async def snooze_finding(
+@off_the_loop
+def snooze_finding(
     request: Request, finding_id: str, body: SnoozeRequest, principal: PrincipalDep
 ) -> TriageStateOut:
     """Put a row down until a date, deciding nothing about it (spec 27 §3.1).
@@ -2222,7 +2300,8 @@ async def snooze_finding(
 
 
 @router.delete("/triage/{finding_id}/snooze", response_model=TriageStateOut)
-async def wake_finding(
+@off_the_loop
+def wake_finding(
     request: Request, finding_id: str, principal: PrincipalDep
 ) -> TriageStateOut:
     """Bring a snoozed row back early. The claim, if any, stays."""
@@ -2361,7 +2440,8 @@ async def triage_batch(
 
 
 @router.get("/repos/{repo_id}/insider-risk", response_model=InsiderRiskPage)
-async def repo_insider_risk(
+@off_the_loop
+def repo_insider_risk(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -2617,7 +2697,8 @@ class CiPage(BaseModel):
 
 
 @router.get("/vulnerability-management")
-async def vulnerability_management(
+@off_the_loop
+def vulnerability_management(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -2867,7 +2948,8 @@ async def repo_ci(request: Request, repo_id: str, principal: PrincipalDep) -> Ci
 
 
 @router.get("/repos/{repo_id}/sscs", response_model=SscsPage)
-async def repo_sscs(
+@off_the_loop
+def repo_sscs(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -2884,7 +2966,8 @@ async def repo_sscs(
 
 
 @router.get("/repos/{repo_id}/sscs/sbom")
-async def repo_sbom(
+@off_the_loop
+def repo_sbom(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -2995,7 +3078,8 @@ class RegressionLinkResult(BaseModel):
 @router.post(
     "/findings/{finding_id}/regression-test", response_model=RegressionLinkResult
 )
-async def link_regression_test(
+@off_the_loop
+def link_regression_test(
     request: Request,
     finding_id: str,
     body: RegressionLinkRequest,
@@ -3046,7 +3130,8 @@ async def link_regression_test(
 
 
 @router.get("/repos/{repo_id}/regression-coverage")
-async def regression_coverage(
+@off_the_loop
+def regression_coverage(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> dict[str, Any]:
     """Which fixed vulnerabilities would we notice coming back? (spec 31 §3)
@@ -3463,7 +3548,8 @@ def _source_paths(request: Request, repo_full_name: str) -> list[str]:
 
 
 @router.get("/incident", response_model=IncidentOut)
-async def incident_lookup(
+@off_the_loop
+def incident_lookup(
     request: Request,
     principal: PrincipalDep,
     q: Annotated[str, Query(min_length=1, max_length=300)],
@@ -3505,7 +3591,8 @@ class JumpSearchOut(BaseModel):
 
 
 @router.get("/search", response_model=JumpSearchOut)
-async def jump_search_route(
+@off_the_loop
+def jump_search_route(
     request: Request,
     principal: PrincipalDep,
     q: Annotated[str, Query(max_length=jump_search.MAX_QUERY)],
@@ -4023,7 +4110,8 @@ class SupplyChainPackagesOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/sscs/packages", response_model=SupplyChainPackagesOut)
-async def repo_vulnerable_packages(
+@off_the_loop
+def repo_vulnerable_packages(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> SupplyChainPackagesOut:
     """Which packages are vulnerable, and which you can act on (B-027).
@@ -4078,7 +4166,8 @@ async def repo_vulnerable_packages(
 
 
 @router.get("/repos/{repo_id}/threat-model", response_model=ThreatModelOut)
-async def repo_threat_model(
+@off_the_loop
+def repo_threat_model(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> ThreatModelOut:
     """A STRIDE-categorized attack-surface inventory for one repo (spec 18 §6).
@@ -4301,7 +4390,8 @@ class RepoGuidanceOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/guidance", response_model=RepoGuidanceOut)
-async def repo_guidance(
+@off_the_loop
+def repo_guidance(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> RepoGuidanceOut:
     """The scanners' own remediation for this repository (B-030).
@@ -4350,7 +4440,8 @@ async def repo_guidance(
 
 
 @router.get("/repos/{repo_id}/surfaces", response_model=SurfacesOut)
-async def repo_surfaces(
+@off_the_loop
+def repo_surfaces(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> SurfacesOut:
     """Assets, entry points and trust boundaries (B-029).
@@ -4383,7 +4474,8 @@ async def repo_surfaces(
 
 
 @router.post("/repos/{repo_id}/surfaces", response_model=SurfaceOut)
-async def declare_surface(
+@off_the_loop
+def declare_surface(
     request: Request, repo_id: str, body: SurfaceRequest, principal: PrincipalDep
 ) -> SurfaceOut:
     """Declare one asset, entry point or trust boundary.
@@ -4435,7 +4527,8 @@ async def declare_surface(
 
 
 @router.delete("/repos/{repo_id}/surfaces/{surface_id}", status_code=204)
-async def remove_surface(
+@off_the_loop
+def remove_surface(
     request: Request, repo_id: str, surface_id: str, principal: PrincipalDep
 ) -> None:
     """Withdraw a declaration that turned out to be wrong.
@@ -4502,7 +4595,8 @@ class ControlsOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/controls", response_model=ControlsOut)
-async def repo_controls(
+@off_the_loop
+def repo_controls(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> ControlsOut:
     """The controls register as a list (TheHub #60825).
@@ -4520,7 +4614,8 @@ async def repo_controls(
 
 
 @router.post("/repos/{repo_id}/controls", response_model=ControlOut)
-async def declare_control(
+@off_the_loop
+def declare_control(
     request: Request, repo_id: str, body: ControlRequest, principal: PrincipalDep
 ) -> ControlOut:
     """Declare a mitigation (spec 28 §3).
@@ -4572,7 +4667,8 @@ async def declare_control(
 
 
 @router.post("/repos/{repo_id}/controls/{control_id}/confirm", response_model=ControlOut)
-async def confirm_control(
+@off_the_loop
+def confirm_control(
     request: Request, repo_id: str, control_id: str, principal: PrincipalDep
 ) -> ControlOut:
     """Somebody re-read it and it is still true.
@@ -4612,7 +4708,8 @@ async def confirm_control(
 
 
 @router.delete("/repos/{repo_id}/controls/{control_id}", status_code=204)
-async def withdraw_control(
+@off_the_loop
+def withdraw_control(
     request: Request, repo_id: str, control_id: str, principal: PrincipalDep
 ) -> None:
     """Remove a control that is no longer true.
@@ -4911,7 +5008,8 @@ async def propose_threat_model(
 
 
 @router.get("/repos/{repo_id}/findings", response_model=FindingsPage)
-async def repo_findings(
+@off_the_loop
+def repo_findings(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -4982,7 +5080,8 @@ async def repo_findings(
         }
     },
 )
-async def repo_findings_export(
+@off_the_loop
+def repo_findings_export(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -5080,7 +5179,8 @@ async def repo_findings_export(
 
 
 @router.get("/repos/{repo_id}/open-findings", response_model=OpenFindingsPage)
-async def repo_open_findings(
+@off_the_loop
+def repo_open_findings(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -5378,7 +5478,8 @@ def _scanned_by(request: Request) -> dict[str, str]:
 
 
 @router.get("/repos/{repo_id}/scan-health")
-async def scan_health(request: Request, repo_id: str, principal: PrincipalDep) -> dict[str, Any]:
+@off_the_loop
+def scan_health(request: Request, repo_id: str, principal: PrincipalDep) -> dict[str, Any]:
     """Per-capability run history and freshness (spec 10 §2.2).
 
     Auditable from the lake alone, which is the point of writing a ScanRun for
@@ -5415,7 +5516,8 @@ async def scan_health(request: Request, repo_id: str, principal: PrincipalDep) -
 
 
 @router.get("/repos/{repo_id}/scan-runs/trend")
-async def scan_run_trend(
+@off_the_loop
+def scan_run_trend(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -5446,7 +5548,8 @@ def _scan_run_report(request: Request) -> ScanRunReport:
 
 
 @router.get("/repos/{repo_id}/scan-runs")
-async def repo_scan_runs(
+@off_the_loop
+def repo_scan_runs(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -5496,7 +5599,8 @@ async def repo_scan_runs(
 
 
 @router.get("/scan-runs/{scan_run_id}")
-async def scan_run_detail(
+@off_the_loop
+def scan_run_detail(
     request: Request, scan_run_id: str, principal: PrincipalDep
 ) -> dict[str, Any]:
     """One scan run: what ran, what it found, and what it changed (TheHub #60761).
@@ -5538,7 +5642,8 @@ async def scan_run_detail(
 
 
 @router.get("/scan-runs/{scan_run_id}/raw/{filename}")
-async def scan_run_raw_file(
+@off_the_loop
+def scan_run_raw_file(
     request: Request, scan_run_id: str, filename: str, principal: PrincipalDep
 ) -> FileResponse:
     """One raw tool output archived for a scan run, byte for byte (TheHub #60761).
@@ -5973,7 +6078,8 @@ REOPENABLE = (FindingStatus.FALSE_POSITIVE.value, FindingStatus.SUPPRESSED.value
 
 
 @router.post("/findings/{finding_id}/reopen", response_model=ReopenOut)
-async def reopen_finding(
+@off_the_loop
+def reopen_finding(
     request: Request, finding_id: str, body: ReopenIn, principal: PrincipalDep
 ) -> ReopenOut:
     """Put a dispositioned finding back to `open` (#713 follow-up).
@@ -6257,7 +6363,8 @@ async def apply_finding_status(
 
 
 @router.patch("/findings/{finding_id}/owner", response_model=OwnerChangeResult)
-async def set_finding_owner(
+@off_the_loop
+def set_finding_owner(
     request: Request, finding_id: str, body: OwnerChange, principal: PrincipalDep
 ) -> OwnerChangeResult:
     """Reassign a finding (spec 24 §1.2).
@@ -6345,7 +6452,8 @@ class ThreatIntelEntryOut(BaseModel):
 
 
 @router.get("/threat-intel", response_model=list[ThreatIntelEntryOut])
-async def threat_intel(request: Request, principal: PrincipalDep) -> list[dict[str, Any]]:
+@off_the_loop
+def threat_intel(request: Request, principal: PrincipalDep) -> list[dict[str, Any]]:
     """Every CVE currently matched to an open finding somewhere in the
     portfolio, KEV first then EPSS descending (spec 17 §4.4).
 
@@ -7094,7 +7202,8 @@ class ReindexOut(BaseModel):
 
 
 @router.post("/inventory/reindex", response_model=ReindexOut)
-async def reindex_inventory(
+@off_the_loop
+def reindex_inventory(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -7208,7 +7317,8 @@ class LibrariesOut(BaseModel):
 
 
 @router.get("/libraries", response_model=LibrariesOut)
-async def estate_libraries(
+@off_the_loop
+def estate_libraries(
     request: Request,
     principal: PrincipalDep,
     ecosystem: Annotated[str | None, Query(max_length=40)] = None,
@@ -7282,7 +7392,8 @@ class ProfileProposalOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/risk-profile/proposal", response_model=ProfileProposalOut)
-async def risk_profile_proposal(
+@off_the_loop
+def risk_profile_proposal(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> ProfileProposalOut:
     """Propose a risk profile from evidence, for a person to confirm.
@@ -7748,7 +7859,8 @@ class TestEstateOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/tests", response_model=TestEstateOut)
-async def repo_tests(request: Request, repo_id: str, principal: PrincipalDep) -> TestEstateOut:
+@off_the_loop
+def repo_tests(request: Request, repo_id: str, principal: PrincipalDep) -> TestEstateOut:
     """What testing exists here, and what kinds of it do not.
 
     The Harness tab answers "did the suite pass". This answers the question
@@ -8314,7 +8426,8 @@ class DeploymentsOut(BaseModel):
 
 
 @router.get("/deployments", response_model=DeploymentsOut)
-async def deployments_page(request: Request, principal: PrincipalDep) -> DeploymentsOut:
+@off_the_loop
+def deployments_page(request: Request, principal: PrincipalDep) -> DeploymentsOut:
     """What each repository is actually running.
 
     Reads the revision recorded by the `deployment-probe` job rather than
