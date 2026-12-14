@@ -32,12 +32,14 @@ from typing import Any
 import httpx2
 import pytest
 
-from mykronos import deployments, main
+from mykronos import deployments, jobs, libraries, main
+from mykronos.adminauth import ActorKind, Principal, Role, current_principal
+from mykronos.approvals import pull_requests as approval_pull_requests
 from mykronos.ci import ConcourseClient
 from mykronos.config import Settings
 from mykronos.db import Database
 from mykronos.db.models import Organization, RepoOnboarding
-from mykronos.github.client import PullRequest
+from mykronos.github.client import FakeGitHubClient, PullRequest
 from mykronos.github.factory import FakeGitHubClientFactory
 from mykronos.jobs import JobNotDue, JobSkipped, rescan_fix_branches, verify_merged_fixes
 from tests.conftest import REPO
@@ -177,17 +179,18 @@ class Gate:
     """Where a fake blocks: the first call to reach it waits here, in whatever
     thread made it, until the probe from outside the loop is done."""
 
-    def __init__(self) -> None:
+    def __init__(self, bound: float = 2.0) -> None:
         self.entered = threading.Event()
         self.release = threading.Event()
         self.thread: int | None = None
+        self.bound = bound
 
     def hold(self) -> None:
         if self.entered.is_set():
             return
         self.thread = threading.get_ident()
         self.entered.set()
-        self.release.wait(timeout=2.0)
+        self.release.wait(timeout=self.bound)
 
 
 class FakeCatalog:
@@ -411,3 +414,164 @@ async def test_the_probe_sweep_leaves_the_loop_free(
     )
     job = deployments.run_probe_sweep(db, catalog, timeout=1.0, tokens={}, settings=settings)
     await _loop_answers_while_blocked(app, gate, job)
+
+
+# ---------------------------------------------------------------------------
+# 3. The jobs 63280 left on the loop (TheHub #63346)
+# ---------------------------------------------------------------------------
+#
+# After 63280 shipped, the loop watchdog caught pull-request-stamps holding the
+# loop 30 s in `approvals/pull_requests.py` `_base_voids`; /healthz waited
+# behind it. The portfolio score (12 s), library-checks (19 s) and the
+# Dependabot autopilot (13-20 s) block the same way. These run the job exactly
+# as the scheduler does, from the closure the app hands `_every`, with a slow
+# fake that blocks for up to 3 s inside the job's synchronous body.
+#
+# Then stale-drafts: 16.4 s after a restart, the watchdog dumping the loop
+# thread in `stewardship.py` `close_superseded_drafts`, at its lake query. And
+# fix-verification, which ran 62-298 s but never on the loop thread: every
+# dump in that window has its lake reads in a worker, as 63280 left them. Its
+# case pins that the scheduled closure keeps it so; it is not moved again.
+
+#: How long each slow fake blocks if the probe never comes: Docker's timeout.
+SLOW_FAKE_SECONDS = 3.0
+
+
+class AnyInstallation:
+    """A GitHub App factory that is not the demo's fake, so library-checks is
+    scheduled; every installation answers from an empty in-memory client."""
+
+    def for_installation(self, installation_id: int) -> FakeGitHubClient:
+        return FakeGitHubClient()
+
+
+class SlowOracle:
+    """Scores synchronously under an async signature, as the engine does."""
+
+    def __init__(self, gate: Gate, *args: Any, **kwargs: Any) -> None:
+        self.gate = gate
+
+    async def evaluate_and_publish(self, repo: str, *, decision_type: str) -> Any:
+        self.gate.hold()
+        decision = SimpleNamespace(overall_risk_score=10, recommendation="go")
+        return SimpleNamespace(decision=decision)
+
+
+def _slow(gate: Gate, real: Any) -> Any:
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        gate.hold()
+        return real(*args, **kwargs)
+
+    return blocked
+
+
+def _block_in(job: str, gate: Gate, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where each job's synchronous body is slow, as the watchdog saw it."""
+    if job == "pull-request-stamps":
+        monkeypatch.setattr(
+            approval_pull_requests, "_base_voids", _slow(gate, approval_pull_requests._base_voids)
+        )
+    elif job == "portfolio":
+        monkeypatch.setattr(main, "OracleService", lambda *a, **k: SlowOracle(gate, *a, **k))
+    elif job == "library-checks":
+        monkeypatch.setattr(libraries, "entries", _slow(gate, libraries.entries))
+    elif job == jobs.DEPENDABOT_AUTOPILOT_JOB:
+        monkeypatch.setattr(
+            jobs, "_requests_by_pull_request", _slow(gate, jobs._requests_by_pull_request)
+        )
+
+
+def _block_in_the_lake(
+    job: str, catalog: Any, gate: Gate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The jobs whose slow part is the app's own lake: its first read of the
+    fix events, where the watchdog caught stale-drafts."""
+    if job == "stale-drafts":
+        real_query = catalog.query
+
+        def query(sql: str, params: list[Any] | None = None) -> list[tuple[Any, ...]]:
+            if "FROM remediation_events e" in sql:  # `close_superseded_drafts`
+                gate.hold()
+            return real_query(sql, params)
+
+        monkeypatch.setattr(catalog, "query", query)
+    elif job == "fix-verification":
+        real_all_files = catalog.all_files
+
+        def all_files(table: str) -> list[Any]:
+            if table == "remediation_events":  # `_event_rows`: what is pending
+                gate.hold()
+            return real_all_files(table)
+
+        monkeypatch.setattr(catalog, "all_files", all_files)
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        "pull-request-stamps",
+        "portfolio",
+        "library-checks",
+        jobs.DEPENDABOT_AUTOPILOT_JOB,
+        "stale-drafts",
+        "fix-verification",
+    ],
+)
+async def test_the_remaining_jobs_leave_the_loop_free(
+    job: str, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    async def record(name: str, interval: int, run: Any, db: Any = None) -> None:
+        captured[name] = run
+
+    monkeypatch.setattr(main, "_every", record)
+    monkeypatch.setattr(main, "_build_github_factory", lambda _settings: AnyInstallation())
+    gate = Gate(bound=SLOW_FAKE_SECONDS)
+    _block_in(job, gate, monkeypatch)
+    app = main.create_app(
+        settings.model_copy(
+            update={"run_jobs_in_background": True, "dependabot_autopilot_mode": "dry-run"}
+        )
+    )
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0)  # the scheduler's tasks, each handing `record` its job
+        if job in ("portfolio", "stale-drafts"):
+            # One active repository, so the scorer and the draft sweep reach it.
+            with app.state.db.session() as session:
+                org = Organization(github_org_login=REPO.split("/")[0])
+                session.add(org)
+                session.flush()
+                session.add(
+                    RepoOnboarding(
+                        org_id=org.id,
+                        github_repo_full_name=REPO,
+                        github_installation_id=1,
+                        status="active",
+                        enabled_capabilities=["oracle"],
+                        default_branch="main",
+                    )
+                )
+                session.commit()
+        _block_in_the_lake(job, app.state.catalog, gate, monkeypatch)
+        await _loop_answers_while_blocked(app, gate, captured[job]())
+
+
+async def test_a_worker_job_keeps_its_principal_and_its_exceptions() -> None:
+    """The job's audit principal is set by `_every` on the loop; the worker
+    must see it, and a JobNotDue raised there must reach `_every` as itself."""
+    principal = Principal(actor="job:x", role=Role.VIEWER, kind=ActorKind.AUTOMATION)
+    current_principal.set(principal)
+    seen: list[Any] = []
+
+    async def job() -> int:
+        seen.append((current_principal.get(), threading.get_ident()))
+        return 7
+
+    async def not_due() -> None:
+        raise JobNotDue()
+
+    assert await main._in_a_worker(job) == 7
+    assert seen == [(principal, seen[0][1])] and seen[0][1] != threading.get_ident()
+    with pytest.raises(JobNotDue):
+        await main._in_a_worker(not_due)

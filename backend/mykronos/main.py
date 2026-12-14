@@ -12,9 +12,9 @@ import logging
 import random
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
-from typing import Any
+from typing import Any, TypeVar
 
 from fastapi import FastAPI, Request
 
@@ -330,6 +330,34 @@ async def _every(
                 time.monotonic() - started,
             )
         await asyncio.sleep(interval)
+
+
+_T = TypeVar("_T")
+
+
+async def _in_a_worker(job: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+    """Run an async job to its end on a worker thread, in that thread's own
+    event loop (TheHub #63346).
+
+    For the jobs whose bodies interleave GitHub awaits with synchronous
+    database and lake work: pull-request-stamps held the loop 30 s in
+    `_base_voids`, and /healthz waited behind it. Threading each synchronous
+    call, as #63280 did for three jobs, would touch dozens of call sites in
+    these; one hop for the whole body moves all of them.
+
+    Safe only for a job that shares nothing bound to the main loop, which the
+    five that use it were read for: the REST GitHub client opens a fresh HTTP
+    client per request and its token cache is a plain dict; every
+    `db.session()` they open is opened and closed inside the job, so in the
+    worker; `Catalog.query` opens its own DuckDB per call; each
+    `WriteAheadBuffer.append` writes its own uniquely named segment. Not for anything
+    holding an `asyncio.Lock`, a cached async client or `app.state.raise_lock`.
+
+    `to_thread` copies the context, so the job keeps its audit principal. A
+    cancelled caller does not stop the thread: the pass runs to its end, as
+    every other threaded job's does.
+    """
+    return await asyncio.to_thread(lambda: asyncio.run(job()))
 
 
 #: How many times the acceptance sweep will re-run into a write conflict
@@ -653,15 +681,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 logger.info("Carry-forward: %s", result.summary())
 
         async def _portfolio() -> None:
-            await score_portfolio(
-                app.state.db,
-                OracleService(
-                    app.state.catalog,
-                    app.state.buffer,
-                    app.state.oracle_policy,
-                    app.state.knowledge,
-                    db=app.state.db,
-                ),
+            # In a worker: scoring is synchronous lake reads under an async
+            # signature, and held the loop 12 s at startup (TheHub #63346).
+            await _in_a_worker(
+                lambda: score_portfolio(
+                    app.state.db,
+                    OracleService(
+                        app.state.catalog,
+                        app.state.buffer,
+                        app.state.oracle_policy,
+                        app.state.knowledge,
+                        db=app.state.db,
+                    ),
+                )
             )
 
         async def _retention() -> None:
@@ -771,15 +803,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 policy = cached_approval_policy(settings.approval_policy_path)
             except ApprovalPolicyError:
                 return
-            await approval_pull_requests.request_missing(
-                app.state.db,
-                policy,
-                app.state.github_factory,
-                request_repos=settings.pull_request_auto_request_repos,
-            )
-            await approval_pull_requests.publish_due(
-                app.state.db, policy, app.state.github_factory
-            )
+
+            # In a worker: its database reads between the GitHub calls held
+            # the loop 30 s and starved /healthz (TheHub #63346).
+            async def _stamps() -> None:
+                await approval_pull_requests.request_missing(
+                    app.state.db,
+                    policy,
+                    app.state.github_factory,
+                    request_repos=settings.pull_request_auto_request_repos,
+                )
+                await approval_pull_requests.publish_due(
+                    app.state.db, policy, app.state.github_factory
+                )
+
+            await _in_a_worker(_stamps)
 
         async def _dependabot_autopilot() -> None:
             # Green minor/patch Dependabot groups: listed in dry-run, requested
@@ -788,11 +826,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 policy = cached_approval_policy(settings.approval_policy_path)
             except ApprovalPolicyError:
                 return
-            result = await dependabot_autopilot(
-                app.state.db,
-                policy,
-                app.state.github_factory,
-                mode=settings.dependabot_autopilot_mode,
+            # In a worker: 13-20 s on the loop every pass (TheHub #63346).
+            result = await _in_a_worker(
+                lambda: dependabot_autopilot(
+                    app.state.db,
+                    policy,
+                    app.state.github_factory,
+                    mode=settings.dependabot_autopilot_mode,
+                )
             )
             logger.info("Dependabot autopilot: %s", result.summary())
 
@@ -802,11 +843,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             # the repository to blocking once its allowlist covered it.
             from mykronos import library_check
 
-            posted = await library_check.sweep(
-                app.state.db,
-                app.state.catalog,
-                app.state.github_factory,
-                dashboard_url=settings.dashboard_url,
+            # In a worker: 18.9 s on the loop at startup (TheHub #63346).
+            posted = await _in_a_worker(
+                lambda: library_check.sweep(
+                    app.state.db,
+                    app.state.catalog,
+                    app.state.github_factory,
+                    dashboard_url=settings.dashboard_url,
+                )
             )
             if posted:
                 logger.info("Library checks posted: %s", ", ".join(posted))
@@ -904,11 +948,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
 
         async def _stale_drafts() -> None:
-            await close_superseded_fixes(
-                app.state.db,
-                app.state.catalog,
-                app.state.buffer,
-                app.state.github_factory,
+            # In a worker: its lake query, database read and buffer writes are
+            # synchronous between its GitHub awaits, and held the loop 16 s
+            # after a restart (TheHub #63346).
+            await _in_a_worker(
+                lambda: close_superseded_fixes(
+                    app.state.db,
+                    app.state.catalog,
+                    app.state.buffer,
+                    app.state.github_factory,
+                )
             )
 
         async def _timeout_audit() -> None:
