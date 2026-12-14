@@ -346,10 +346,11 @@ async def _in_a_worker(job: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
     these; one hop for the whole body moves all of them.
 
     Safe only for a job that shares nothing bound to the main loop, which the
-    four that use it were read for: the REST GitHub client opens a fresh HTTP
+    five that use it were read for: the REST GitHub client opens a fresh HTTP
     client per request and its token cache is a plain dict; every
     `db.session()` they open is opened and closed inside the job, so in the
-    worker; `Catalog.query` opens its own DuckDB per call. Not for anything
+    worker; `Catalog.query` opens its own DuckDB per call; each
+    `WriteAheadBuffer.append` writes its own uniquely named segment. Not for anything
     holding an `asyncio.Lock`, a cached async client or `app.state.raise_lock`.
 
     `to_thread` copies the context, so the job keeps its audit principal. A
@@ -947,11 +948,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
 
         async def _stale_drafts() -> None:
-            await close_superseded_fixes(
-                app.state.db,
-                app.state.catalog,
-                app.state.buffer,
-                app.state.github_factory,
+            # In a worker: its lake query, database read and buffer writes are
+            # synchronous between its GitHub awaits, and held the loop 16 s
+            # after a restart (TheHub #63346).
+            await _in_a_worker(
+                lambda: close_superseded_fixes(
+                    app.state.db,
+                    app.state.catalog,
+                    app.state.buffer,
+                    app.state.github_factory,
+                )
             )
 
         async def _timeout_audit() -> None:
