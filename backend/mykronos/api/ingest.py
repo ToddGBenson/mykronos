@@ -60,6 +60,7 @@ from mykronos.atlas import to_row as atlas_row
 from mykronos.auth import Resolution, TokenRegistry
 from mykronos.ci_check_run import CheckRunNotPostedError
 from mykronos.ci_check_run import report as report_check_run
+from mykronos.codeowners import Rule
 from mykronos.db.models import (
     DataflowReachabilityReport,
     NetassessRun,
@@ -754,22 +755,104 @@ async def ingest_findings(
     An empty batch is valid and meaningful: it is how a scanner reports
     "I ran and found nothing," which the lake must be able to tell apart from
     "never ran" (spec 04 §6).
+
+    **The lake and database work runs on a worker thread (TheHub #63360).**
+    The loop watchdog caught this route holding the event loop in
+    `_ids_already_stored`'s lake query, and every scanner and TheHub's CI
+    post here; /healthz waited behind it. Only the CODEOWNERS lookup, which
+    awaits GitHub, and the notification stay on the loop. Each worker opens
+    and closes its own database sessions; what crosses back is plain rows.
     """
     capability = batch.capability.value
     _require_capability(token, capability)
-    _require_own_scan_run(request, token, batch.scan_run_id)
-
-    now = utcnow()
-    rows: list[dict[str, Any]] = []
+    await asyncio.to_thread(_require_own_scan_run, request, token, batch.scan_run_id)
 
     # One CODEOWNERS read per batch, cached for fifteen minutes across batches
     # (spec 24 §1.2). Never per finding: a four-hundred-finding upload would
     # otherwise be four hundred GitHub requests for one answer.
     ownership = request.app.state.ownership
-    rules, codeowners_readable = await ownership.lookup_for(
-        installation_client_for_repo(request, token.repo_full_name), token.repo_full_name
-    )
-    profile_owner = profile_owner_for_repo(request, token.repo_full_name)
+    github = await asyncio.to_thread(installation_client_for_repo, request, token.repo_full_name)
+    rules, codeowners_readable = await ownership.lookup_for(github, token.repo_full_name)
+
+    # One batch at a time, as when this ran on the loop: what is new to the
+    # channel and what an earlier batch of the run stored are each read and
+    # then written in one step, and two batches interleaving there would both
+    # announce one finding. Awaited here, on the loop, so a waiting batch
+    # holds no worker thread.
+    async with _findings_lock(request.app.state):
+        accepted, new, base = await asyncio.to_thread(
+            _store_findings,
+            request,
+            batch,
+            token.repo_full_name,
+            rules,
+            codeowners_readable,
+        )
+
+    # One summary per batch, never one per finding (spec 16 §14). A scan that
+    # uploads four hundred criticals is one event a person needs to know about;
+    # four hundred messages is a channel somebody mutes, which costs more than
+    # the alert was ever worth.
+    #
+    # And only the findings this batch is first to see (TheHub #61195). The
+    # post used to say "reported N" for everything in the batch, so every scan
+    # re-announced the standing backlog: 318 posts in 14 days, 220 of them
+    # verbatim repeats. A finding the lake or the buffer already holds is not
+    # news; the backlog's totals are in the daily briefing DM instead.
+    if new:
+        counts = Counter(r["severity"] for r in new)
+        summary = ", ".join(
+            f"{counts[name]} new {name}" for name in _SEVERITY_ORDER if counts.get(name)
+        )
+        worst = max(_SEVERITY_RANK.get(r["severity"], 0) for r in new)
+        background.add_task(
+            request.app.state.notifier.send,
+            Notification(
+                title=f"{capability} found {summary}",
+                detail="",
+                repo_full_name=token.repo_full_name,
+                level="critical" if worst >= _SEVERITY_RANK["critical"] else "warning",
+                lines=(
+                    f"Scan run `{batch.scan_run_id}`.",
+                    *(_new_finding_line(r, base) for r in new[:_NEW_LISTED]),
+                    *(
+                        [f"...and {len(new) - _NEW_LISTED} more."]
+                        if len(new) > _NEW_LISTED
+                        else []
+                    ),
+                ),
+            ),
+        )
+
+    return IngestAccepted(accepted=accepted, scan_run_id=batch.scan_run_id)
+
+
+def _findings_lock(state: Any) -> asyncio.Lock:
+    """The app's one-batch-at-a-time lock for `ingest_findings`, made on first
+    use. Only ever awaited on the main loop, never in a worker."""
+    lock = getattr(state, "ingest_findings_lock", None)
+    if lock is None:
+        lock = state.ingest_findings_lock = asyncio.Lock()
+    return lock
+
+
+def _store_findings(
+    request: Request,
+    batch: FindingBatch,
+    repo_full_name: str,
+    rules: list[Rule],
+    codeowners_readable: bool,
+) -> tuple[int, list[dict[str, Any]], str]:
+    """Build a batch's rows, carry decisions onto them and buffer them; then
+    `(accepted, first sightings, link base)` for the post (TheHub #63360).
+
+    Synchronous and run on a worker thread: every lake read and database
+    session here is opened and closed in that thread.
+    """
+    capability = batch.capability.value
+    now = utcnow()
+    rows: list[dict[str, Any]] = []
+    profile_owner = profile_owner_for_repo(request, repo_full_name)
     targets = request.app.state.oracle_policy.remediation_targets
     #: Submitted id -> the id the same finding had under `v2-snippet` (D-139).
     predecessors: dict[str, str] = {}
@@ -779,7 +862,7 @@ async def ingest_findings(
 
     for finding in batch.findings:
         finding_id, fingerprint_version = compute_finding_id(
-            repo_full_name=token.repo_full_name,
+            repo_full_name=repo_full_name,
             capability=capability,
             rule_id=finding.rule_id,
             file_path=finding.file_path,
@@ -794,7 +877,7 @@ async def ingest_findings(
             identity_rule=identity_rule_of(finding.raw_finding_json),
         )
         predecessor = v2_predecessor_id(
-            repo_full_name=token.repo_full_name,
+            repo_full_name=repo_full_name,
             capability=capability,
             rule_id=finding.rule_id,
             file_path=finding.file_path,
@@ -816,7 +899,7 @@ async def ingest_findings(
             # by another id of its alias group. Which candidate is live is
             # resolved against the lake once, after the loop.
             aliased = alias_predecessor_ids(
-                repo_full_name=token.repo_full_name,
+                repo_full_name=repo_full_name,
                 capability=capability,
                 rule_id=finding.rule_id,
                 package_name=finding.package_name,
@@ -832,7 +915,7 @@ async def ingest_findings(
             # The account the repository belongs to — the last rung, and the
             # one that stops a repository with neither CODEOWNERS nor a risk
             # profile routing nothing at all.
-            repo_owner=token.repo_full_name.split("/")[0] or None,
+            repo_owner=repo_full_name.split("/")[0] or None,
             codeowners_readable=codeowners_readable,
         )
         # From `now` because this is first sight; compaction keeps the stored
@@ -850,8 +933,8 @@ async def ingest_findings(
                 # for it, and `address`/`port` below say which host it is
                 # about (TheHub #60813, D-171).
                 "asset_type": "repo",
-                "asset_id": token.repo_full_name,
-                "repo_full_name": token.repo_full_name,
+                "asset_id": repo_full_name,
+                "repo_full_name": repo_full_name,
                 "capability": capability,
                 "rule_id": finding.rule_id,
                 "title": finding.title,
@@ -891,12 +974,12 @@ async def ingest_findings(
             }
         )
 
-    _warn_on_collapse(rows, capability, token.repo_full_name, batch.scan_run_id)
+    _warn_on_collapse(rows, capability, repo_full_name, batch.scan_run_id)
     # TheHub #63215: a dependency finding whose scanner now leads its alias
     # group with another id. Audited before it is applied, as a moved
     # decision is; one the audit could not record lands open.
     predecessors.update(
-        _alias_predecessors(request, batch, rows, alias_candidates, token.repo_full_name)
+        _alias_predecessors(request, batch, rows, alias_candidates, repo_full_name)
     )
     # Before the buffer, so a finding re-keyed by B-067 is written already
     # carrying its decision and its first sighting rather than as a new open
@@ -904,7 +987,7 @@ async def ingest_findings(
     inherit_decisions(request.app.state.catalog, rows, predecessors)
     # And a dispositioned finding whose own code changed, which no exact link
     # names (TheHub #61129). Also before the buffer, for the same reason.
-    _inherit_moved_decisions(request, batch, rows, token.repo_full_name)
+    _inherit_moved_decisions(request, batch, rows, repo_full_name)
 
     settings = request.app.state.settings
     threshold = _SEVERITY_RANK.get(settings.slack_notify_min_severity, 3)
@@ -916,45 +999,10 @@ async def ingest_findings(
     # Rescored after the next compaction puts these rows in the lake
     # (TheHub #60827); the flag is debounced, so a scan's many batches are
     # one rescore.
-    environment.mark_dirty(token.repo_full_name, "finding ingest")
+    environment.mark_dirty(repo_full_name, "finding ingest")
 
-    # One summary per batch, never one per finding (spec 16 §14). A scan that
-    # uploads four hundred criticals is one event a person needs to know about;
-    # four hundred messages is a channel somebody mutes, which costs more than
-    # the alert was ever worth.
-    #
-    # And only the findings this batch is first to see (TheHub #61195). The
-    # post used to say "reported N" for everything in the batch, so every scan
-    # re-announced the standing backlog: 318 posts in 14 days, 220 of them
-    # verbatim repeats. A finding the lake or the buffer already holds is not
-    # news; the backlog's totals are in the daily briefing DM instead.
-    if new:
-        counts = Counter(r["severity"] for r in new)
-        summary = ", ".join(
-            f"{counts[name]} new {name}" for name in _SEVERITY_ORDER if counts.get(name)
-        )
-        worst = max(_SEVERITY_RANK.get(r["severity"], 0) for r in new)
-        base = _finding_link_base(request, token.repo_full_name)
-        background.add_task(
-            request.app.state.notifier.send,
-            Notification(
-                title=f"{capability} found {summary}",
-                detail="",
-                repo_full_name=token.repo_full_name,
-                level="critical" if worst >= _SEVERITY_RANK["critical"] else "warning",
-                lines=(
-                    f"Scan run `{batch.scan_run_id}`.",
-                    *(_new_finding_line(r, base) for r in new[:_NEW_LISTED]),
-                    *(
-                        [f"...and {len(new) - _NEW_LISTED} more."]
-                        if len(new) > _NEW_LISTED
-                        else []
-                    ),
-                ),
-            ),
-        )
-
-    return IngestAccepted(accepted=len(rows), scan_run_id=batch.scan_run_id)
+    base = _finding_link_base(request, repo_full_name) if new else ""
+    return len(rows), new, base
 
 
 def _scan_run_lane(request: Request, scan_run_id: str) -> tuple[str, str] | None:

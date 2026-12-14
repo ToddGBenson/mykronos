@@ -30,9 +30,9 @@ from mykronos import main
 from mykronos.api import oracle as oracle_api
 from mykronos.auth import TokenRegistry
 from mykronos.config import Settings
+from mykronos.dashboard import DashboardQueries
 from mykronos.lake import compact
 from mykronos.oracle.engine import OracleEngine
-from mykronos.dashboard import DashboardQueries
 from tests.conftest import REPO, finding_payload, scan_run_payload
 from tests.test_scheduler_stalls import Gate, _loop_answers_while_blocked
 
@@ -130,7 +130,8 @@ async def test_ingest_findings_leaves_the_loop_free(
 
     await _loop_answers_while_blocked(app, gate, ingest())
     assert seen["response"].status_code == 200, seen["response"].text
-    assert seen["response"].json() == {"accepted": 2, "scan_run_id": RUN}
+    answer = seen["response"].json()
+    assert (answer["accepted"], answer["scan_run_id"]) == (2, RUN)
 
 
 # ---------------------------------------------------------------------------

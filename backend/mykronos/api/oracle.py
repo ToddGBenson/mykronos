@@ -200,11 +200,21 @@ async def evaluate(
     token: TokenDep,
     background: BackgroundTasks,
 ) -> EvaluateResult:
-    """Score a commit and publish the result (spec 09 §7, §8)."""
+    """Score a commit and publish the result (spec 09 §7, §8).
+
+    **The lake and database work runs on worker threads (TheHub #63360).**
+    The loop watchdog caught this route holding the event loop in the
+    engine's `_blast_radius` lake query; the risk-decision gate's ~120 s
+    timeouts were probably this. The scoring (in `evaluate_and_publish`), the
+    onboarding reads and everything after the score are threaded; the check
+    run's GitHub await stays on the loop. Each worker opens and closes its own
+    database sessions; what crosses back is the decision, a plain dataclass.
+    """
     if not token.permits("oracle"):
         raise CapabilityRefusedError(token.repo_full_name, "oracle", token.granted_capabilities)
 
-    blocking = _repo_blocking(request, token.repo_full_name)
+    blocking = await asyncio.to_thread(_repo_blocking, request, token.repo_full_name)
+    github = await asyncio.to_thread(_installation_client, request, token.repo_full_name)
     published = await _service(request).evaluate_and_publish(
         token.repo_full_name,
         decision_type=body.decision_type,
@@ -212,9 +222,22 @@ async def evaluate(
         pr_number=body.pr_number,
         release_tag=body.release_tag,
         blocking=blocking,
-        github=_installation_client(request, token.repo_full_name),
+        github=github,
     )
+    result, note = await asyncio.to_thread(
+        _after_the_score, request, token.repo_full_name, body, published
+    )
+    if note is not None:
+        background.add_task(request.app.state.notifier.send, note)
+    return result
 
+
+def _after_the_score(
+    request: Request, repo_full_name: str, body: EvaluateRequest, published: PublishedDecision
+) -> tuple[EvaluateResult, Notification | None]:
+    """The commit's own findings, the ratchet's latch and the Slack notice for
+    a published decision: lake reads and database writes, so run on a worker
+    thread (TheHub #63360)."""
     # A no_go is the one decision that stops a deploy, and the pipeline that
     # asked has already exited by the time anyone looks at it. Posted when the
     # repo's decision changes rather than per commit (TheHub #61197), and sent
@@ -223,9 +246,9 @@ async def evaluate(
     # The severity floor. Deliberately a constant rather than policy: a floor
     # an operator can lower under pressure is a floor that reaches zero.
     queries = DashboardQueries(request.app.state.catalog)
-    introduced = queries.introduced_by(token.repo_full_name, body.commit_sha)
-    disclosed = queries.disclosed_by(token.repo_full_name, body.commit_sha)
-    remediates = queries.remediated_by(token.repo_full_name, body.commit_sha)
+    introduced = queries.introduced_by(repo_full_name, body.commit_sha)
+    disclosed = queries.disclosed_by(repo_full_name, body.commit_sha)
+    remediates = queries.remediated_by(repo_full_name, body.commit_sha)
     introduced_blocking = bool(
         introduced.get("critical", 0) or introduced.get("high", 0)
     )
@@ -236,19 +259,16 @@ async def evaluate(
     if disclosure:
         reasoning = f"{reasoning} {disclosure}".strip()
 
-    _note_ratchet_score(request, token.repo_full_name, published, body.commit_sha)
+    _note_ratchet_score(request, repo_full_name, published, body.commit_sha)
 
     note = _gate_notice(
         request,
-        token.repo_full_name,
+        repo_full_name,
         published,
         reasoning=reasoning,
         commit_sha=body.commit_sha,
         introduced_blocking=introduced_blocking,
     )
-    if note is not None:
-        background.add_task(request.app.state.notifier.send, note)
-
     return EvaluateResult(
         decision_id=published.decision.decision_id,
         decision_type=published.decision.decision_type,
@@ -263,7 +283,7 @@ async def evaluate(
         disclosed=disclosed,
         remediates=remediates,
         introduced_blocking=introduced_blocking,
-    )
+    ), note
 
 
 def _note_ratchet_score(
