@@ -516,7 +516,7 @@ def test_a_head_another_build_is_judging_keeps_its_check_and_claim(
 
     # The other run's own verdict ends #10, and a real failure is remembered.
     judged = FakeBuild(tmp_path / "judged", caches, url)
-    (check,) = [s["try"] for s in _job()["on_failure"]["do"]
+    (check,) = [s["try"] for s in job_hook(_job(), "on_failure")["do"]
                 if s["try"].get("task") == "report-check-run"]
     _report(judged, check, OLDER_HEAD)
     assert server.state[OLDER_HEAD]["conclusion"] == "failure"
