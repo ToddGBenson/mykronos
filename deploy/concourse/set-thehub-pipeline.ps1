@@ -109,7 +109,18 @@ param(
     # grows. Pass "false" for a deliberate, loudly-announced override.
     [ValidateSet("true", "false")]
     [string]$OracleBlocking = "true",
-    [string]$Concourse = "http://localhost:8080",
+    # Empty: the shared setting (Get-ConcourseEndpoint in ..\OperatorEndpoint.ps1,
+    # TheHub #63313), today's loopback address by default.
+    [string]$Concourse = "",
+    # The CA fly verifies an https Concourse against (fly login --ca-cert).
+    # Empty: the setting's, with the setting's URL.
+    [string]$CaCert = "",
+    # `concourse-url` (TheHub #63313): the base of the job links TheHub's
+    # failure reports carry (hub_params' CONCOURSE_URL). A link a reader
+    # opens, not where fly logs in, so it is not -Concourse. Today's value,
+    # and vars/thehub.yml carries the same one for the self-apply
+    # (test_pipeline_conformance holds the two together).
+    [string]$ConcourseLinkUrl = "http://localhost:8080",
 
     # The host both environments run on, reached by IP for the same reason
     # every other address in these pipelines is: garden task containers resolve
@@ -219,6 +230,12 @@ $source = Assert-PipelineSourceIsMain -Root $PSScriptRoot -Pipeline $Pipeline `
 if (-not $AllowPipelineFromAnyBranch) {
     Write-Host "Pipeline source: $PipelineSourceRef @ $($source.MainSha.Substring(0, 7)), clean and level with origin." -ForegroundColor DarkGray
 }
+
+# Where Concourse is, and the CA it is verified against (TheHub #63313).
+. (Join-Path $PSScriptRoot "..\OperatorEndpoint.ps1")
+$login = Resolve-ConcourseLogin -Concourse $Concourse -CaCert $CaCert
+$Concourse = $login.Url
+$caArgs = @($login.CaArgs)
 
 function Read-EnvValue {
     param([string]$Path, [string]$Key, [switch]$Optional)
@@ -378,7 +395,7 @@ if (-not $ghToken -or -not $ghToken.StartsWith("ghs_")) {
           "CLI to read."
 }
 
-& $fly --target $Target login --concourse-url $Concourse `
+& $fly --target $Target login --concourse-url $Concourse @caArgs `
     --username (Read-EnvValue $stackEnv "CONCOURSE_LOCAL_USER") `
     "--password=$(Read-EnvValue $stackEnv "CONCOURSE_LOCAL_PASSWORD")" `
     --team-name main | Out-Null
@@ -561,6 +578,8 @@ try {
         # reporting problem, and turning it into a failed deploy would be a
         # worse one.
         "thehub-url: $TheHubUrl",
+        # The job links in TheHub's failure reports (TheHub #63313).
+        "concourse-url: $ConcourseLinkUrl",
         # Host IP, not a Docker name: garden task containers resolve through the
         # public servers set in compose and have never heard of `minio`. Same
         # address, and the same reason, as the other two set-pipeline scripts.

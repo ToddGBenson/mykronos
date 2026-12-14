@@ -1154,6 +1154,7 @@ async def scan_now(
             settings.concourse_url,
             team=settings.concourse_team,
             external_url=settings.concourse_external_url,
+            ca_cert=settings.concourse_ca_cert,
         )
         if not client.configured or not settings.concourse_api_token:
             raise HTTPException(

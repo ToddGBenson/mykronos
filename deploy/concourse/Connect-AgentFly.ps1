@@ -36,8 +36,19 @@
     the operator's OS user and can read the owner's password in .env and the
     owner's `mykronos` target in ~/.flyrc (D-182).
 
-    Without -Force, a target whose token is still valid is left alone, so
-    this can run before every fly call. After a login it checks the role
+    WHERE CONCOURSE IS (TheHub #63313). -Concourse and -CaCert default to
+    the one shared setting, Get-ConcourseEndpoint in deploy\OperatorEndpoint.ps1:
+    CONCOURSE_URL and CONCOURSE_CA_CERT in the environment, else ConcourseUrl
+    and ConcourseCaCert in the operator's endpoints.psd1, else today's
+    loopback address with no CA. With a CA, the login passes
+    --ca-cert=<path> and fly keeps it with the target, so every later
+    `fly -t mykronos-agent` call verifies the web node against it. Never
+    --insecure.
+
+    Without -Force, a target whose token is still valid AND that already
+    points at that URL is left alone, so this can run before every fly call;
+    a target still pointing at the old address logs in again, which is what
+    makes moving Concourse a change of value. After a login it checks the role
     Concourse actually granted (`fly userinfo`) and fails if it is anything
     but pipeline-operator on main - an agent login holding owner is the
     failure this design exists to prevent, and it would otherwise work
@@ -77,15 +88,21 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$Target = "mykronos-agent",
-    [string]$Concourse = "http://localhost:8080",
+    # Empty: the shared setting (Get-ConcourseEndpoint), today's loopback address by default.
+    [string]$Concourse = "",
+    # The CA fly verifies an https Concourse against. Empty: the setting's, with the setting's URL.
+    [string]$CaCert = "",
     [string]$Team = "main",
     [string]$EnvFile = "",
     [string]$AgentUser = "mykronos-agent",
+    # The fly to run. Empty: bin\fly.exe in the stack, else fly on PATH.
+    [string]$Fly = "",
     [switch]$Provision,
     [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "..\OperatorEndpoint.ps1")
 
 # The stack's directory in the main checkout. .env and bin\ are gitignored,
 # so a worktree has neither; git's common directory is the main checkout's
@@ -170,27 +187,42 @@ if ($owner -and ($owner.ToLowerInvariant() -eq $user.ToLowerInvariant())) {
     throw "CONCOURSE_AGENT_USER names the owner ($owner). The agents' login must be a user of its own, or it holds owner."
 }
 
-$fly = Join-Path $stack "bin\fly.exe"
-if (-not (Test-Path $fly)) {
-    $onPath = Get-Command fly -ErrorAction SilentlyContinue
-    if (-not $onPath) {
-        throw "fly is missing. Fetch it: curl -sSfL -o bin/fly.exe '$Concourse/api/v1/cli?arch=amd64&platform=windows'"
+$login = Resolve-ConcourseLogin -Concourse $Concourse -CaCert $CaCert
+$Concourse = $login.Url
+
+if ($Fly) {
+    if (-not (Test-Path -LiteralPath $Fly -PathType Leaf)) { throw "-Fly $Fly does not exist." }
+    $fly = $Fly
+} else {
+    $fly = Join-Path $stack "bin\fly.exe"
+    if (-not (Test-Path $fly)) {
+        $onPath = Get-Command fly -ErrorAction SilentlyContinue
+        if (-not $onPath) {
+            throw "fly is missing. Fetch it: curl -sSfL -o bin/fly.exe '$Concourse/api/v1/cli?arch=amd64&platform=windows'"
+        }
+        $fly = $onPath.Source
     }
-    $fly = $onPath.Source
 }
 
 if (-not $Force) {
     & $fly --target $Target status *> $null
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "fly target $Target is logged in and its token is valid (-Force logs in again)." -ForegroundColor DarkGray
+    $valid = ($LASTEXITCODE -eq 0)
+    $heldUrl = Get-FlyTargetUrl -Fly $fly -Target $Target
+    if ($valid -and ($heldUrl -eq $Concourse)) {
+        Write-Host "fly target $Target is logged in to $Concourse and its token is valid (-Force logs in again)." -ForegroundColor DarkGray
         return
+    }
+    if ($valid) {
+        Write-Host "fly target $Target points at $heldUrl, not ${Concourse}; logging in again." -ForegroundColor Yellow
     }
 }
 
 Write-Host "Logging fly target $Target in to $Concourse as $user (team $Team)..." -ForegroundColor Cyan
 # "--password=..." as one argument: as two, a value starting with '-' is
 # refused by fly's flag parser and printed back in its error (stderr).
-& $fly --target $Target login --concourse-url $Concourse `
+# $login.CaArgs is "--ca-cert=<path>" with a CA, and nothing without one.
+$caArgs = @($login.CaArgs)
+& $fly --target $Target login --concourse-url $Concourse @caArgs `
     --username $user "--password=$password" --team-name $Team | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "fly login failed. If the web node predates D-182, recreate it: docker compose up -d --no-deps concourse"

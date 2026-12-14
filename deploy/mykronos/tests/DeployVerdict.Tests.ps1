@@ -6,6 +6,15 @@
 #   pwsh -NoProfile -c "Invoke-Pester deploy/mykronos/tests"
 
 BeforeAll {
+    # TheHub #63313: ConcourseRead.ps1 reads the operator's Concourse setting
+    # when it is dot-sourced. No setting here, whatever this host has, so the
+    # reader is on today's default.
+    $script:SavedConcourseEnv = @{}
+    foreach ($n in 'CONCOURSE_URL', 'CONCOURSE_CA_CERT', 'MYKRONOS_OPERATOR_CONFIG') {
+        $script:SavedConcourseEnv[$n] = [Environment]::GetEnvironmentVariable($n)
+        [Environment]::SetEnvironmentVariable($n, $null)
+    }
+    $env:MYKRONOS_OPERATOR_CONFIG = Join-Path $TestDrive 'no-operator-config.psd1'
     . (Join-Path $PSScriptRoot '..\DeployVerdict.ps1')
 
     $script:Sha = 'fcdfff150ad0ad8dd16d43be60b70a04982fab3c'
@@ -109,6 +118,12 @@ BeforeAll {
             if ($b.job_name -eq 'oracle-gate') { $b.end_time = $script:Now - $Seconds }
             if ($b.job_name -eq 'promote') { $b.end_time = $script:Now - $Seconds + 300 }
         }
+    }
+}
+
+AfterAll {
+    foreach ($n in $script:SavedConcourseEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($n, $script:SavedConcourseEnv[$n])
     }
 }
 
@@ -501,8 +516,9 @@ Describe 'Get-DeployVerdict: the reads, and what it does when it cannot read' {
         $v.Kind | Should -Be 'missing'
     }
 
-    It 'pins the address it reads: Concourse on loopback, pipeline mykronos, no caller can move it' {
+    It 'reads the one Concourse setting (loopback by default) and pipeline mykronos; no caller can move it' {
         $script:ConcourseReadBase | Should -Be 'http://127.0.0.1:8080'
+        $script:ConcourseReadError | Should -BeNullOrEmpty
         $script:DeployVerdictPipeline | Should -Be 'mykronos'
         foreach ($cmd in @('Get-DeployVerdict', 'Read-ConcourseJson', 'Read-ConcourseEvents')) {
             $names = @((Get-Command $cmd).Parameters.Keys)

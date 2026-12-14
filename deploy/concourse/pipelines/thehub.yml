@@ -2120,7 +2120,8 @@ anchors:
     # JOB, exactly as the Slack hooks beside them do.
     PIPELINE: thehub
     TEAM: main
-    CONCOURSE_URL: http://localhost:8080
+    # TheHub #63313: one var (vars/thehub.yml), so moving Concourse is a value.
+    CONCOURSE_URL: ((concourse-url))
 
   hub_report: &hub_report
     task: report-to-hub
@@ -2334,7 +2335,7 @@ anchors:
                   EXIT_CODE=$((10#$RC_INFRA))
                 fi
               fi
-              JOB_URL="${CONCOURSE_URL:-http://localhost:8080}/teams/${TEAM:-main}/pipelines/${PIPELINE:-thehub}/jobs/${JOB:-}"
+              JOB_URL="${CONCOURSE_URL:-}/teams/${TEAM:-main}/pipelines/${PIPELINE:-thehub}/jobs/${JOB:-}"
               LOG_TAIL="Concourse ${JOB:-<job not passed>} $STATUS (newest build): $JOB_URL"
               if [ -n "$INFRA_REASON" ]; then
                 LOG_TAIL="$INFRA_REASON
@@ -3480,7 +3481,7 @@ jobs:
                 # every failure report carries a log_tail: the verdict's own
                 # detail and the job link. Green is unchanged.
                 if status != "success":
-                    link = (os.environ.get("CONCOURSE_URL") or "http://localhost:8080") \
+                    link = os.environ.get("CONCOURSE_URL", "") \
                         + "/teams/main/pipelines/thehub/jobs/post-merge"
                     body["log_tail"] = f"post-merge {verdict}: {detail} -- {link}"
                 request = urllib.request.Request(
@@ -4705,7 +4706,7 @@ jobs:
                       sha = (src / ".git/HEAD").read_text().strip()[:64]
                   except OSError:
                       sha = ""
-                  link = (os.environ.get("CONCOURSE_URL") or "http://localhost:8080") + "/teams/main/pipelines/thehub/jobs/gate-smoke"
+                  link = os.environ.get("CONCOURSE_URL", "") + "/teams/main/pipelines/thehub/jobs/gate-smoke"
                   common = {
                       "deploy_id": f"thehub-ci-drift-{have[:12]}", "status": "failed",
                       "git_sha": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None,

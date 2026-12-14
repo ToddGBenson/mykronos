@@ -337,6 +337,7 @@ async def test_verify_fixes_leaves_the_loop_free(
         concourse_url="http://concourse.invalid:8080",
         concourse_team="main",
         concourse_external_url="",
+        concourse_ca_cert="",
         concourse_api_token="test-only",
     )
     job = verify_merged_fixes(

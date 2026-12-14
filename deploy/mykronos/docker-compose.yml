@@ -95,10 +95,16 @@ services:
       # Reading Concourse back (spec 15 §4a). Two URLs because they genuinely
       # differ: this container reaches Concourse by service name across the
       # shared network below, and a person clicking a link reaches it on
-      # loopback. A link to http://concourse:8080 resolves nowhere in a
-      # browser, which is the sort of thing that looks fine until somebody
-      # clicks it.
+      # loopback. A link to the service name resolves nowhere in a browser,
+      # which is the sort of thing that looks fine until somebody clicks it.
+      # The default below is today's address and the only one in this file
+      # (TheHub #63313); moving Concourse is setting the variable.
       MYKRONOS_CONCOURSE_URL: ${MYKRONOS_CONCOURSE_URL:-http://concourse:8080}
+      # The CA that signed Concourse's TLS certificate (TheHub #63313). In
+      # backend/.env it is the HOST path of the PEM file: that file is mounted
+      # below, and only when it is set is the container pointed at its copy.
+      # Unset (today) the container's value is empty: the system's trust.
+      MYKRONOS_CONCOURSE_CA_CERT: ${MYKRONOS_CONCOURSE_CA_CERT:+/secrets/concourse-ca.crt}
       # The hub host's LAN address, for `hub-lan` in threat-model address
       # selectors (TheHub #63037). Private: set in backend/.env, never here.
       MYKRONOS_HUB_LAN_ADDRESS: ${MYKRONOS_HUB_LAN_ADDRESS:-}
@@ -109,7 +115,7 @@ services:
       # restart, and which took a day to notice on 2026-08-28 (B-014).
       MYKRONOS_VAULT_URL: ${MYKRONOS_VAULT_URL:-http://vault:8200}
       # The LAN or public URL a person opens Concourse at, for links. Empty by
-      # default (TheHub #60924): it used to be http://localhost:8080, so every
+      # default (TheHub #60924): it used to be the loopback address, so every
       # link in the briefing and its DM opened only on this host. Concourse is
       # published on 127.0.0.1 (deploy/concourse/docker-compose.yml), so until
       # it is reachable elsewhere the honest link is none. A loopback value is
@@ -188,6 +194,15 @@ services:
       - type: bind
         source: ${MYKRONOS_CREDENTIAL_EXPIRY_PRIVATE_HOST_PATH:-/dev/null}
         target: /secrets/credential-expiry-private.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      # The Concourse CA (TheHub #63313), when MYKRONOS_CONCOURSE_CA_CERT names
+      # one on the host; unset, /dev/null, which nothing reads. Long syntax for
+      # the same reason as above: a missing CA file fails `up`.
+      - type: bind
+        source: ${MYKRONOS_CONCOURSE_CA_CERT:-/dev/null}
+        target: /secrets/concourse-ca.crt
         read_only: true
         bind:
           create_host_path: false

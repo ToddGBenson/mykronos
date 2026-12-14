@@ -122,7 +122,8 @@ param(
     [ValidateSet('DryRun', 'Live')]
     [string]$Mode = 'DryRun',
     [string]$StateDir = '',
-    [string]$ConcourseUrl = 'http://127.0.0.1:8080',
+    # No -ConcourseUrl (TheHub #63313): Concourse is read where the deploy
+    # verdict reads it, the operator's one setting (ConcourseRead.ps1).
     [string]$HubUrl = 'http://127.0.0.1:8000',
     [string]$HubTokenFile = '',
     [string]$Registry = 'localhost:5000',
@@ -280,7 +281,7 @@ function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha) {
 # ---------------------------------------------------------------- collect
 
 $tickStart = [DateTime]::UtcNow
-$promote = Get-PromotedSha -ConcourseUrl $ConcourseUrl
+$promote = Get-PromotedSha
 $mainHead = Get-MainHead -RepoRoot $repoRoot
 $running = Get-RunningSha
 $rollbackSupply = Get-RollbackImage -Sha $running -Registry $Registry

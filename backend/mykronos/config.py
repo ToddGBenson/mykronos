@@ -879,6 +879,19 @@ class Settings(BaseSettings):
         ),
     )
 
+    concourse_ca_cert: str = Field(
+        default="",
+        description=(
+            "Path to a PEM file with the CA that signed Concourse's TLS "
+            "certificate (TheHub #63313). Set, every call to concourse_url "
+            "trusts that CA and nothing else, and still checks the host name; "
+            "a file that cannot be read fails the call rather than falling "
+            "back. Empty is the system's trust store. Verification is never "
+            "switched off. In the deployed stack, compose mounts the host file "
+            "this names and points the container at its copy."
+        ),
+    )
+
     concourse_external_url: str = Field(
         default="",
         description=(

@@ -5,10 +5,19 @@
 
 .DESCRIPTION
     The mykronos pipeline is public, so its builds, plans and logs answer
-    without a token, and a token is never sent. The address is PINNED to
-    loopback and no function takes another: the verdict's trust rests on who
-    answers, so a caller cannot point the reader at a listener of its own.
-    No proxy is used for the same reason.
+    without a token, and a token is never sent. The verdict's trust rests on
+    who answers, so no function takes an address: a caller cannot point the
+    reader at a listener of its own. No proxy is used for the same reason.
+
+    WHERE IT READS (TheHub #63313). The address is the operator's one
+    Concourse setting (Get-ConcourseEndpoint in deploy\OperatorEndpoint.ps1),
+    read ONCE, when this file is dot-sourced: today's loopback address
+    unless it is set. Off this host it must be https, verified against the
+    setting's CA when one is named (else the system's trust): plain http is
+    accepted only on loopback, where nothing on the LAN can answer in
+    Concourse's place. An unusable setting does not stop the caller from
+    loading; every read throws instead, naming it, which the caller reads as
+    "could not ask".
 
     Both reads fail closed. A timeout, a non-2xx answer, a body that is not
     JSON, or an event stream that does not reach `event: end` within its
@@ -19,18 +28,73 @@
     (backend/tests/test_deploy_fast_path.py).
 
 .NOTES
-    ASCII only. Windows PowerShell 5.1 and pwsh 7 both parse it.
+    ASCII only. Windows PowerShell 5.1 and pwsh 7 both parse it. A CA needs
+    pwsh 7.3 or later (.NET's chain policy); under 5.1 a CA'd read throws.
 #>
 
-$script:ConcourseReadBase = 'http://127.0.0.1:8080'
+. (Join-Path $PSScriptRoot '..\OperatorEndpoint.ps1')
+
+function Test-ConcourseReadLoopback {
+    param([string]$Url)
+    $uri = [Uri]$Url
+    if ($uri.DnsSafeHost -eq 'localhost') { return $true }
+    $address = $null
+    if (-not [System.Net.IPAddress]::TryParse($uri.DnsSafeHost, [ref]$address)) { return $false }
+    return [System.Net.IPAddress]::IsLoopback($address)
+}
+
+$script:ConcourseReadBase = '<unusable Concourse setting>'
+$script:ConcourseReadCaCert = ''
+$script:ConcourseReadError = $null
+try {
+    $endpoint = Get-ConcourseEndpoint
+    if ($endpoint.Url.StartsWith('http://') -and -not (Test-ConcourseReadLoopback $endpoint.Url)) {
+        throw "the Concourse URL from $($endpoint.Source) is plain http off this host; the deploy verdict reads Concourse over https only, or on loopback."
+    }
+    $script:ConcourseReadBase = $endpoint.Url
+    $script:ConcourseReadCaCert = $endpoint.CaCert
+} catch {
+    $script:ConcourseReadError = "the Concourse setting is unusable: $($_.Exception.Message)"
+}
+
+function New-ConcourseReadHandler {
+    <#
+        The HTTP handler every read goes through: no proxy, no redirects,
+        and with a CA, a chain that must end at that CA and nowhere else (the
+        host name is still checked, and revocation is not: a private CA
+        publishes no revocation list, which fly does not check either).
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Pure constructor: returns an HTTP handler and changes no state.')]
+    param([string]$CaCert = $script:ConcourseReadCaCert)
+    try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch { Write-Verbose 'System.Net.Http is already loaded.' }
+    if (-not $CaCert) {
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.UseProxy = $false
+        $handler.AllowAutoRedirect = $false
+        return $handler
+    }
+    # By name, never as a type literal: Windows PowerShell 5.1 has neither.
+    $sockets = 'System.Net.Http.SocketsHttpHandler' -as [type]
+    $sslOptions = 'System.Net.Security.SslClientAuthenticationOptions' -as [type]
+    if (-not $sockets -or -not $sslOptions -or -not $sslOptions.GetProperty('CertificateChainPolicy')) {
+        throw 'A Concourse CA needs pwsh 7.3 or later. Run this under pwsh, or put the CA in the Windows trust store and leave ConcourseCaCert empty.'
+    }
+    $policy = New-Object System.Security.Cryptography.X509Certificates.X509ChainPolicy
+    $policy.TrustMode = [System.Security.Cryptography.X509Certificates.X509ChainTrustMode]::CustomRootTrust
+    $policy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+    $policy.CustomTrustStore.ImportFromPemFile($CaCert)
+    if ($policy.CustomTrustStore.Count -lt 1) { throw "no certificate in the Concourse CA file $CaCert" }
+    $handler = New-Object System.Net.Http.SocketsHttpHandler
+    $handler.UseProxy = $false
+    $handler.AllowAutoRedirect = $false
+    $handler.SslOptions.CertificateChainPolicy = $policy
+    return $handler
+}
 
 function New-ConcourseReadClient {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Pure constructor: returns an HTTP client and changes no state.')]
     param([int]$TimeoutSec)
-    try { Add-Type -AssemblyName System.Net.Http -ErrorAction Stop } catch { Write-Verbose 'System.Net.Http is already loaded.' }
-    $handler = New-Object System.Net.Http.HttpClientHandler
-    $handler.UseProxy = $false
-    $handler.AllowAutoRedirect = $false
+    $handler = New-ConcourseReadHandler
     $client = New-Object System.Net.Http.HttpClient($handler)
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
     return $client
@@ -38,6 +102,7 @@ function New-ConcourseReadClient {
 
 function Get-ConcourseReadUri {
     param([string]$Path)
+    if ($script:ConcourseReadError) { throw $script:ConcourseReadError }
     if (-not $Path.StartsWith('/api/v1/')) { throw "not a Concourse API path: $Path" }
     return [Uri]($script:ConcourseReadBase + $Path)
 }

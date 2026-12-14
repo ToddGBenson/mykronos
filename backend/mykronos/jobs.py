@@ -41,7 +41,7 @@ from mykronos.adminauth import ActorKind, Principal, Role
 from mykronos.approvals import pull_requests as approval_pull_requests
 from mykronos.approvals.engine import ApprovalError
 from mykronos.auth import TokenRegistry
-from mykronos.ci import ConcourseClient, jobs_for_capability, pipeline_name_for
+from mykronos.ci import ConcourseClient, concourse_tls, jobs_for_capability, pipeline_name_for
 from mykronos.db import Database
 from mykronos.db.models import (
     ApprovalRequest,
@@ -1099,6 +1099,7 @@ async def verify_merged_fixes(
         settings.concourse_url,
         team=settings.concourse_team,
         external_url=settings.concourse_external_url,
+        ca_cert=settings.concourse_ca_cert,
     )
 
     async def dispatch(repo_full_name: str, capability: str) -> bool:
@@ -1372,7 +1373,9 @@ async def check_vault(vault_url: str, *, timeout: float = 10.0) -> ReachabilityR
     return result
 
 
-async def check_concourse(concourse_url: str, *, timeout: float = 10.0) -> ReachabilityResult:
+async def check_concourse(
+    concourse_url: str, *, timeout: float = 10.0, ca_cert: str = ""
+) -> ReachabilityResult:
     """Is Concourse answering (spec 32 §8.1)?
 
     `/api/v1/info` rather than the pipeline list: it needs no team, no
@@ -1390,7 +1393,7 @@ async def check_concourse(concourse_url: str, *, timeout: float = 10.0) -> Reach
         return result
 
     try:
-        async with httpx2.AsyncClient(timeout=timeout) as http:
+        async with httpx2.AsyncClient(timeout=timeout, **concourse_tls(ca_cert)) as http:
             response = await http.get(url)
         result.status_code = response.status_code
         result.reachable = response.status_code == 200
@@ -1426,7 +1429,10 @@ async def self_check(
             settings.ingestion_api_url, notifier=notifier
         )),
         ("vault", await check_vault(getattr(settings, "vault_url", ""))),
-        ("concourse", await check_concourse(getattr(settings, "concourse_url", ""))),
+        ("concourse", await check_concourse(
+            getattr(settings, "concourse_url", ""),
+            ca_cert=getattr(settings, "concourse_ca_cert", ""),
+        )),
     ]
     for name, result in checks:
         logger.info(
@@ -1558,11 +1564,13 @@ class TimeoutAuditIncompleteError(RuntimeError):
     """
 
 
-def _concourse_fetch(concourse_url: str, *, timeout: float = 20.0) -> timeout_audit.Fetch:
+def _concourse_fetch(
+    concourse_url: str, *, timeout: float = 20.0, ca_cert: str = ""
+) -> timeout_audit.Fetch:
     base = concourse_url.rstrip("/")
 
     def fetch(path: str) -> Any:
-        response = httpx2.get(f"{base}{path}", timeout=timeout)
+        response = httpx2.get(f"{base}{path}", timeout=timeout, **concourse_tls(ca_cert))
         response.raise_for_status()
         return response.json()
 
@@ -1574,6 +1582,7 @@ async def audit_pipeline_timeouts(
     pipeline_dir: Path,
     *,
     team: str = "main",
+    ca_cert: str = "",
     notifier: Notifier | None = None,
     fetch: timeout_audit.Fetch | None = None,
 ) -> timeout_audit.TimeoutAuditReport:
@@ -1600,7 +1609,7 @@ async def audit_pipeline_timeouts(
     report = await asyncio.to_thread(
         timeout_audit.audit,
         pipeline_dir,
-        fetch or _concourse_fetch(concourse_url),
+        fetch or _concourse_fetch(concourse_url, ca_cert=ca_cert),
         team=team,
     )
 
@@ -1652,6 +1661,7 @@ async def check_gate_liveness(
     *,
     threshold_hours: float,
     team: str = "main",
+    ca_cert: str = "",
     notifier: Notifier | None = None,
     fetch: gate_liveness.Fetch | None = None,
     now: datetime | None = None,
@@ -1675,7 +1685,7 @@ async def check_gate_liveness(
     """
     report = await asyncio.to_thread(
         gate_liveness.check,
-        fetch or _concourse_fetch(concourse_url),
+        fetch or _concourse_fetch(concourse_url, ca_cert=ca_cert),
         lookup,
         threshold_hours=threshold_hours,
         now=now or datetime.now(UTC),
@@ -1910,6 +1920,7 @@ async def announce_red_main(
     gating: dict[str, list[str]],
     tests: red_main.TestLookup,
     team: str = "main",
+    ca_cert: str = "",
     link_base: str = "",
     notifier: Notifier | None = None,
     fetch: red_main.Fetch | None = None,
@@ -1936,7 +1947,7 @@ async def announce_red_main(
     prior = await asyncio.to_thread(load_lane_states, db)
     report = await asyncio.to_thread(
         red_main.evaluate,
-        fetch or _concourse_fetch(concourse_url),
+        fetch or _concourse_fetch(concourse_url, ca_cert=ca_cert),
         gating=gating,
         prior=prior,
         tests=tests,

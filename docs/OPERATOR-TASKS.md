@@ -652,7 +652,10 @@ one of these kinds:
 registry takes anonymous pushes, so a tag names whatever was pushed under it
 last. `-Restore` (and a deploy without `-Fast`) therefore reads the digests
 that `publish-backend` and `publish-frontend` printed for the full sha (the
-`pushed ... at sha256:...` line), from Concourse on `127.0.0.1:8080`, and pulls
+`pushed ... at sha256:...` line), from Concourse at the address the operator's
+Concourse setting names (`Get-ConcourseEndpoint` in `deploy/OperatorEndpoint.ps1`:
+`CONCOURSE_URL`, else `ConcourseUrl` in the operator's `endpoints.psd1`, else
+today's loopback address; TheHub #63313), and pulls
 `<registry>/<image>@<digest>`. A resume pulls nothing and needs no Concourse.
 
 `digest_unverified` means the script could not name the published image for
@@ -665,8 +668,9 @@ Concourse that cannot be read. What to do:
    those it was.
 2. A publish build still running: wait for it to finish, then run the same
    `deploy.ps1 -Restore` again.
-3. Concourse unreadable: make it readable on loopback (it must be up and
-   answering on `127.0.0.1:8080`), then run the same command again.
+3. Concourse unreadable: make it readable at the address the `refused` line
+   names (it must be up and answering there, over https with the setting's CA
+   if it is off this host), then run the same command again.
 4. `-Force` does not bypass it: `-Restore` refuses `-Force` outright, and a
    forward `-Force` overrides the ratchet's judgement of a commit, not which
    bytes ship as that commit.
