@@ -39,7 +39,12 @@
 param(
     [string]$Target = "mykronos",
     [string]$Pipeline = "personal-soc",
-    [string]$Concourse = "http://localhost:8080",
+    # Empty: the shared setting (Get-ConcourseEndpoint in ..\OperatorEndpoint.ps1,
+    # TheHub #63313), today's loopback address by default.
+    [string]$Concourse = "",
+    # The CA fly verifies an https Concourse against (fly login --ca-cert).
+    # Empty: the setting's, with the setting's URL.
+    [string]$CaCert = "",
     [string]$TimeZone = "America/Phoenix",
     [string]$NetassessBucket = "netassess-runs",
     [string]$MonitorBucket = "personal-monitor-runs",
@@ -89,6 +94,12 @@ if (-not $AllowPipelineFromAnyBranch) {
     Write-Host "Pipeline source: $PipelineSourceRef @ $($source.MainSha.Substring(0, 7)), clean and level with origin." -ForegroundColor DarkGray
 }
 
+# Where Concourse is, and the CA it is verified against (TheHub #63313).
+. (Join-Path $PSScriptRoot "..\OperatorEndpoint.ps1")
+$login = Resolve-ConcourseLogin -Concourse $Concourse -CaCert $CaCert
+$Concourse = $login.Url
+$caArgs = @($login.CaArgs)
+
 $fly = Join-Path $PSScriptRoot "bin\fly.exe"
 if (-not (Test-Path $fly)) {
     throw "fly is missing. Fetch it: curl -sSfL -o bin/fly.exe '$Concourse/api/v1/cli?arch=amd64&platform=windows'"
@@ -123,7 +134,7 @@ $user = Read-EnvValue $stackEnv "CONCOURSE_LOCAL_USER"
 $password = Read-EnvValue $stackEnv "CONCOURSE_LOCAL_PASSWORD"
 
 Write-Host "Logging in to $Concourse as $user..." -ForegroundColor Cyan
-& $fly --target $Target login --concourse-url $Concourse `
+& $fly --target $Target login --concourse-url $Concourse @caArgs `
     --username $user "--password=$password" --team-name main | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "fly login failed" }
 

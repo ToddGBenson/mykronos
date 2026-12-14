@@ -746,16 +746,19 @@ function Get-PromotedSha {
     # The input commit of the newest SUCCEEDED build of mykronos/promote,
     # read anonymously (the job is public). promote passes only after
     # oracle-gate, so its sha has a risk decision by the time it is here.
-    param([string]$ConcourseUrl = 'http://127.0.0.1:8080', [string]$Pipeline = 'mykronos',
-        [string]$Job = 'promote', [int]$TimeoutSec = 20)
+    # Read through ConcourseRead.ps1's Read-ConcourseJson, which the caller
+    # dot-sources (via DeployVerdict.ps1): the same address and CA as the
+    # verdict, the operator's one Concourse setting (TheHub #63313), and no
+    # address parameter of its own.
+    param([string]$Pipeline = 'mykronos', [string]$Job = 'promote', [int]$TimeoutSec = 20)
     try {
-        # Assigned first, then piped: Invoke-RestMethod hands back a JSON
-        # array as ONE object, and @() around the call would wrap it again.
-        $builds = Invoke-RestMethod -TimeoutSec $TimeoutSec `
-            -Uri "$ConcourseUrl/api/v1/teams/main/pipelines/$Pipeline/jobs/$Job/builds?limit=25"
+        # Assigned first, then piped: a JSON array may come back as ONE
+        # object, and @() around the call would wrap it again.
+        $builds = Read-ConcourseJson -TimeoutSec $TimeoutSec `
+            -Path "/api/v1/teams/main/pipelines/$Pipeline/jobs/$Job/builds?limit=25"
         $ok = $builds | Where-Object { $_.status -eq 'succeeded' } | Select-Object -First 1
         if (-not $ok) { return $null }
-        $res = Invoke-RestMethod -TimeoutSec $TimeoutSec -Uri "$ConcourseUrl/api/v1/builds/$($ok.id)/resources"
+        $res = Read-ConcourseJson -TimeoutSec $TimeoutSec -Path "/api/v1/builds/$($ok.id)/resources"
         $src = @($res.inputs) | Where-Object { $_.name -eq 'source' } | Select-Object -First 1
         $sha = [string]$src.version.ref
         if ($sha -notmatch '^[0-9a-f]{40}$') { return $null }

@@ -623,6 +623,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     settings.concourse_url,
                     team=settings.concourse_team,
                     external_url=settings.concourse_external_url,
+                    ca_cert=settings.concourse_ca_cert,
                 ),
             )
 
@@ -918,6 +919,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 settings.concourse_url,
                 settings.pipeline_definitions_dir,
                 team=settings.concourse_team,
+                ca_cert=settings.concourse_ca_cert,
                 notifier=app.state.notifier,
             )
 
@@ -937,6 +939,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 oracle.decision_for_commit,
                 threshold_hours=settings.gate_liveness_stale_hours,
                 team=settings.concourse_team,
+                ca_cert=settings.concourse_ca_cert,
                 notifier=app.state.notifier,
                 already_sent=gate_liveness_sent["signature"],
             )
@@ -952,6 +955,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     settings.concourse_url,
                     team=settings.concourse_team,
                     external_url=settings.concourse_external_url,
+                    ca_cert=settings.concourse_ca_cert,
                 ),
                 db=app.state.db,
                 notifier=app.state.notifier,
@@ -967,6 +971,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 settings.concourse_url,
                 team=settings.concourse_team,
                 external_url=settings.concourse_external_url,
+                ca_cert=settings.concourse_ca_cert,
             )
             await announce_red_main(
                 settings.concourse_url,
@@ -975,6 +980,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 branches=settings.red_main_branches,
                 tests=junit_totals_lookup(app.state.catalog),
                 team=settings.concourse_team,
+                ca_cert=settings.concourse_ca_cert,
                 link_base=(
                     f"{client.external_url}/teams/{settings.concourse_team}"
                     if client.external_url
@@ -992,6 +998,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     settings.concourse_url,
                     team=settings.concourse_team,
                     external_url=settings.concourse_external_url,
+                    ca_cert=settings.concourse_ca_cert,
                 ),
                 db=app.state.db,
                 notifier=app.state.notifier,

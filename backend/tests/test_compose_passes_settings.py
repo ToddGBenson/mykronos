@@ -34,6 +34,9 @@ MUST_BE_PASSABLE = (
     "MYKRONOS_GITHUB_APP_ID",
     "MYKRONOS_VIEWER_TOKEN",
     "MYKRONOS_CONCOURSE_URL",
+    # TheHub #63313: moving Concourse behind TLS is this and the URL, set in
+    # backend/.env; unlisted, the container would never see the CA.
+    "MYKRONOS_CONCOURSE_CA_CERT",
     "MYKRONOS_HUB_API_URL",
     "MYKRONOS_HUB_API_TOKEN",
     # TheHub #63037: `hub-lan` in the threat model resolves to this.

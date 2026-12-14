@@ -55,7 +55,7 @@ from dataclasses import dataclass, replace
 
 import httpx2
 
-from mykronos.ci import ConcourseClient, JobStatus, status_from_conclusion
+from mykronos.ci import ConcourseClient, JobStatus, concourse_tls, status_from_conclusion
 from mykronos.github.client import CheckAnnotation, GitHubClient, WorkflowJob
 from mykronos.logsafe import scrub
 
@@ -401,13 +401,17 @@ class ConcourseWhyReader:
     readable without a credential. No new credential is involved.
     """
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, *, ca_cert: str = "") -> None:
         self.base_url = base_url.rstrip("/")
+        # MYKRONOS_CONCOURSE_CA_CERT (TheHub #63313), as ConcourseClient.
+        self.ca_cert = ca_cert
 
     def _plan(self, build_id: str) -> object | None:
         try:
             response = httpx2.get(
-                f"{self.base_url}/api/v1/builds/{build_id}/plan", timeout=CONCOURSE_TIMEOUT
+                f"{self.base_url}/api/v1/builds/{build_id}/plan",
+                timeout=CONCOURSE_TIMEOUT,
+                **concourse_tls(self.ca_cert),
             )
             response.raise_for_status()
             payload: object = response.json()
@@ -424,6 +428,7 @@ class ConcourseWhyReader:
             f"{self.base_url}/api/v1/builds/{build_id}/events",
             headers={"Accept": "text/event-stream"},
             timeout=CONCOURSE_TIMEOUT,
+            **concourse_tls(self.ca_cert),
         ) as response:
             response.raise_for_status()
             for line in response.iter_lines():

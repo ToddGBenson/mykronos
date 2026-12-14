@@ -974,6 +974,7 @@ def main(argv: list[str] | None = None) -> int:
                             settings.concourse_url,
                             team=settings.concourse_team,
                             external_url=settings.concourse_external_url,
+                            ca_cert=settings.concourse_ca_cert,
                         ),
                     )
                 )
@@ -1246,6 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
                 settings.concourse_url,
                 team=settings.concourse_team,
                 external_url=settings.concourse_external_url,
+                ca_cert=settings.concourse_ca_cert,
             ).status_for(args.repo)
 
             actions_client = ActionsClient(
@@ -1692,6 +1694,7 @@ def main(argv: list[str] | None = None) -> int:
                 settings.concourse_url,
                 team=settings.concourse_team,
                 external_url=settings.concourse_external_url,
+                ca_cert=settings.concourse_ca_cert,
             )
             if not ci_client.configured:
                 print(

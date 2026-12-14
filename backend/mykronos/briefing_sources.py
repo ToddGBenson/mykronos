@@ -247,6 +247,7 @@ def gather(
             settings.concourse_url,
             team=settings.concourse_team,
             external_url=settings.concourse_external_url,
+            ca_cert=settings.concourse_ca_cert,
         )
         if ci_client.configured:
             paused = ci_client.paused_jobs()

@@ -41,12 +41,15 @@ token against a limit other things need more (see `StatusCache`).
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import logging
 import re
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import TypedDict
 from urllib.parse import urlsplit
 
 import httpx2
@@ -746,15 +749,51 @@ def browser_url(external_url: str, base_url: str = "") -> str:
     return fallback
 
 
+class ConcourseTLS(TypedDict, total=False):
+    """The `verify=` a call to Concourse adds when there is a CA (TheHub #63313)."""
+
+    verify: ssl.SSLContext
+
+
+def concourse_tls(ca_cert: str = "") -> ConcourseTLS:
+    """Keyword arguments that make a call to Concourse verify TLS (TheHub #63313).
+
+    `ca_cert` is `MYKRONOS_CONCOURSE_CA_CERT`, the PEM file of the CA that
+    signed the web node's certificate. Set, the call gets `verify=` a context
+    that trusts that CA and only it, and still checks the host name. Empty
+    gives `{}`: no `verify=` at all, so the call is exactly the one made before
+    this setting existed (httpx's default, the system's trust). Verification is
+    never switched off. A file that cannot be read raises inside the caller's
+    own error handling, so a misconfigured CA is a failed read, never an
+    unverified one. Over plain http the context is unused.
+    """
+    path = (ca_cert or "").strip()
+    if not path:
+        return {}
+    return {"verify": _concourse_ca_context(path)}
+
+
+@functools.lru_cache(maxsize=4)
+def _concourse_ca_context(path: str) -> ssl.SSLContext:
+    # Cached per path for the life of the process: a new CA arrives with a
+    # recreated container (compose mounts it), which starts a new process.
+    return ssl.create_default_context(cafile=path)
+
+
 class ConcourseClient:
     """Reads pipeline state from Concourse's API, anonymously (spec 15 §4a)."""
 
-    def __init__(self, base_url: str, *, team: str = "main", external_url: str = "") -> None:
+    def __init__(
+        self, base_url: str, *, team: str = "main", external_url: str = "", ca_cert: str = ""
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.team = team
         # Where a browser goes, which is not where this process goes, and ""
         # when no browser can (TheHub #60924): links are then left out.
         self.external_url = browser_url(external_url, base_url)
+        # MYKRONOS_CONCOURSE_CA_CERT (TheHub #63313); resolved per call by
+        # concourse_tls(), so a bad file is one failed read, not a crash here.
+        self.ca_cert = ca_cert
 
     @property
     def configured(self) -> bool:
@@ -762,7 +801,9 @@ class ConcourseClient:
 
     def _get(self, path: str) -> object | None:
         try:
-            response = httpx2.get(f"{self.base_url}{path}", timeout=TIMEOUT)
+            response = httpx2.get(
+                f"{self.base_url}{path}", timeout=TIMEOUT, **concourse_tls(self.ca_cert)
+            )
             response.raise_for_status()
             payload: object = response.json()
             return payload
@@ -1101,6 +1142,7 @@ class ConcourseClient:
                 f"{pipeline}/jobs/{job}/builds",
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=TIMEOUT,
+                **concourse_tls(self.ca_cert),
             )
             response.raise_for_status()
             return True
