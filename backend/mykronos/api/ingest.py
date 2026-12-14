@@ -755,14 +755,14 @@ async def ingest_findings(
     An empty batch is valid and meaningful: it is how a scanner reports
     "I ran and found nothing," which the lake must be able to tell apart from
     "never ran" (spec 04 §6).
-
-    **The lake and database work runs on a worker thread (TheHub #63360).**
-    The loop watchdog caught this route holding the event loop in
-    `_ids_already_stored`'s lake query, and every scanner and TheHub's CI
-    post here; /healthz waited behind it. Only the CODEOWNERS lookup, which
-    awaits GitHub, and the notification stay on the loop. Each worker opens
-    and closes its own database sessions; what crosses back is plain rows.
     """
+    # The lake and database work runs on worker threads (TheHub #63360). The
+    # loop watchdog caught this route holding the event loop in
+    # `_ids_already_stored`'s lake query, and every scanner and TheHub's CI
+    # post here; /healthz waited behind it. Only the CODEOWNERS lookup, which
+    # awaits GitHub, and the notification stay on the loop. Each worker opens
+    # and closes its own database sessions; what crosses back is plain rows.
+    # (A comment, not the docstring: the docstring is the OpenAPI description.)
     capability = batch.capability.value
     _require_capability(token, capability)
     await asyncio.to_thread(_require_own_scan_run, request, token, batch.scan_run_id)

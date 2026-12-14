@@ -200,16 +200,15 @@ async def evaluate(
     token: TokenDep,
     background: BackgroundTasks,
 ) -> EvaluateResult:
-    """Score a commit and publish the result (spec 09 §7, §8).
-
-    **The lake and database work runs on worker threads (TheHub #63360).**
-    The loop watchdog caught this route holding the event loop in the
-    engine's `_blast_radius` lake query; the risk-decision gate's ~120 s
-    timeouts were probably this. The scoring (in `evaluate_and_publish`), the
-    onboarding reads and everything after the score are threaded; the check
-    run's GitHub await stays on the loop. Each worker opens and closes its own
-    database sessions; what crosses back is the decision, a plain dataclass.
-    """
+    """Score a commit and publish the result (spec 09 §7, §8)."""
+    # The lake and database work runs on worker threads (TheHub #63360). The
+    # loop watchdog caught this route holding the event loop in the engine's
+    # `_blast_radius` lake query; the risk-decision gate's ~120 s timeouts
+    # were probably this. The scoring (in `evaluate_and_publish`), the
+    # onboarding reads and everything after the score are threaded; the check
+    # run's GitHub await stays on the loop. Each worker opens and closes its
+    # own database sessions; what crosses back is the decision, a dataclass.
+    # (A comment, not the docstring: the docstring is the OpenAPI description.)
     if not token.permits("oracle"):
         raise CapabilityRefusedError(token.repo_full_name, "oracle", token.granted_capabilities)
 
