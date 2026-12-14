@@ -222,6 +222,141 @@ async def test_a_cancelled_write_keeps_the_slot_until_its_thread_ends() -> None:
     assert order == ["first ended", "second started"]
 
 
+async def test_an_abandoned_write_that_fails_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """Its request has gone, so nobody else sees the failure (Fable D3 on #1339)."""
+    started = threading.Event()
+    may_fail = threading.Event()
+
+    def failing() -> None:
+        started.set()
+        may_fail.wait(timeout=5.0)
+        raise RuntimeError("Catalog write-write conflict")
+
+    abandoned = asyncio.ensure_future(dashboard._in_the_write_slot(failing))
+    await asyncio.to_thread(started.wait, 5.0)
+    abandoned.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await abandoned
+    with caplog.at_level("WARNING", logger=dashboard.logger.name):
+        may_fail.set()
+        await asyncio.wait_for(dashboard._in_the_write_slot(lambda: None), timeout=5.0)
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "RuntimeError" in warnings[0].getMessage()
+
+
+class _OneWriteAtATime:
+    """A slow write that counts how many run at once. It is entered first by
+    the threaded write, so the on-loop write arrives while that one is still
+    writing: on the loop it would block the loop's thread, and then nothing
+    else could start, which would hide the overlap."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.now = 0
+        self.most = 0
+        self.calls: list[str] = []
+        self.threaded_entered = threading.Event()
+
+    def write(self, who: str) -> None:
+        with self.lock:
+            self.now += 1
+            self.most = max(self.most, self.now)
+            self.calls.append(who)
+        if who == "threaded":
+            self.threaded_entered.set()
+        try:
+            time.sleep(0.4)  # long enough for the on-loop write to arrive
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+async def test_an_on_loop_status_change_and_a_threaded_reopen_never_overlap(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`apply_finding_status` writes on the loop's thread; `reopen_finding`
+    writes from a worker. Two `update_findings` at once give one of them a
+    DuckDB catalog write-write conflict, a 500 and no audit row, so the
+    on-loop write holds the same write slot (Fable D1 on #1339)."""
+    app = main.create_app(settings)
+    async with app.router.lifespan_context(app):
+        writes = _OneWriteAtATime()
+
+        class Queries:
+            def __init__(self, catalog: Any) -> None:
+                pass
+
+            def finding(self, finding_id: str) -> dict[str, Any]:
+                status = "false_positive" if finding_id == "f-reopen" else "open"
+                return {
+                    "finding_id": finding_id,
+                    "status": status,
+                    "severity": "low",
+                    "capability": "sast",
+                    "repo_full_name": "acme/x",
+                    "rule_id": "r",
+                }
+
+        def update_findings(catalog: Any, located: Any, sql: str, *a: Any, **k: Any) -> Any:
+            writes.write("threaded" if "'open'" in sql else "on the loop")
+            return type("Outcome", (), {"count": 0})()  # 409: measure overlap only
+
+        monkeypatch.setattr(dashboard, "DashboardQueries", Queries)
+        monkeypatch.setattr(dashboard, "locate_findings", lambda catalog, ids: [])
+        monkeypatch.setattr(dashboard, "update_findings", update_findings)
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(
+            transport=transport, base_url="http://mykronos", headers=ADMIN, timeout=30
+        ) as http:
+            reopen = asyncio.ensure_future(
+                http.post("/api/dashboard/findings/f-reopen/reopen", json={"reason": "doubt"})
+            )
+            assert await asyncio.to_thread(writes.threaded_entered.wait, 5.0)
+            change = await http.patch(
+                "/api/dashboard/findings/f-status/status",
+                json={"status": "false_positive", "reason": "test fixture"},
+            )
+            reopened = await reopen
+        assert (reopened.status_code, change.status_code) == (409, 409)
+        assert writes.calls == ["threaded", "on the loop"]
+        assert writes.most == 1, "an on-loop write ran while a threaded one was writing"
+
+
+async def test_an_on_loop_batch_claim_and_a_threaded_claim_never_overlap(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`triage_batch` claims on the loop's thread, `claim_finding` from a
+    worker; both read the holder before they write ("first write wins")."""
+    app = main.create_app(settings)
+    async with app.router.lifespan_context(app):
+        writes = _OneWriteAtATime()
+
+        def claim(session: Any, finding_id: str, repo: str, *, by: str) -> Any:
+            writes.write("threaded" if finding_id == "f-single" else "on the loop")
+            raise worklist.WorklistError("held by a test")
+
+        monkeypatch.setattr(dashboard, "_finding_repo", lambda request, finding_id: "acme/x")
+        monkeypatch.setattr(dashboard.worklist, "claim", claim)
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(
+            transport=transport, base_url="http://mykronos", headers=ADMIN, timeout=30
+        ) as http:
+            single = asyncio.ensure_future(
+                http.post("/api/dashboard/triage/f-single/claim", json={"by": "@a"})
+            )
+            assert await asyncio.to_thread(writes.threaded_entered.wait, 5.0)
+            batch = await http.post(
+                "/api/dashboard/triage/batch",
+                json={"action": "claim", "finding_ids": ["f-batch"], "by": "@b"},
+            )
+            claimed = await single
+        assert (claimed.status_code, batch.status_code) == (409, 200)
+        assert batch.json()["refused"] == {"f-batch": "held by a test"}
+        assert writes.calls == ["threaded", "on the loop"]
+        assert writes.most == 1, "an on-loop write ran while a threaded one was writing"
+
+
 def _methods(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     return {
         d.func.attr
@@ -285,6 +420,173 @@ def test_every_threaded_write_takes_the_write_slot() -> None:
         node.name for node in threaded if node.name not in writes and _takes_the_write_slot(node)
     }
     assert serialised_reads == set(), "a GET under the write slot queues behind every write"
+
+
+#: The writes the slot orders: a lake mutation, and the worklist's
+#: read-then-write. Called as `update_findings(...)` or `worklist.<name>(...)`.
+_LAKE_WRITES = {"update_findings"}
+_WORKLIST_WRITES = {"claim", "release", "snooze", "wake"}
+
+#: The modules whose routes write findings from the dashboard's loop.
+_WRITING_MODULES = (
+    Path(dashboard.__file__),
+    Path(dashboard.__file__).with_name("triage_clusters.py"),
+)
+
+_Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+def _is_a_write(call: ast.Call) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id in _LAKE_WRITES
+    return (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "worklist"
+        and func.attr in _WORKLIST_WRITES
+    )
+
+
+def _called_name(call: ast.Call) -> str | None:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _slot_blocks(function: _Function) -> list[ast.AsyncWith]:
+    """The `async with _the_write_slot():` blocks in a function."""
+    return [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.AsyncWith)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and _called_name(item.context_expr) == "_the_write_slot"
+            for item in node.items
+        )
+    ]
+
+
+def _calls_outside_the_slot(function: _Function) -> list[ast.Call]:
+    inside = {id(n) for block in _slot_blocks(function) for n in ast.walk(block)}
+    return [n for n in ast.walk(function) if isinstance(n, ast.Call) and id(n) not in inside]
+
+
+def _unordered_writes(sources: list[str]) -> set[str]:
+    """The routes that write, on the loop's thread or through a helper,
+    outside the write slot.
+
+    A function writes unordered if it calls a write, or a function that writes
+    unordered, outside an `async with _the_write_slot():` block, unless it is
+    itself a threaded write route (`@off_the_loop(write=True)`), which holds
+    the slot for its whole body. The routes reached that way are named; so is
+    a helper that writes unordered and that nothing here calls.
+    """
+    functions: dict[str, _Function] = {}
+    routes: set[str] = set()
+    for source in sources:
+        for node in ast.parse(source).body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions[node.name] = node
+                if _methods(node):
+                    routes.add(node.name)
+    ordered = {name for name, f in functions.items() if _takes_the_write_slot(f)}
+    outside = {name: _calls_outside_the_slot(f) for name, f in functions.items()}
+    writers = {
+        name
+        for name, calls in outside.items()
+        if name not in ordered and any(_is_a_write(call) for call in calls)
+    }
+    while True:
+        more = {
+            name
+            for name, calls in outside.items()
+            if name not in ordered
+            and name not in writers
+            and any(_called_name(call) in writers for call in calls)
+        }
+        if not more:
+            break
+        writers |= more
+    called = {_called_name(call) for calls in outside.values() for call in calls}
+    return {name for name in writers if name in routes or name not in called}
+
+
+def _awaits_in_the_slot(sources: list[str]) -> set[str]:
+    """Functions that await while holding the write slot on the loop. An await
+    there could wait on another write, which waits on this slot: a deadlock.
+    And without one the block cannot be cancelled part-way through a write."""
+    return {
+        node.name
+        for source in sources
+        for node in ast.parse(source).body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            isinstance(inner, ast.Await)
+            for block in _slot_blocks(node)
+            for statement in block.body
+            for inner in ast.walk(statement)
+        )
+    }
+
+
+def _writing_sources() -> list[str]:
+    return [path.read_text(encoding="utf-8") for path in _WRITING_MODULES]
+
+
+def test_every_write_on_the_loop_takes_the_write_slot() -> None:
+    """The routes still `async def` write on the loop's thread, where a
+    threaded write can run at the same moment: they hold the same slot around
+    the write (Fable D1 on #1339)."""
+    assert _unordered_writes(_writing_sources()) == set(), (
+        "These dashboard routes write findings or the worklist outside the write "
+        "slot; wrap the write in `async with _the_write_slot():` (Fable D1 on #1339)"
+    )
+    assert _awaits_in_the_slot(_writing_sources()) == set(), (
+        "An `async with _the_write_slot():` block awaits; keep the write inside "
+        "it synchronous"
+    )
+
+
+_AN_ASYNC_WRITE_WITHOUT_THE_SLOT = '''
+@router.post("/findings/{finding_id}/thing")
+async def thing(request, finding_id):
+    return await _helper(request, finding_id)
+
+async def _helper(request, finding_id):
+    update_findings(request.app.state.catalog, [], "status = ?", ["x"])
+
+@router.post("/triage/other")
+async def other(request):
+    with request.app.state.db.session() as session:
+        worklist.claim(session, "f", "acme/x", by="@a")
+
+@router.post("/triage/fine")
+async def fine(request):
+    async with _the_write_slot():
+        worklist.wake(None, "f")
+
+@router.post("/triage/threaded")
+@off_the_loop(write=True)
+def threaded(request):
+    worklist.release(None, "f")
+'''
+
+_AN_AWAIT_IN_THE_SLOT = '''
+@router.post("/triage/reentrant")
+async def reentrant(request):
+    async with _the_write_slot():
+        await set_finding_status(request)
+'''
+
+
+def test_the_guard_names_an_async_write_route_without_the_slot() -> None:
+    assert _unordered_writes([_AN_ASYNC_WRITE_WITHOUT_THE_SLOT]) == {"thing", "other"}
+    assert _awaits_in_the_slot([_AN_AWAIT_IN_THE_SLOT]) == {"reentrant"}
 
 
 # ---------------------------------------------------------------------------
