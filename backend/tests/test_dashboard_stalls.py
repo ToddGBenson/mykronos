@@ -21,13 +21,14 @@ import ast
 import asyncio
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
 
-from mykronos import main
+from mykronos import main, worklist
 from mykronos.api import dashboard
 from mykronos.config import Settings
 from mykronos.db.models import Organization, RepoOnboarding
@@ -105,6 +106,11 @@ async def test_a_page_load_holds_at_most_the_read_slots(
     the default executor's every worker and the VM's memory. The burst waits
     for a slot on the loop, where waiting costs nothing, not in a thread."""
     slots = dashboard.DASHBOARD_READ_SLOTS
+    # The test's own executor, wider than the slots. The default one has
+    # min(32, cpus + 4) workers, so on a host with fewer than 4 CPUs the pool,
+    # not the slots, would be the bound measured (Fable F6 on #1339).
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=slots + 4))
     app = main.create_app(settings)
     async with app.router.lifespan_context(app):
         repo_ids = _onboard(app, REPOS)
@@ -138,6 +144,118 @@ async def test_a_page_load_holds_at_most_the_read_slots(
         safety.cancel()
         assert await asyncio.wait_for(burst, timeout=30) == [200] * (1 + 2 * REPOS)
         assert most == slots
+
+
+# ---------------------------------------------------------------------------
+# The dashboard's writes run one at a time
+# ---------------------------------------------------------------------------
+
+
+async def test_two_dashboard_writes_never_overlap(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the loop, the dashboard's writes ran one after another, and code
+    under them relies on it: two `update_findings` at once give one of them
+    a DuckDB catalog write-write conflict, and `claim_finding` reads the
+    holder before it writes ("first write wins"). Off the loop they share one
+    write slot (Fable F1 on #1339)."""
+    app = main.create_app(settings)
+    async with app.router.lifespan_context(app):
+        lock = threading.Lock()
+        running = {"now": 0, "most": 0, "calls": 0}
+
+        def claim(session: Any, finding_id: str, repo: str, *, by: str) -> Any:
+            with lock:
+                running["now"] += 1
+                running["calls"] += 1
+                running["most"] = max(running["most"], running["now"])
+            try:
+                time.sleep(0.3)  # long enough for the other writes to arrive
+            finally:
+                with lock:
+                    running["now"] -= 1
+            raise worklist.WorklistError("held by a test")
+
+        monkeypatch.setattr(dashboard, "_finding_repo", lambda request, finding_id: "acme/x")
+        monkeypatch.setattr(dashboard.worklist, "claim", claim)
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(
+            transport=transport, base_url="http://mykronos", headers=ADMIN, timeout=30
+        ) as http:
+            answers = await asyncio.gather(
+                *(
+                    http.post(f"/api/dashboard/triage/f-{n}/claim", json={"by": f"@p{n}"})
+                    for n in range(3)
+                )
+            )
+        assert [answer.status_code for answer in answers] == [409] * 3
+        assert running["calls"] == 3
+        assert running["most"] == 1, "two dashboard writes ran at the same time"
+
+
+def _methods(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    return {
+        d.func.attr
+        for d in node.decorator_list
+        if isinstance(d, ast.Call)
+        and isinstance(d.func, ast.Attribute)
+        and isinstance(d.func.value, ast.Name)
+        and d.func.value.id == "router"
+    }
+
+
+def _is_off_the_loop(decorator: ast.expr) -> bool:
+    if isinstance(decorator, ast.Call):
+        decorator = decorator.func
+    return isinstance(decorator, ast.Name) and decorator.id == "off_the_loop"
+
+
+def _takes_the_write_slot(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any(
+        isinstance(d, ast.Call)
+        and _is_off_the_loop(d)
+        and any(
+            k.arg == "write" and isinstance(k.value, ast.Constant) and k.value.value is True
+            for k in d.keywords
+        )
+        for d in node.decorator_list
+    )
+
+
+#: The threaded routes that write: every one that is not a GET. A GET route
+#: is taken to read only; one that writes belongs here and under the slot.
+THREADED_WRITES = {
+    "claim_finding",
+    "release_finding",
+    "snooze_finding",
+    "wake_finding",
+    "link_regression_test",
+    "declare_surface",
+    "remove_surface",
+    "declare_control",
+    "confirm_control",
+    "withdraw_control",
+    "reopen_finding",
+    "set_finding_owner",
+    "reindex_inventory",
+}
+
+
+def test_every_threaded_write_takes_the_write_slot() -> None:
+    threaded = [node for node in _routes() if isinstance(node, ast.FunctionDef)]
+    writes = {node.name for node in threaded if _methods(node) - {"get"}}
+    assert writes == THREADED_WRITES, "a threaded write route was added or removed: list it"
+    unserialised = {
+        node.name for node in threaded if node.name in writes and not _takes_the_write_slot(node)
+    }
+    assert unserialised == set(), (
+        "These dashboard routes write from a worker thread without the write "
+        "slot; use @off_the_loop(write=True) (Fable F1 on #1339)"
+    )
+    serialised_reads = {
+        node.name for node in threaded if node.name not in writes and _takes_the_write_slot(node)
+    }
+    assert serialised_reads == set(), "a GET under the write slot queues behind every write"
 
 
 # ---------------------------------------------------------------------------
@@ -209,8 +327,6 @@ def test_every_threaded_route_is_bounded() -> None:
         node.name
         for node in _routes()
         if isinstance(node, ast.FunctionDef)
-        and not any(
-            isinstance(d, ast.Name) and d.id == "off_the_loop" for d in node.decorator_list
-        )
+        and not any(_is_off_the_loop(d) for d in node.decorator_list)
     }
     assert unbounded == set()
