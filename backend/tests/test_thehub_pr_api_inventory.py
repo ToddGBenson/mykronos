@@ -116,7 +116,9 @@ def test_exactly_one_develop_image_is_named_and_fetched() -> None:
     assert not built.get("trigger"), "a develop build never triggers a pull request check"
     # Hooks included (Fable's delta on #1285: a load_var in a hook was caught
     # only by the registry count).
-    assert [s["load_var"] for s in _all_steps() if s.get("load_var")] == ["built_sha"]
+    # [TheHub #63296] Plus `judge`, pick's list the judging steps run across:
+    # a file pick wrote, never an image.
+    assert [s["load_var"] for s in _all_steps() if s.get("load_var")] == ["judge", "built_sha"]
     assert sum(1 for s in plan if s.get("get") == "image-fetcher") == 1
 
 
