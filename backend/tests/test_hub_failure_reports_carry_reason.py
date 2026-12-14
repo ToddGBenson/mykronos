@@ -14,15 +14,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
 FAILURE = ("failed", "errored")
+
+_VAR = re.compile(r"\(\(([\w.-]+)\)\)")
 
 
 def _pipeline() -> Path:
@@ -33,8 +37,32 @@ def _pipeline() -> Path:
     pytest.fail("deploy/concourse/pipelines/thehub.yml not found above this test")
 
 
+def _resolve(node: Any, values: dict[str, Any]) -> Any:
+    """Concourse's interpolation of the committed vars: a whole `((name))`
+    takes the value, one inside a string is replaced in it. Names the vars
+    file does not carry (the Vault-held credentials) stay as they are."""
+    if isinstance(node, dict):
+        return {k: _resolve(v, values) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_resolve(v, values) for v in node]
+    if isinstance(node, str):
+        whole = _VAR.fullmatch(node)
+        if whole and whole.group(1) in values:
+            return values[whole.group(1)]
+        return _VAR.sub(
+            lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0), node
+        )
+    return node
+
+
 def _doc() -> dict:
-    return yaml.safe_load(_pipeline().read_text(encoding="utf-8"))
+    """thehub.yml as its self-set job applies it: with `var_files:
+    [vars/thehub.yml]` (TheHub #63313 moved CONCOURSE_URL there)."""
+    pipeline = _pipeline()
+    values = yaml.safe_load(
+        (pipeline.parent.parent / "vars" / "thehub.yml").read_text(encoding="utf-8")
+    )
+    return _resolve(yaml.safe_load(pipeline.read_text(encoding="utf-8")), values)
 
 
 def _walk(node, job, found, pred):

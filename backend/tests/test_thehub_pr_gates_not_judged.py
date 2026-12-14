@@ -668,6 +668,9 @@ def test_no_task_in_the_job_gains_a_credential() -> None:
         "((mykronos-url))", "((thehub-ingestion-token))", "((source-deploy-key))",
         "((thehub-branch))", "((thehub-url))", "((hub-deploy-token))", "((registry))",
         "((.:built_sha))", "((mykronos-ref))",
+        # TheHub #63313: not a credential. Concourse's own address, for the
+        # job links in TheHub's reports, committed in vars/thehub.yml.
+        "((concourse-url))",
     }
 
 
