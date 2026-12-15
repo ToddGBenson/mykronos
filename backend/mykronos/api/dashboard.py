@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
+import inspect
 import json
 import logging
 import time
+import weakref
+from collections.abc import Callable, Coroutine
 from datetime import UTC, date, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, ParamSpec, TypeVar, overload
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, Response
@@ -135,6 +139,189 @@ from mykronos.threat_intel import extract_cve
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
+
+#: How many dashboard routes run at once, each on a worker thread (TheHub
+#: #63285). The portfolio page asks for about 38 together; on the event loop
+#: they ran one after another and /healthz waited behind them all. Off it and
+#: unbounded, they would open 38 DuckDBs at once and take every worker of the
+#: default executor, which the scheduled jobs use too. That executor has
+#: min(32, cpus + 4) workers: 18 on the production host today, but only 8 on a
+#: 4-CPU host, where the dashboard could hold every one. A request past the
+#: bound waits on the loop, where waiting is free.
+#:
+#: The slots carry every threaded route, the writes included: a write also
+#: holds the one write slot (`DASHBOARD_WRITE_SLOTS`), so this stays the bound
+#: on the dashboard's threads, reads and writes together.
+#:
+#: Eight slow requests (a non-dry-run `reindex_inventory`, a large
+#: `repo_findings_export`) hold every slot, and the rest of the dashboard then
+#: waits for one with no timeout. /healthz is not a dashboard route and keeps
+#: answering, which is what this bound is for.
+DASHBOARD_READ_SLOTS = 8
+
+#: How many dashboard writes run at once: one (Fable F1 on #1339). On the
+#: loop they ran one after another, and code under them relies on it: two
+#: `update_findings` at once (`reopen_finding`, `set_finding_owner`) give one
+#: of them a DuckDB "Catalog write-write conflict" on the writable catalog,
+#: after the partition may already be rewritten and before the route's audit
+#: row; `claim_finding` reads the holder before it writes ("first write
+#: wins"). The threaded write routes hold it for their whole body; the write
+#: routes still on the loop (`apply_finding_status`, so the status, the
+#: classification-review, the batch-disposition and the cluster routes;
+#: `reown_findings`; `triage_batch`'s worklist actions) hold it around their
+#: synchronous write with `async with _the_write_slot()` (Fable D1). That
+#: restores the order among the findings and worklist writes of the dashboard
+#: and the cluster route. It does not order them against compaction or the
+#: sweeps, which write from their own threads; that was so before #63285 too.
+#:
+#: A write whose thread never ends holds the slot until the process restarts,
+#: and a slow one queues every other dashboard write behind it: a non-dry-run
+#: `reindex_inventory` holds every claim, snooze, status and owner change
+#: until it finishes.
+DASHBOARD_WRITE_SLOTS = 1
+
+_Slots = weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]
+_read_slots: _Slots = weakref.WeakKeyDictionary()
+_write_slots: _Slots = weakref.WeakKeyDictionary()
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _slots_on_this_loop(slots: _Slots, size: int) -> asyncio.Semaphore:
+    """The loop's own semaphore: an asyncio primitive never crosses loops."""
+    loop = asyncio.get_running_loop()
+    semaphore = slots.get(loop)
+    if semaphore is None:
+        semaphore = slots[loop] = asyncio.Semaphore(size)
+    return semaphore
+
+
+async def _in_a_read_slot(work: Callable[_P, _R], *args: _P.args, **kwargs: _P.kwargs) -> _R:
+    """Run synchronous database or lake work on a worker thread, once one of
+    the loop's read slots is free.
+
+    Safe for work that opens and closes its own session (`db.session()`) and
+    reads the lake through `Catalog.query`, which opens its own DuckDB per
+    call: nothing it holds crosses threads, and no ORM object leaves it.
+    `to_thread` copies the context, so the caller's principal goes with it.
+
+    A cancelled request (a client that disconnects behind a
+    `BaseHTTPMiddleware`, as the perimeter gate is, may cancel the handler)
+    frees its slot at once while its thread runs on to the end, as
+    `_in_a_worker` does: after a burst of abandoned requests more than
+    `DASHBOARD_READ_SLOTS` threads can be busy for a while. Writes do not do
+    this; see `_in_the_write_slot`.
+    """
+    async with _slots_on_this_loop(_read_slots, DASHBOARD_READ_SLOTS):
+        return await asyncio.to_thread(work, *args, **kwargs)
+
+
+def _the_write_slot() -> asyncio.Semaphore:
+    """The loop's one write slot, for a write that runs on the loop's thread:
+    `async with _the_write_slot():` around the synchronous write, with no
+    `await` inside, so it can neither be cancelled part-way nor wait on
+    another write while it holds the slot."""
+    return _slots_on_this_loop(_write_slots, DASHBOARD_WRITE_SLOTS)
+
+
+async def _in_the_write_slot(
+    work: Callable[_P, _R], *args: _P.args, **kwargs: _P.kwargs
+) -> _R:
+    """Run a synchronous dashboard write on a worker thread, holding the one
+    write slot and a read slot until the thread has finished.
+
+    The write slot is taken first, so a write waiting its turn does not hold
+    a read slot meanwhile. Unlike a read, a cancelled request keeps both
+    slots until its thread ends: freeing the write slot while the write runs
+    on would let the next write overlap it, which is the thing this slot is
+    for. Cancelled while still waiting, it takes nothing and writes nothing.
+    """
+    writes = _the_write_slot()
+    reads = _slots_on_this_loop(_read_slots, DASHBOARD_READ_SLOTS)
+    await writes.acquire()
+    try:
+        await reads.acquire()
+    except BaseException:
+        writes.release()
+        raise
+
+    def release(thread: asyncio.Future[_R]) -> None:
+        reads.release()
+        writes.release()
+        if thread.cancelled():
+            return
+        failure = thread.exception()  # retrieved, so asyncio does not complain
+        if failure is not None and abandoned:
+            # Its request has gone, so nobody else will see this. The type
+            # only, scrubbed: a database error's text can carry the query.
+            logger.warning(
+                "An abandoned dashboard write %s failed: %s",
+                scrub(getattr(work, "__name__", "?")),
+                scrub(type(failure).__name__),
+            )
+
+    try:
+        thread = asyncio.ensure_future(asyncio.to_thread(work, *args, **kwargs))
+    except BaseException:
+        reads.release()
+        writes.release()
+        raise
+    abandoned = False
+    thread.add_done_callback(release)
+    try:
+        return await asyncio.shield(thread)
+    except asyncio.CancelledError:
+        abandoned = not thread.done()
+        raise
+
+
+def _served_off_the_loop(
+    route: Callable[_P, _R], *, write: bool
+) -> Callable[_P, Coroutine[Any, Any, _R]]:
+    slot = _in_the_write_slot if write else _in_a_read_slot
+
+    async def serve(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        return await slot(route, *args, **kwargs)
+
+    functools.update_wrapper(serve, route)
+    del serve.__dict__["__wrapped__"]
+    serve.__dict__["__signature__"] = inspect.signature(route)
+    return serve
+
+
+@overload
+def off_the_loop(route: Callable[_P, _R]) -> Callable[_P, Coroutine[Any, Any, _R]]: ...
+
+
+@overload
+def off_the_loop(
+    *, write: bool
+) -> Callable[[Callable[_P, _R]], Callable[_P, Coroutine[Any, Any, _R]]]: ...
+
+
+def off_the_loop(
+    route: Callable[_P, _R] | None = None, *, write: bool = False
+) -> (
+    Callable[_P, Coroutine[Any, Any, _R]]
+    | Callable[[Callable[_P, _R]], Callable[_P, Coroutine[Any, Any, _R]]]
+):
+    """Serve a synchronous route body on a worker thread, in a read slot;
+    `@off_the_loop(write=True)` for a route that writes, which also holds the
+    one write slot so the dashboard's writes run one at a time.
+
+    FastAPI sees the route's own signature, name and docstring, so the
+    OpenAPI document does not change. `__wrapped__` is dropped so that it
+    judges the wrapper, a coroutine function, and awaits it on the loop: a
+    plain `def` route would go to its own pool instead, unbounded by the slots.
+    """
+    if route is not None:
+        return _served_off_the_loop(route, write=write)
+
+    def decorate(route: Callable[_P, _R]) -> Callable[_P, Coroutine[Any, Any, _R]]:
+        return _served_off_the_loop(route, write=write)
+
+    return decorate
 
 #: Dispositions a human may set from the dashboard (spec 10 §2.2).
 #:
@@ -1596,6 +1783,16 @@ def _queries(request: Request) -> DashboardQueries:
     return DashboardQueries(request.app.state.catalog)
 
 
+def _an_installation(request: Request) -> int | None:
+    with request.app.state.db.session() as session:
+        row = (
+            session.execute(select(RepoOnboarding).where(RepoOnboarding.status != "removed"))
+            .scalars()
+            .first()
+        )
+        return row.github_installation_id if row else None
+
+
 async def _estate(request: Request, onboarded: set[str]) -> EstateOut:
     """Read the installation's scope and compare it to what is onboarded.
 
@@ -1607,15 +1804,7 @@ async def _estate(request: Request, onboarded: set[str]) -> EstateOut:
     visible: list[str] | None = None
     factory = getattr(request.app.state, "github_factory", None)
     if factory is not None:
-        with request.app.state.db.session() as session:
-            row = (
-                session.execute(
-                    select(RepoOnboarding).where(RepoOnboarding.status != "removed")
-                )
-                .scalars()
-                .first()
-            )
-            installation_id = row.github_installation_id if row else None
+        installation_id = await _in_a_read_slot(_an_installation, request)
         if installation_id is not None:
             try:
                 client = factory.for_installation(installation_id)
@@ -1729,13 +1918,15 @@ async def _portfolio_lanes(
     return out
 
 
-@router.get("/portfolio", response_model=PortfolioOut)
-async def portfolio(
-    request: Request,
-    principal: PrincipalDep,
-    include_removed: Annotated[bool, Query()] = False,
-) -> PortfolioOut:
-    """The landing page (spec 10 §2.1)."""
+def _portfolio_reads(
+    request: Request, include_removed: bool
+) -> tuple[
+    list[Any],
+    PortfolioSummary,
+    dict[str, DeployLagOut | None],
+    list[tuple[str, str, int | None]],
+]:
+    """The portfolio's database and lake reads, on a worker thread."""
     with request.app.state.db.session() as session:
         rows, summary = _queries(request).portfolio(session, include_removed=include_removed)
         onboardings = session.scalars(select(RepoOnboarding)).all()
@@ -1747,7 +1938,19 @@ async def portfolio(
             (o.github_repo_full_name, o.scanned_by, o.github_installation_id)
             for o in onboardings
         ]
+    return rows, summary, lags, ci_targets
 
+
+@router.get("/portfolio", response_model=PortfolioOut)
+async def portfolio(
+    request: Request,
+    principal: PrincipalDep,
+    include_removed: Annotated[bool, Query()] = False,
+) -> PortfolioOut:
+    """The landing page (spec 10 §2.1)."""
+    rows, summary, lags, ci_targets = await _in_a_read_slot(
+        _portfolio_reads, request, include_removed
+    )
     lanes = await _portfolio_lanes(request, ci_targets)
     for row in rows:
         with_lanes(row.capability_states, lanes.get(row.repo_full_name))
@@ -1854,7 +2057,8 @@ class EstateToxicCombinationsOut(BaseModel):
 
 
 @router.get("/toxic-combinations", response_model=EstateToxicCombinationsOut)
-async def toxic_combinations(
+@off_the_loop
+def toxic_combinations(
     request: Request,
     principal: PrincipalDep,
     repo: Annotated[str | None, Query(max_length=255)] = None,
@@ -1895,7 +2099,8 @@ async def toxic_combinations(
 
 
 @router.get("/triage", response_model=TriageQueue)
-async def triage(
+@off_the_loop
+def triage(
     request: Request,
     principal: PrincipalDep,
     severity: Annotated[Severity | None, Query()] = None,
@@ -1972,7 +2177,8 @@ async def triage(
 
 
 @router.get("/trends")
-async def trends(
+@off_the_loop
+def trends(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -2050,7 +2256,8 @@ async def trends(
 
 
 @router.get("/maturity")
-async def maturity(
+@off_the_loop
+def maturity(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -2139,7 +2346,8 @@ def _require_writer(principal: Any, verb: str) -> None:
 
 
 @router.get("/triage/throughput")
-async def triage_throughput(
+@off_the_loop
+def triage_throughput(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -2159,7 +2367,8 @@ async def triage_throughput(
 
 
 @router.post("/triage/{finding_id}/claim", response_model=TriageStateOut)
-async def claim_finding(
+@off_the_loop(write=True)
+def claim_finding(
     request: Request, finding_id: str, body: ClaimRequest, principal: PrincipalDep
 ) -> TriageStateOut:
     """Take a row (spec 27 §3.1).
@@ -2186,7 +2395,8 @@ async def claim_finding(
 
 
 @router.delete("/triage/{finding_id}/claim", response_model=TriageStateOut)
-async def release_finding(
+@off_the_loop(write=True)
+def release_finding(
     request: Request, finding_id: str, principal: PrincipalDep
 ) -> TriageStateOut:
     """Hand a row back. The snooze, if any, is a separate decision and stays."""
@@ -2197,7 +2407,8 @@ async def release_finding(
 
 
 @router.post("/triage/{finding_id}/snooze", response_model=TriageStateOut)
-async def snooze_finding(
+@off_the_loop(write=True)
+def snooze_finding(
     request: Request, finding_id: str, body: SnoozeRequest, principal: PrincipalDep
 ) -> TriageStateOut:
     """Put a row down until a date, deciding nothing about it (spec 27 §3.1).
@@ -2222,7 +2433,8 @@ async def snooze_finding(
 
 
 @router.delete("/triage/{finding_id}/snooze", response_model=TriageStateOut)
-async def wake_finding(
+@off_the_loop(write=True)
+def wake_finding(
     request: Request, finding_id: str, principal: PrincipalDep
 ) -> TriageStateOut:
     """Bring a snoozed row back early. The claim, if any, stays."""
@@ -2324,30 +2536,34 @@ async def triage_batch(
 
     applied: list[str] = []
     refused: dict[str, str] = {}
-    with request.app.state.db.session() as session:
-        for finding_id in body.finding_ids:
-            try:
-                if body.action == "claim":
-                    if not (body.by or "").strip():
-                        raise worklist.WorklistError("`by` is required to claim.")
-                    repo = _finding_repo(request, finding_id)
-                    worklist.claim(session, finding_id, repo, by=str(body.by).strip())
-                elif body.action == "release":
-                    worklist.release(session, finding_id)
-                elif body.action == "snooze":
-                    if body.until is None:
-                        raise worklist.WorklistError("`until` is required to snooze.")
-                    repo = _finding_repo(request, finding_id)
-                    worklist.snooze(
-                        session, finding_id, repo, until=body.until, reason=body.reason
-                    )
-                else:
-                    worklist.wake(session, finding_id)
-                applied.append(finding_id)
-            except worklist.WorklistError as exc:
-                refused[finding_id] = str(exc)
-            except HTTPException as exc:
-                refused[finding_id] = str(exc.detail)
+    # On the loop's thread, so in the write slot: a threaded claim reads the
+    # holder and writes, and the two must not interleave (Fable D1). The
+    # `disposition` action above takes the slot per finding instead.
+    async with _the_write_slot():
+        with request.app.state.db.session() as session:
+            for finding_id in body.finding_ids:
+                try:
+                    if body.action == "claim":
+                        if not (body.by or "").strip():
+                            raise worklist.WorklistError("`by` is required to claim.")
+                        repo = _finding_repo(request, finding_id)
+                        worklist.claim(session, finding_id, repo, by=str(body.by).strip())
+                    elif body.action == "release":
+                        worklist.release(session, finding_id)
+                    elif body.action == "snooze":
+                        if body.until is None:
+                            raise worklist.WorklistError("`until` is required to snooze.")
+                        repo = _finding_repo(request, finding_id)
+                        worklist.snooze(
+                            session, finding_id, repo, until=body.until, reason=body.reason
+                        )
+                    else:
+                        worklist.wake(session, finding_id)
+                    applied.append(finding_id)
+                except worklist.WorklistError as exc:
+                    refused[finding_id] = str(exc)
+                except HTTPException as exc:
+                    refused[finding_id] = str(exc.detail)
 
     logger.info(
         "Batch %s over %d finding(s) by %s: %d applied, %d refused",
@@ -2361,7 +2577,8 @@ async def triage_batch(
 
 
 @router.get("/repos/{repo_id}/insider-risk", response_model=InsiderRiskPage)
-async def repo_insider_risk(
+@off_the_loop
+def repo_insider_risk(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -2617,7 +2834,8 @@ class CiPage(BaseModel):
 
 
 @router.get("/vulnerability-management")
-async def vulnerability_management(
+@off_the_loop
+def vulnerability_management(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -2867,7 +3085,8 @@ async def repo_ci(request: Request, repo_id: str, principal: PrincipalDep) -> Ci
 
 
 @router.get("/repos/{repo_id}/sscs", response_model=SscsPage)
-async def repo_sscs(
+@off_the_loop
+def repo_sscs(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -2884,7 +3103,8 @@ async def repo_sscs(
 
 
 @router.get("/repos/{repo_id}/sscs/sbom")
-async def repo_sbom(
+@off_the_loop
+def repo_sbom(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -2995,7 +3215,8 @@ class RegressionLinkResult(BaseModel):
 @router.post(
     "/findings/{finding_id}/regression-test", response_model=RegressionLinkResult
 )
-async def link_regression_test(
+@off_the_loop(write=True)
+def link_regression_test(
     request: Request,
     finding_id: str,
     body: RegressionLinkRequest,
@@ -3046,7 +3267,8 @@ async def link_regression_test(
 
 
 @router.get("/repos/{repo_id}/regression-coverage")
-async def regression_coverage(
+@off_the_loop
+def regression_coverage(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> dict[str, Any]:
     """Which fixed vulnerabilities would we notice coming back? (spec 31 §3)
@@ -3463,7 +3685,8 @@ def _source_paths(request: Request, repo_full_name: str) -> list[str]:
 
 
 @router.get("/incident", response_model=IncidentOut)
-async def incident_lookup(
+@off_the_loop
+def incident_lookup(
     request: Request,
     principal: PrincipalDep,
     q: Annotated[str, Query(min_length=1, max_length=300)],
@@ -3505,7 +3728,8 @@ class JumpSearchOut(BaseModel):
 
 
 @router.get("/search", response_model=JumpSearchOut)
-async def jump_search_route(
+@off_the_loop
+def jump_search_route(
     request: Request,
     principal: PrincipalDep,
     q: Annotated[str, Query(max_length=jump_search.MAX_QUERY)],
@@ -4023,7 +4247,8 @@ class SupplyChainPackagesOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/sscs/packages", response_model=SupplyChainPackagesOut)
-async def repo_vulnerable_packages(
+@off_the_loop
+def repo_vulnerable_packages(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> SupplyChainPackagesOut:
     """Which packages are vulnerable, and which you can act on (B-027).
@@ -4078,7 +4303,8 @@ async def repo_vulnerable_packages(
 
 
 @router.get("/repos/{repo_id}/threat-model", response_model=ThreatModelOut)
-async def repo_threat_model(
+@off_the_loop
+def repo_threat_model(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> ThreatModelOut:
     """A STRIDE-categorized attack-surface inventory for one repo (spec 18 §6).
@@ -4301,7 +4527,8 @@ class RepoGuidanceOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/guidance", response_model=RepoGuidanceOut)
-async def repo_guidance(
+@off_the_loop
+def repo_guidance(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> RepoGuidanceOut:
     """The scanners' own remediation for this repository (B-030).
@@ -4350,7 +4577,8 @@ async def repo_guidance(
 
 
 @router.get("/repos/{repo_id}/surfaces", response_model=SurfacesOut)
-async def repo_surfaces(
+@off_the_loop
+def repo_surfaces(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> SurfacesOut:
     """Assets, entry points and trust boundaries (B-029).
@@ -4383,7 +4611,8 @@ async def repo_surfaces(
 
 
 @router.post("/repos/{repo_id}/surfaces", response_model=SurfaceOut)
-async def declare_surface(
+@off_the_loop(write=True)
+def declare_surface(
     request: Request, repo_id: str, body: SurfaceRequest, principal: PrincipalDep
 ) -> SurfaceOut:
     """Declare one asset, entry point or trust boundary.
@@ -4435,7 +4664,8 @@ async def declare_surface(
 
 
 @router.delete("/repos/{repo_id}/surfaces/{surface_id}", status_code=204)
-async def remove_surface(
+@off_the_loop(write=True)
+def remove_surface(
     request: Request, repo_id: str, surface_id: str, principal: PrincipalDep
 ) -> None:
     """Withdraw a declaration that turned out to be wrong.
@@ -4502,7 +4732,8 @@ class ControlsOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/controls", response_model=ControlsOut)
-async def repo_controls(
+@off_the_loop
+def repo_controls(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> ControlsOut:
     """The controls register as a list (TheHub #60825).
@@ -4520,7 +4751,8 @@ async def repo_controls(
 
 
 @router.post("/repos/{repo_id}/controls", response_model=ControlOut)
-async def declare_control(
+@off_the_loop(write=True)
+def declare_control(
     request: Request, repo_id: str, body: ControlRequest, principal: PrincipalDep
 ) -> ControlOut:
     """Declare a mitigation (spec 28 §3).
@@ -4572,7 +4804,8 @@ async def declare_control(
 
 
 @router.post("/repos/{repo_id}/controls/{control_id}/confirm", response_model=ControlOut)
-async def confirm_control(
+@off_the_loop(write=True)
+def confirm_control(
     request: Request, repo_id: str, control_id: str, principal: PrincipalDep
 ) -> ControlOut:
     """Somebody re-read it and it is still true.
@@ -4612,7 +4845,8 @@ async def confirm_control(
 
 
 @router.delete("/repos/{repo_id}/controls/{control_id}", status_code=204)
-async def withdraw_control(
+@off_the_loop(write=True)
+def withdraw_control(
     request: Request, repo_id: str, control_id: str, principal: PrincipalDep
 ) -> None:
     """Remove a control that is no longer true.
@@ -4911,7 +5145,8 @@ async def propose_threat_model(
 
 
 @router.get("/repos/{repo_id}/findings", response_model=FindingsPage)
-async def repo_findings(
+@off_the_loop
+def repo_findings(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -4982,7 +5217,8 @@ async def repo_findings(
         }
     },
 )
-async def repo_findings_export(
+@off_the_loop
+def repo_findings_export(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -5080,7 +5316,8 @@ async def repo_findings_export(
 
 
 @router.get("/repos/{repo_id}/open-findings", response_model=OpenFindingsPage)
-async def repo_open_findings(
+@off_the_loop
+def repo_open_findings(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -5378,7 +5615,8 @@ def _scanned_by(request: Request) -> dict[str, str]:
 
 
 @router.get("/repos/{repo_id}/scan-health")
-async def scan_health(request: Request, repo_id: str, principal: PrincipalDep) -> dict[str, Any]:
+@off_the_loop
+def scan_health(request: Request, repo_id: str, principal: PrincipalDep) -> dict[str, Any]:
     """Per-capability run history and freshness (spec 10 §2.2).
 
     Auditable from the lake alone, which is the point of writing a ScanRun for
@@ -5415,7 +5653,8 @@ async def scan_health(request: Request, repo_id: str, principal: PrincipalDep) -
 
 
 @router.get("/repos/{repo_id}/scan-runs/trend")
-async def scan_run_trend(
+@off_the_loop
+def scan_run_trend(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -5446,7 +5685,8 @@ def _scan_run_report(request: Request) -> ScanRunReport:
 
 
 @router.get("/repos/{repo_id}/scan-runs")
-async def repo_scan_runs(
+@off_the_loop
+def repo_scan_runs(
     request: Request,
     repo_id: str,
     principal: PrincipalDep,
@@ -5496,7 +5736,8 @@ async def repo_scan_runs(
 
 
 @router.get("/scan-runs/{scan_run_id}")
-async def scan_run_detail(
+@off_the_loop
+def scan_run_detail(
     request: Request, scan_run_id: str, principal: PrincipalDep
 ) -> dict[str, Any]:
     """One scan run: what ran, what it found, and what it changed (TheHub #60761).
@@ -5538,7 +5779,8 @@ async def scan_run_detail(
 
 
 @router.get("/scan-runs/{scan_run_id}/raw/{filename}")
-async def scan_run_raw_file(
+@off_the_loop
+def scan_run_raw_file(
     request: Request, scan_run_id: str, filename: str, principal: PrincipalDep
 ) -> FileResponse:
     """One raw tool output archived for a scan run, byte for byte (TheHub #60761).
@@ -5973,7 +6215,8 @@ REOPENABLE = (FindingStatus.FALSE_POSITIVE.value, FindingStatus.SUPPRESSED.value
 
 
 @router.post("/findings/{finding_id}/reopen", response_model=ReopenOut)
-async def reopen_finding(
+@off_the_loop(write=True)
+def reopen_finding(
     request: Request, finding_id: str, body: ReopenIn, principal: PrincipalDep
 ) -> ReopenOut:
     """Put a dispositioned finding back to `open` (#713 follow-up).
@@ -6070,7 +6313,26 @@ async def apply_finding_status(
     `audit_extra` lands in the per-finding audit entry beside the status and
     the reason, so a disposition made for a cluster says which cluster, on
     every member's own history.
+
+    Still on the loop's thread (moving it off is TheHub #63367), so it holds
+    the write slot from its read of the finding to its audit row: a threaded
+    `reopen_finding` or `set_finding_owner` cannot write in between (Fable D1
+    on #1339). The decision itself does not await.
     """
+    async with _the_write_slot():
+        return _apply_finding_status(
+            request, finding_id, body, principal, audit_extra=audit_extra
+        )
+
+
+def _apply_finding_status(
+    request: Request,
+    finding_id: str,
+    body: StatusChange,
+    principal: Any,
+    *,
+    audit_extra: dict[str, Any] | None,
+) -> StatusChangeResult:
     if not principal.may_write:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -6257,7 +6519,8 @@ async def apply_finding_status(
 
 
 @router.patch("/findings/{finding_id}/owner", response_model=OwnerChangeResult)
-async def set_finding_owner(
+@off_the_loop(write=True)
+def set_finding_owner(
     request: Request, finding_id: str, body: OwnerChange, principal: PrincipalDep
 ) -> OwnerChangeResult:
     """Reassign a finding (spec 24 §1.2).
@@ -6345,7 +6608,8 @@ class ThreatIntelEntryOut(BaseModel):
 
 
 @router.get("/threat-intel", response_model=list[ThreatIntelEntryOut])
-async def threat_intel(request: Request, principal: PrincipalDep) -> list[dict[str, Any]]:
+@off_the_loop
+def threat_intel(request: Request, principal: PrincipalDep) -> list[dict[str, Any]]:
     """Every CVE currently matched to an open finding somewhere in the
     portfolio, KEV first then EPSS descending (spec 17 §4.4).
 
@@ -6463,13 +6727,16 @@ async def reown_findings(
         for change in changes:
             key = (change["owner"], change["owner_source"])
             grouped.setdefault(key, []).append(change["finding_id"])
-        for (owner, source), finding_ids in grouped.items():
-            update_findings(
-                catalog,
-                locate_findings(catalog, finding_ids),
-                "owner = ?, owner_source = ?",
-                [owner, source],
-            )
+        # On the loop's thread, so in the write slot: a threaded owner change
+        # or reopen must not write the lake at the same moment (Fable D1).
+        async with _the_write_slot():
+            for (owner, source), finding_ids in grouped.items():
+                update_findings(
+                    catalog,
+                    locate_findings(catalog, finding_ids),
+                    "owner = ?, owner_source = ?",
+                    [owner, source],
+                )
 
     return ReownOut(
         scanned=report.scanned,
@@ -7094,7 +7361,8 @@ class ReindexOut(BaseModel):
 
 
 @router.post("/inventory/reindex", response_model=ReindexOut)
-async def reindex_inventory(
+@off_the_loop(write=True)
+def reindex_inventory(
     request: Request,
     principal: PrincipalDep,
     repo_id: Annotated[str | None, Query()] = None,
@@ -7208,7 +7476,8 @@ class LibrariesOut(BaseModel):
 
 
 @router.get("/libraries", response_model=LibrariesOut)
-async def estate_libraries(
+@off_the_loop
+def estate_libraries(
     request: Request,
     principal: PrincipalDep,
     ecosystem: Annotated[str | None, Query(max_length=40)] = None,
@@ -7282,7 +7551,8 @@ class ProfileProposalOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/risk-profile/proposal", response_model=ProfileProposalOut)
-async def risk_profile_proposal(
+@off_the_loop
+def risk_profile_proposal(
     request: Request, repo_id: str, principal: PrincipalDep
 ) -> ProfileProposalOut:
     """Propose a risk profile from evidence, for a person to confirm.
@@ -7748,7 +8018,8 @@ class TestEstateOut(BaseModel):
 
 
 @router.get("/repos/{repo_id}/tests", response_model=TestEstateOut)
-async def repo_tests(request: Request, repo_id: str, principal: PrincipalDep) -> TestEstateOut:
+@off_the_loop
+def repo_tests(request: Request, repo_id: str, principal: PrincipalDep) -> TestEstateOut:
     """What testing exists here, and what kinds of it do not.
 
     The Harness tab answers "did the suite pass". This answers the question
@@ -8314,7 +8585,8 @@ class DeploymentsOut(BaseModel):
 
 
 @router.get("/deployments", response_model=DeploymentsOut)
-async def deployments_page(request: Request, principal: PrincipalDep) -> DeploymentsOut:
+@off_the_loop
+def deployments_page(request: Request, principal: PrincipalDep) -> DeploymentsOut:
     """What each repository is actually running.
 
     Reads the revision recorded by the `deployment-probe` job rather than

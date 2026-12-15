@@ -7,6 +7,7 @@ endpoint writes an audit entry in the same transaction as the change
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from datetime import datetime
@@ -1166,12 +1167,17 @@ async def scan_now(
                 ),
             )
         pipeline = pipeline_name_for(repo_full_name)
-        for capability in scanning:
-            candidates = jobs_for_capability(pipeline, capability)
-            if any(
+
+        def trigger(candidates: list[str]) -> bool:
+            return any(
                 client.trigger_job(pipeline, job, token=settings.concourse_api_token)
                 for job in candidates
-            ):
+            )
+
+        for capability in scanning:
+            # The client is synchronous: off the loop, or /healthz waits on
+            # Concourse (TheHub #63285).
+            if await asyncio.to_thread(trigger, jobs_for_capability(pipeline, capability)):
                 dispatched.append(capability)
             else:
                 failed.append(capability)
