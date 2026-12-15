@@ -860,8 +860,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             # flags on the managed Libraries view (TheHub #60897).
             from mykronos import libraries
 
-            result = await libraries.refresh_facts(
-                app.state.db, app.state.catalog, fetch=app.state.library_fetch
+            # In a worker: `refresh_facts` reads the lake, then opens a
+            # session per library (about 200) between its registry awaits, and
+            # held the loop at startup until the healthcheck gave up (TheHub
+            # #63373). `fetch` opens a fresh HTTP client per call, and every
+            # session is opened and closed inside the job.
+            result = await _in_a_worker(
+                lambda: libraries.refresh_facts(
+                    app.state.db, app.state.catalog, fetch=app.state.library_fetch
+                )
             )
             logger.info("Library facts: %s", result)
 

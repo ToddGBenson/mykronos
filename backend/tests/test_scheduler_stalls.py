@@ -482,6 +482,9 @@ def _block_in(job: str, gate: Gate, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(main, "OracleService", lambda *a, **k: SlowOracle(gate, *a, **k))
     elif job == "library-checks":
         monkeypatch.setattr(libraries, "entries", _slow(gate, libraries.entries))
+    elif job == "library-facts":
+        # `refresh_facts` reads every fact row before its first await.
+        monkeypatch.setattr(libraries, "all_facts", _slow(gate, libraries.all_facts))
     elif job == jobs.DEPENDABOT_AUTOPILOT_JOB:
         monkeypatch.setattr(
             jobs, "_requests_by_pull_request", _slow(gate, jobs._requests_by_pull_request)
@@ -519,6 +522,7 @@ def _block_in_the_lake(
         "pull-request-stamps",
         "portfolio",
         "library-checks",
+        "library-facts",
         jobs.DEPENDABOT_AUTOPILOT_JOB,
         "stale-drafts",
         "fix-verification",
