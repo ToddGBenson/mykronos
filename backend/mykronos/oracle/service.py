@@ -14,6 +14,7 @@ HTTP hop.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextlib import suppress
@@ -318,7 +319,11 @@ class OracleService:
                 scrub(commit_sha or "-"),
                 pr_number,
             )
-        decision = self.engine.evaluate(
+        # The engine's lake and database reads, on a worker thread rather
+        # than the caller's loop (TheHub #63360): the watchdog caught
+        # `_blast_radius` holding the loop for the HTTP gate.
+        decision = await asyncio.to_thread(
+            self.engine.evaluate,
             repo_full_name,
             decision_type=decision_type,
             commit_sha=commit_sha,
@@ -334,8 +339,8 @@ class OracleService:
             # pure and tested on its own, and a check run that fails to publish
             # should not be a query the catalog ran for nothing.
             try:
-                introduced = _dashboard_queries(self.catalog).introduced_rows(
-                    repo_full_name, commit_sha
+                introduced = await asyncio.to_thread(
+                    _dashboard_queries(self.catalog).introduced_rows, repo_full_name, commit_sha
                 )
             except Exception:  # noqa: BLE001 - the score is still worth posting
                 # `scrub`, because both values reach here from a request and a
@@ -385,7 +390,7 @@ class OracleService:
 
         # Written last, so the persisted row carries the check run id when
         # there is one.
-        self.buffer.append("risk_decisions", [row])
+        await asyncio.to_thread(self.buffer.append, "risk_decisions", [row])
         return published
 
     def record_gate_outcome(

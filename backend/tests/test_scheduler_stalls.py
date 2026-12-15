@@ -226,12 +226,16 @@ async def _healthz(app: Any) -> int:
 
 
 def _ask_from_outside(
-    loop: asyncio.AbstractEventLoop, app: Any, gate: Gate, seen: dict[str, Any]
+    loop: asyncio.AbstractEventLoop,
+    app: Any,
+    gate: Gate,
+    seen: dict[str, Any],
+    enter_within: float = 5.0,
 ) -> None:
     """Once the fake is blocked, ask the loop for /healthz and wait at most
     `ANSWER_WITHIN` for the answer; then let the fake go, either way."""
     try:
-        if not gate.entered.wait(timeout=5.0):
+        if not gate.entered.wait(timeout=enter_within):
             return
         started = time.monotonic()
         future = asyncio.run_coroutine_threadsafe(_healthz(app), loop)
@@ -245,16 +249,19 @@ def _ask_from_outside(
         gate.release.set()
 
 
-async def _loop_answers_while_blocked(app: Any, gate: Gate, job: Awaitable[Any]) -> None:
+async def _loop_answers_while_blocked(
+    app: Any, gate: Gate, job: Awaitable[Any], *, finish_within: float = 10
+) -> None:
     assert await _healthz(app) == 200  # warm: the first request builds the stack
     loop = asyncio.get_running_loop()
     loop_thread = threading.get_ident()
     seen: dict[str, Any] = {}
     watcher = threading.Thread(
-        target=_ask_from_outside, args=(loop, app, gate, seen), daemon=True
+        target=_ask_from_outside, args=(loop, app, gate, seen, max(5.0, finish_within - 5)),
+        daemon=True,
     )
     watcher.start()
-    await asyncio.wait_for(job, timeout=10)
+    await asyncio.wait_for(job, timeout=finish_within)
     await asyncio.to_thread(watcher.join, 5)
     if "future" in seen:
         await asyncio.wrap_future(seen["future"])  # the late answer, on a red run
