@@ -2109,6 +2109,25 @@ RECORDED_INTERVAL_SECONDS: dict[str, int] = {
     SIGNAL_FILING_JOB: 86_400,
 }
 
+#: Registry facts for the libraries in use (`libraries.refresh_facts`,
+#: TheHub #60897). Daily.
+LIBRARY_FACTS_JOB = "library-facts"
+
+#: How soon `main._every` runs a job again after a failed run: one pause per
+#: failure in a row, and after the last, the job's own interval until a run
+#: succeeds. Opt-in by name; every other job retries on its interval, as it
+#: always has.
+#:
+#: For a daily job one transient failure costs a day. On 2026-12-15
+#: library-facts met "database is locked" two minutes after a start (another
+#: writer held SQLite's lock past the 30 s busy timeout) and slept 86 400 s,
+#: so the EOL, abandoned and license-change flags read day-old facts (TheHub
+#: #63373). Three retries within 22 minutes outlast a boot burst; the bound
+#: keeps a job that goes on failing from running every few minutes for ever.
+RETRY_AFTER_FAILURE_SECONDS: dict[str, tuple[int, ...]] = {
+    LIBRARY_FACTS_JOB: (120, 300, 900),
+}
+
 
 # -- The Dependabot autopilot (TheHub #61615) -----------------------------------
 #

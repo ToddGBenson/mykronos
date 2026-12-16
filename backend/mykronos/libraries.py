@@ -46,6 +46,7 @@ from typing import Any
 from urllib.parse import quote
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from mykronos.approvals.engine import (
@@ -923,7 +924,13 @@ async def read_facts(ecosystem: str, name: str, *, fetch: Fetch) -> dict[str, An
 async def refresh_facts(
     db: Any, catalog: Catalog, *, fetch: Fetch, limit: int = 200
 ) -> dict[str, int]:
-    """Read registry facts for in-use libraries, oldest read first."""
+    """Read registry facts for in-use libraries, oldest read first.
+
+    Each library is written by `_store_facts` once the registry has answered,
+    in a transaction of its own, so no lock is held across a fetch. A run
+    that fails part way keeps what it wrote, and the next one (the scheduler
+    retries a failed run within minutes) starts from the libraries read
+    longest ago."""
     libraries = in_use(catalog)
     with db.session() as session:
         read_at = {key: f.fetched_at for key, f in all_facts(session).items()}
@@ -931,28 +938,57 @@ async def refresh_facts(
     read = failed = 0
     for library in libraries[:limit]:
         facts = await read_facts(library.ecosystem, library.package_name, fetch=fetch)
-        with db.session() as session:
-            row = session.execute(
-                select(LibraryFacts).where(
-                    LibraryFacts.ecosystem == library.ecosystem,
-                    LibraryFacts.package_name == library.package_name,
-                )
-            ).scalar_one_or_none()
-            if row is None:
-                row = LibraryFacts(ecosystem=library.ecosystem, package_name=library.package_name)
-                session.add(row)
-            row.error = str(facts.get("error") or "")
-            if not row.error:
-                row.latest_version = str(facts.get("latest_version") or "")
-                row.latest_published_at = facts.get("latest_published_at")
-                row.latest_licenses = list(facts.get("latest_licenses") or [])
-            row.deprecated_versions = list(facts.get("deprecated_versions") or [])
-            row.fetched_at = utcnow()
+        _store_facts(db, library.ecosystem, library.package_name, facts)
         if facts.get("error"):
             failed += 1
         else:
             read += 1
     return {"read": read, "failed": failed, "libraries": len(libraries)}
+
+
+def _store_facts(db: Any, ecosystem: str, package_name: str, facts: dict[str, Any]) -> None:
+    """Write one library's facts: one row, in one short transaction.
+
+    SQLite has one writer at a time, and a writer kept waiting gives up after
+    `busy_timeout` (30 s) with "database is locked". So this holds the write
+    lock for one INSERT or UPDATE and its commit: the registry was read
+    before, and the row is looked up before the write begins. A writer
+    beside a refresh, such as the governance sweep on the loop, waits at
+    most for that one row (TheHub #63373).
+
+    Idempotent against another refresh of the same library. The refresh
+    route and the scheduled job can run at once; both find no row, both
+    insert, and the second meets `uq_library_facts`. That one then writes
+    over the row the first made, rather than failing the whole run.
+    """
+    for attempt in (1, 2):
+        try:
+            with db.session() as session:
+                row = session.execute(
+                    select(LibraryFacts).where(
+                        LibraryFacts.ecosystem == ecosystem,
+                        LibraryFacts.package_name == package_name,
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    row = LibraryFacts(ecosystem=ecosystem, package_name=package_name)
+                    session.add(row)
+                row.error = str(facts.get("error") or "")
+                if not row.error:
+                    row.latest_version = str(facts.get("latest_version") or "")
+                    row.latest_published_at = facts.get("latest_published_at")
+                    row.latest_licenses = list(facts.get("latest_licenses") or [])
+                row.deprecated_versions = list(facts.get("deprecated_versions") or [])
+                row.fetched_at = utcnow()
+            return
+        except IntegrityError:
+            if attempt == 2:
+                raise
+            logger.info(
+                "Library facts for %s:%s were inserted by another refresh; updating that row",
+                ecosystem,
+                package_name,
+            )
 
 
 def known_names(catalog: Catalog, ecosystem: str) -> set[str]:

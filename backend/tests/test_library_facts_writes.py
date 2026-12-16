@@ -239,7 +239,7 @@ async def _sleeps_after_each_run(
     async def run() -> None:
         outcome = next(runs)
         if outcome is not None:
-            raise outcome
+            raise outcome.with_traceback(None)  # one instance, raised afresh
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
     with pytest.raises(asyncio.CancelledError):

@@ -110,8 +110,10 @@ from mykronos.jobs import (
     CREDENTIAL_EXPIRY_INCIDENTS_JOB,
     DEPENDABOT_AUTOPILOT_JOB,
     DORMANT_LANES_JOB,
+    LIBRARY_FACTS_JOB,
     RECORDED_INTERVAL_SECONDS,
     RED_MAIN_JOB,
+    RETRY_AFTER_FAILURE_SECONDS,
     SIGNAL_FILING_JOB,
     AcceptanceSweepResult,
     JobNotDue,
@@ -260,7 +262,8 @@ async def _every(
     A scheduled job that dies on its first bad day and never runs again is a
     worse failure than the one that killed it — silent, and usually noticed
     weeks later. Everything except cancellation is logged and retried on the
-    next tick.
+    next tick. A job named in `RETRY_AFTER_FAILURE_SECONDS` is retried sooner
+    after a failure, a bounded number of times (TheHub #63373).
 
     **Retrying is right, and it is also what makes the failure invisible.** A
     job that has thrown on every run for a fortnight looks, from outside,
@@ -293,12 +296,17 @@ async def _every(
     # What `job_runs` is told the cadence is. Usually the tick; a job that
     # ticks often and acts daily records the day (TheHub #60864).
     recorded = RECORDED_INTERVAL_SECONDS.get(name, interval)
+    # The pause after each failure in a row; empty for most jobs, which wait
+    # their interval whatever happened.
+    retries = RETRY_AFTER_FAILURE_SECONDS.get(name, ())
+    failures_in_a_row = 0
     while True:
         # Written before the job's first await (TheHub #63280): if the job
         # then blocks the loop, this line is already in the log naming it.
         _job_log.info("Scheduled job %r started", name)
         started = time.monotonic()
         outcome = "failed"
+        pause = interval
         try:
             await run()
         except asyncio.CancelledError:
@@ -315,11 +323,15 @@ async def _every(
             if db is not None:
                 _record_run(db, name, recorded, None, skipped=reason)
         except Exception as exc:
-            logger.exception("Scheduled job %r failed; will retry in %ss", name, interval)
+            if failures_in_a_row < len(retries):
+                pause = min(retries[failures_in_a_row], interval)
+            failures_in_a_row += 1
+            logger.exception("Scheduled job %r failed; will retry in %ss", name, pause)
             if db is not None:
                 _record_run(db, name, recorded, scrub(str(exc)) or exc.__class__.__name__)
         else:
             outcome = "ok"
+            failures_in_a_row = 0
             if db is not None:
                 _record_run(db, name, recorded, None)
         finally:
@@ -329,7 +341,7 @@ async def _every(
                 outcome,
                 time.monotonic() - started,
             )
-        await asyncio.sleep(interval)
+        await asyncio.sleep(pause)
 
 
 _T = TypeVar("_T")
@@ -1255,7 +1267,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 if isinstance(app.state.github_factory, FakeGitHubClientFactory)
                 else [
                     ("library-checks", 300, _library_checks),
-                    ("library-facts", 86_400, _library_facts),
+                    (LIBRARY_FACTS_JOB, 86_400, _library_facts),
                 ]
             ),
             ("exposure", settings.exposure_probe_interval_seconds, _exposure),
