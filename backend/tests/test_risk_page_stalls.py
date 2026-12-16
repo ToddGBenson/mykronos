@@ -161,7 +161,7 @@ class Sources:
         key = (module, name)
         if key not in self._memo:
             self._memo[key] = []  # a recursive call adds nothing new
-            self._memo[key] = _Walk(self, module, self.functions[key]).run()
+            self._memo[key] = _Walk(self, module, self.functions[key]).follow()
         return self._memo[key]
 
     def routes(self, module: str) -> list[_Function]:
@@ -226,7 +226,7 @@ class _Walk:
                 names |= {t.id for t in node.targets if isinstance(t, ast.Name)}
         return names
 
-    def run(self) -> list[Touch]:
+    def follow(self) -> list[Touch]:
         for statement in self.function.body:
             self._visit(statement, awaited=False)
         return self.found
@@ -252,7 +252,7 @@ class _Walk:
         name = func.id if isinstance(func, ast.Name) else None
         if name is not None and name in self.nested:
             inner = _Walk(self.sources, self.module, self.nested[name], f"{self.label}.{name}")
-            self.found += inner.run()
+            self.found += inner.follow()
             return
         target = self.sources.resolve(self.module, name) if name is not None else None
         if target is not None:
