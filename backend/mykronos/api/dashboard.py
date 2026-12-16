@@ -5578,8 +5578,12 @@ async def _repo_read_coverage(
 
     The per-repository form of what the briefing's unread-code section reads
     for the estate, from the same cache, so the two cannot disagree.
+
+    The database and lake read runs on a worker in a read slot (TheHub
+    #63285): the Risk page asks `/api/oracle/decisions/{repo_id}`, which reads
+    this, once per repository at once. GitHub's read is awaited holding no slot.
     """
-    tools = _sast_tools(request, [name])[name]
+    tools = (await _in_a_read_slot(_sast_tools, request, [name]))[name]
     languages = await _cached_languages(request, name, installation_id)
     return read_coverage.measure(name, languages, tools)
 

@@ -29,6 +29,7 @@ from sqlalchemy import select
 
 from mykronos import read_coverage, risk_gate_notice
 from mykronos.adminauth import HumanDep, PrincipalDep
+from mykronos.api.dashboard import _in_a_read_slot, _repo_read_coverage, _resolve_repo
 from mykronos.api.ingest import TokenDep
 from mykronos.api.refusals import CapabilityRefusedError
 from mykronos.change_verdict import ChangeVerdict, Posture, change_of, posture_of
@@ -441,7 +442,8 @@ async def policy_history(request: Request, principal: PrincipalDep) -> dict[str,
     """
     return {
         "current_version": request.app.state.oracle_policy.version,
-        "versions": _service(request).policy_history(),
+        # A lake read, so in a read slot on a worker (TheHub #63285).
+        "versions": await _in_a_read_slot(_service(request).policy_history),
         "note": (
             "Derived from the decisions themselves — every row records the "
             "policy version that produced it — not from the policy file's "
@@ -471,13 +473,10 @@ async def shadow_mode(
     shadowed by the parameterised one.
     """
     since = utcnow() - timedelta(days=days)
-    # Imported at call time: `api.dashboard` imports Oracle's models, so a
-    # module-level import here would close the loop.
-    from mykronos.api.dashboard import _resolve_repo
-
-    repo_full_name = _resolve_repo(request, repo_id) if repo_id else None
-    report = _service(request).shadow_mode_report(
-        since=since, repo_full_name=repo_full_name
+    # The onboarding and lake reads run in read slots on workers (TheHub #63285).
+    repo_full_name = await _in_a_read_slot(_resolve_repo, request, repo_id) if repo_id else None
+    report = await _in_a_read_slot(
+        _service(request).shadow_mode_report, since=since, repo_full_name=repo_full_name
     )
     return {
         "window_days": days,
@@ -509,11 +508,13 @@ async def environmental_shadow(
     is.
     """
     since = utcnow() - timedelta(days=days)
-    from mykronos.api.dashboard import _resolve_repo
-
-    repo_full_name = _resolve_repo(request, repo_id) if repo_id else None
-    report = _service(request).environmental_shadow_report(
-        since=since, repo_full_name=repo_full_name, limit=limit
+    # The onboarding and lake reads run in read slots on workers (TheHub #63285).
+    repo_full_name = await _in_a_read_slot(_resolve_repo, request, repo_id) if repo_id else None
+    report = await _in_a_read_slot(
+        _service(request).environmental_shadow_report,
+        since=since,
+        repo_full_name=repo_full_name,
+        limit=limit,
     )
     return {
         "window_days": days,
@@ -538,7 +539,8 @@ async def term_analytics(
     Ordered before `/decisions/{repo_id}` for the same reason `/shadow-mode`
     is — a literal path must not be shadowed by the parameterised one.
     """
-    return _service(request).term_analytics(days=days)
+    # A lake read, so in a read slot on a worker (TheHub #63285).
+    return await _in_a_read_slot(_service(request).term_analytics, days=days)
 
 
 class CommitDecisionOut(BaseModel):
@@ -790,7 +792,11 @@ async def deploy_gate_check(
     flight, the policy) are not in the key; the 15-second lifetime bounds
     how stale they can be.
     """
-    key = _deploy_gate_key(request, repo, commit, deployed)
+    # The key globs the lake's files and reads the ratchet rows: on a worker
+    # (TheHub #63285), as `_deploy_gate`'s evaluation is, and like it not in
+    # the dashboard's read slots, so a deploy's check never queues behind a
+    # page load.
+    key = await asyncio.to_thread(_deploy_gate_key, request, repo, commit, deployed)
     cache: dict[Any, tuple[float, DeployGateOut]] = _deploy_gate_cache(request)
     hit = cache.get(key) if key is not None else None
     if hit is not None and hit[0] > time.monotonic():
@@ -936,7 +942,14 @@ async def decision_for_commit(
     Ordered before `/decisions/{repo_id}` because a literal path must not be
     shadowed by the parameterised one.
     """
-    return commit_decision(_service(request), request.app.state.catalog, commit_sha)
+    # A worker in a read slot (TheHub #63285): `commit_decision` is several
+    # lake queries, and the Risk page asks for one per repository at once.
+    # On the loop, each held /healthz for as long as its queries took. Not
+    # `@off_the_loop`: FastAPI would read this module's annotations in
+    # api/dashboard's globals, the wrapper's.
+    return await _in_a_read_slot(
+        commit_decision, _service(request), request.app.state.catalog, commit_sha
+    )
 
 
 def commit_decision(service: OracleService, catalog: Any, commit_sha: str) -> CommitDecisionOut:
@@ -1011,26 +1024,12 @@ async def decisions_for_repo(
     unknown" when it could not be measured, null otherwise. It is computed
     when the history is read and never changes a recorded verdict.
     """
-    from mykronos.api.dashboard import _repo_read_coverage
-
-    with request.app.state.db.session() as session:
-        onboarding = session.get(RepoOnboarding, repo_id)
-        found = (
-            None
-            if onboarding is None
-            else (str(onboarding.github_repo_full_name), onboarding.github_installation_id)
-        )
-    if found is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No repo {repo_id!r}. This takes the onboarding id.",
-        )
-    repo_full_name, installation_id = found
-
-    decisions = _service(request).recent_decisions(
-        repo_full_name,
-        decision_type=decision_type,
-        limit=limit,
+    # The onboarding and history reads run on a worker in a read slot, and so
+    # does read coverage's lake read; its GitHub read is awaited here, holding
+    # no slot (TheHub #63285). The Risk page asks this once per repository at
+    # once; on the loop each held /healthz for as long as its queries took.
+    repo_full_name, installation_id, decisions = await _in_a_read_slot(
+        _decision_history, request, repo_id, decision_type, limit
     )
 
     threshold = float(request.app.state.settings.oracle_read_coverage_threshold)
@@ -1054,6 +1053,33 @@ async def decisions_for_repo(
         "read_coverage": {**coverage_out, "threshold": threshold},
         "confidence_note": read_coverage.confidence_note(measured, newest, threshold),
     }
+
+
+def _decision_history(
+    request: Request, repo_id: str, decision_type: str | None, limit: int
+) -> tuple[str, int | None, list[dict[str, Any]]]:
+    """`decisions_for_repo`'s reads: the repository, or 404, and its history.
+    Its own session, opened and closed here; what leaves is plain values."""
+    with request.app.state.db.session() as session:
+        onboarding = session.get(RepoOnboarding, repo_id)
+        found = (
+            None
+            if onboarding is None
+            else (str(onboarding.github_repo_full_name), onboarding.github_installation_id)
+        )
+    if found is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No repo {repo_id!r}. This takes the onboarding id.",
+        )
+    repo_full_name, installation_id = found
+
+    decisions = _service(request).recent_decisions(
+        repo_full_name,
+        decision_type=decision_type,
+        limit=limit,
+    )
+    return repo_full_name, installation_id, decisions
 
 
 @router.post("/decisions/{decision_id}/override", response_model=OverrideResult)

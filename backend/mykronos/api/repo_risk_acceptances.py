@@ -39,6 +39,7 @@ from sqlalchemy import select
 from mykronos import premise_monitor
 from mykronos import risk_acceptance as ra
 from mykronos.adminauth import PrincipalDep
+from mykronos.api.dashboard import _in_a_read_slot, _resolve_repo
 from mykronos.api.risk_acceptances import environmental_scores
 from mykronos.db.models import AuditLogEntry, EnvironmentalScore, RiskAcceptance
 from mykronos.schemas import asset_label, utcnow
@@ -580,8 +581,24 @@ async def repo_risk_acceptances(
     effective_severity: Annotated[str | None, Query()] = None,
 ) -> RepoRiskAcceptancesOut:
     """Every risk acceptance in this repository, each with what it rests on."""
-    from mykronos.api.dashboard import _resolve_repo
+    # On a worker in a read slot (TheHub #63285): the Risk page asks this once
+    # per repository at once, and its lake read (`_covered_rows`) held the
+    # loop. Not `@off_the_loop`: FastAPI would read this module's annotations
+    # in api/dashboard's globals, the wrapper's.
+    return await _in_a_read_slot(
+        _acceptances, request, repo_id, state, severity, effective_severity
+    )
 
+
+def _acceptances(
+    request: Request,
+    repo_id: str,
+    state: str | None,
+    severity: str | None,
+    effective_severity: str | None,
+) -> RepoRiskAcceptancesOut:
+    """`repo_risk_acceptances`' body. Its own session, opened and closed
+    here; what leaves is the response model, built inside it."""
     repo_full_name = _resolve_repo(request, repo_id)
     catalog = request.app.state.catalog
     fresh_days = _fresh_days(request)
@@ -656,8 +673,12 @@ async def repo_risk_acceptance(
 ) -> RiskAcceptanceDetailOut:
     """One acceptance in full: justification, premises with their evidence,
     environmental scores, audit history and the actions the API offers."""
-    from mykronos.api.dashboard import _resolve_repo
+    # On a worker in a read slot, as the list is (TheHub #63285).
+    return await _in_a_read_slot(_acceptance, request, repo_id, acceptance_id)
 
+
+def _acceptance(request: Request, repo_id: str, acceptance_id: str) -> RiskAcceptanceDetailOut:
+    """`repo_risk_acceptance`'s body, in its own session."""
     repo_full_name = _resolve_repo(request, repo_id)
     catalog = request.app.state.catalog
     fresh_days = _fresh_days(request)
