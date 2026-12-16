@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from mykronos import reviewer_key
 from mykronos.adminauth import HumanDep, PrincipalDep
+from mykronos.api.dashboard import _in_a_read_slot
 from mykronos.approvals import pr_reviewer, pull_requests, reviewer, sampling
 from mykronos.approvals.engine import (
     ApprovalError,
@@ -239,6 +240,14 @@ async def create(request: Request, body: CreateRequest, principal: PrincipalDep)
 async def list_requests(
     request: Request, principal: PrincipalDep, state: str | None = None, duty: str | None = None
 ) -> list[RequestOut]:
+    # On a worker in one of the dashboard's read slots (TheHub #63285): the
+    # Risk page asks for the pending requests alongside its lake reads, and
+    # this reads each request's decisions one query at a time.
+    return await _in_a_read_slot(_requests, request, state, duty)
+
+
+def _requests(request: Request, state: str | None, duty: str | None) -> list[RequestOut]:
+    """`list_requests`' reads, in their own session."""
     with request.app.state.db.session() as session:
         stmt = select(ApprovalRequest).order_by(ApprovalRequest.created_at.desc()).limit(200)
         if state:
@@ -248,9 +257,7 @@ async def list_requests(
         items = [_request_out(session, r) for r in session.execute(stmt).scalars()]
     if state == "pending":
         db, settings = request.app.state.db, request.app.state.settings
-        available, since = await asyncio.to_thread(
-            reviewer_key.reviewer_availability, db, settings
-        )
+        available, since = reviewer_key.reviewer_availability(db, settings)
         for item in items:
             # None is "unknown": probing is off, or the last probe is stale.
             item.reviewer_available = available
