@@ -11,7 +11,7 @@
 # CRITICAL, libxml2 CVE-2026-6653, has no Debian fix yet and stays under a risk
 # acceptance until one ships; the `apt-get upgrade` below takes it when it does.
 #
-# The toolchain is the registry-src one (golang:1.27.3, by digest): 1.24 is
+# The toolchain is the registry-src one (golang:1.27.4, by digest): 1.24 is
 # past end of life and never received the CVE-2026-111943 fix, so a 1.24.13
 # build would close the CRITICAL and keep the HIGH. gosu is built CGO-free and
 # static, so an Alpine builder is no different from a Debian one here.
@@ -31,7 +31,7 @@
 # checkov:skip=CKV_DOCKER_7: The runtime base is the recipe's, passed as BASE_IMAGE; image_refresh.plan_mykronos refuses a base not pinned by sha256 digest, and the default here is one.
 ARG BASE_IMAGE=postgres:15.20@sha256:ad51f1a9aec85898aff1d1702ac361039286460de92d25610c85d76950f5d212
 
-FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS gosu
+FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS gosu
 # The release postgres:15.20 ships (`gosu --version`), rebuilt unchanged.
 ARG GOSU_TAG=1.19
 ARG GOSU_COMMIT=6456aaa0f3c854d199d0f037f068eb97515b7513
@@ -52,7 +52,7 @@ RUN go get "github.com/moby/sys/user@${MOBY_SYS_USER}" "golang.org/x/sys@${X_SYS
  && go mod tidy
 RUN go build -trimpath -ldflags '-d -w' -o /out/gosu . \
  && go version -m /out/gosu \
- && go version /out/gosu | grep -q ' go1\.27\.3$' \
+ && go version /out/gosu | grep -q ' go1\.27\.4$' \
  && go version -m /out/gosu | grep -qE "^\s+dep\s+github\.com/moby/sys/user\s+${MOBY_SYS_USER}(\s|$)" \
  && go version -m /out/gosu | grep -qE "^\s+dep\s+golang\.org/x/sys\s+${X_SYS}(\s|$)" \
  && /out/gosu --version | grep -q "^${GOSU_TAG} "
