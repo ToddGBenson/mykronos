@@ -25,7 +25,7 @@
 # from the first. The tag is cosmetic; the digest moves only by editing it.
 # Only the files are taken: none of that image's Debian packages reach the
 # image built here.
-FROM ghcr.io/zaproxy/zaproxy:weekly@sha256:4ec932d24ee6fa7181333a719d519cdebf92df541058d48041ce3358528cd0ea AS upstream
+FROM ghcr.io/zaproxy/zaproxy:weekly@sha256:291e3fde81b6f4d6ee840e1d01d92bbe28eb153a263183c34b2caa6981651e3d AS upstream
 
 # What MyKronos uses ZAP for, which is what decides what is carried over:
 #
