@@ -33,7 +33,7 @@
 # checkov:skip=CKV_DOCKER_7: The runtime base is the recipe's, passed as BASE_IMAGE; image_refresh.plan_mykronos refuses a base not pinned by sha256 digest, and the default here is one.
 ARG BASE_IMAGE=registry:3@sha256:852b3e4d378c426dda6b318fe9d9bfe8e92a0eccb9926671ec3d3ea17a196696
 
-FROM golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS build
+FROM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 ARG DISTRIBUTION_TAG=v3.1.2
 ARG DISTRIBUTION_COMMIT=3220848f15d9279c66a41aa0a257469e6aede1e9
 ARG X_NET=v0.62.0
