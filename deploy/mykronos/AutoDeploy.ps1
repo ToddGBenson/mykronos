@@ -242,6 +242,44 @@ function Get-NotAttemptedTally {
     }
 }
 
+function Get-HubAuthHeader {
+    <#
+        TheHub #62803. Which header Watch-AutoDeploy sends the Hub, and from
+        which file. Reads the files; never prints, logs or returns a path's
+        content anywhere but the returned Value, which goes only into a
+        request header.
+
+        - CredentialFile present: its content must be a scoped Hub
+          credential (hsc_...), sent as X-Hub-Credential. Anything else is
+          refused, so a gate-token copy dropped into that file is never sent.
+          The legacy file is not read at all.
+        - CredentialFile absent, LegacyTokenFile present: X-Hub-Token, with
+          Warning set. This is the rollback path (the operator restores the
+          kept copy and deletes the credential file) and the window before
+          the credential is minted; once the operator's script has deleted
+          the copy, it is never taken.
+        - Neither: throws, and the caller says the Hub was not told.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$CredentialFile,
+        [string]$LegacyTokenFile = ''
+    )
+    if (Test-Path -LiteralPath $CredentialFile) {
+        $value = ([IO.File]::ReadAllText($CredentialFile)).Trim()
+        if (-not $value.StartsWith('hsc_')) {
+            throw "the Hub credential file $CredentialFile does not hold a scoped credential (hsc_); refusing to send it"
+        }
+        return @{ Name = 'X-Hub-Credential'; Value = $value; Source = $CredentialFile; Warning = $null }
+    }
+    if ($LegacyTokenFile -and (Test-Path -LiteralPath $LegacyTokenFile)) {
+        $value = ([IO.File]::ReadAllText($LegacyTokenFile)).Trim()
+        if (-not $value) { throw "empty Hub token file $LegacyTokenFile" }
+        return @{ Name = 'X-Hub-Token'; Value = $value; Source = $LegacyTokenFile
+            Warning = "no scoped Hub credential at $CredentialFile; using the older token file (TheHub #62803: the operator mints the credential)" }
+    }
+    throw "no Hub credential at $CredentialFile"
+}
+
 function Get-DeployScriptArgumentList {
     <#
         PURE. The child pwsh's arguments for deploy.ps1. -RequireFullSha (the
