@@ -40,7 +40,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.pipeline_steps import flat
+from tests.pipeline_steps import flat, job_hook, job_plan
 from tests.test_thehub_pr_gates import (
     CLOSED_HEAD,
     DEVELOP_TIP,
@@ -80,9 +80,15 @@ def _repo() -> str:
     return str(_doc()["anchors"]["check_params"]["REPO_FULL_NAME"])
 
 
+def _choosing() -> dict[str, Any]:
+    """[TheHub #63296] The plan's first part, the gets, the probe and pick,
+    whose own on_failure and on_error run when the probe fails."""
+    return _job()["plan"][0]
+
+
 def _probe_wrapper() -> dict[str, Any]:
-    """The top-level plan step that holds the linux-worker probe."""
-    (step,) = [s for s in _job()["plan"]
+    """The step of the choosing part that holds the linux-worker probe."""
+    (step,) = [s for s in job_plan(_job())
                if s.get("do") and any(t.get("task") == PROBE for t in s["do"])]
     return step
 
@@ -358,7 +364,7 @@ def test_with_no_linux_worker_the_head_it_would_have_judged_gets_a_not_judged_fa
 ) -> None:
     """`on_error`: the probe found no worker satisfying `linux` (today's
     outage). `on_failure`: its 5m wrapper timed out waiting for one. Either
-    way the probe's hooks run, then the job's, and the build still ends as
+    way the probe's hooks run, then the choosing part's, and the build still ends as
     the probe ended."""
     _needs_shells()
     url, server = mykronos
@@ -372,7 +378,7 @@ def test_with_no_linux_worker_the_head_it_would_have_judged_gets_a_not_judged_fa
 
     build = FakeBuild(tmp_path / "build", tmp_path / "caches", url)
     build.run_hook(_probe_wrapper().get(how))
-    build.run_hook(_job().get(how))
+    build.run_hook(_choosing().get(how))
 
     failures = [p for p in server.posted if p["phase"] == "end" and p["conclusion"] == "failure"]
     assert failures, "no failure was posted on any head, so the check stays pending:\n" + (
@@ -510,7 +516,7 @@ def test_a_head_another_build_is_judging_keeps_its_check_and_claim(
 
     # The other run's own verdict ends #10, and a real failure is remembered.
     judged = FakeBuild(tmp_path / "judged", caches, url)
-    (check,) = [s["try"] for s in _job()["on_failure"]["do"]
+    (check,) = [s["try"] for s in job_hook(_job(), "on_failure")["do"]
                 if s["try"].get("task") == "report-check-run"]
     _report(judged, check, OLDER_HEAD)
     assert server.state[OLDER_HEAD]["conclusion"] == "failure"
@@ -558,7 +564,7 @@ def test_a_later_judged_run_replaces_the_not_judged_result(
     caches = tmp_path / "caches"
     build = FakeBuild(tmp_path / "tick1", caches, url)
     build.run_hook(_probe_wrapper()["on_error"])
-    build.run_hook(_job()["on_error"])
+    build.run_hook(_choosing()["on_error"])
     assert server.state.get(OLDER_HEAD, {}).get("conclusion") == "failure", build.log()
 
     assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
@@ -566,9 +572,9 @@ def test_a_later_judged_run_replaces_the_not_judged_result(
     # check on a real failure (an inventory drift, a gate that refused it).
     tick2 = FakeBuild(tmp_path / "tick2", caches, url)
     if verdict == "success":
-        _report(tick2, _job()["plan"][-1], OLDER_HEAD)
+        _report(tick2, job_plan(_job())[-1], OLDER_HEAD)
     else:
-        (check,) = [s["try"] for s in _job()["on_failure"]["do"]
+        (check,) = [s["try"] for s in job_hook(_job(), "on_failure")["do"]
                     if s["try"].get("task") == "report-check-run"]
         _report(tick2, check, OLDER_HEAD)
     assert server.state[OLDER_HEAD] == {"status": "completed", "conclusion": verdict,
@@ -589,7 +595,7 @@ def test_a_real_failure_is_still_a_verdict_pick_remembers(tmp_path: Path, mykron
     caches = tmp_path / "caches"
     assert _plan_pick(caches / "pick" / "memo", url) == f"10 {OLDER_HEAD}\n"
     build = FakeBuild(tmp_path / "judged", caches, url)
-    (check,) = [s["try"] for s in _job()["on_failure"]["do"]
+    (check,) = [s["try"] for s in job_hook(_job(), "on_failure")["do"]
                 if s["try"].get("task") == "report-check-run"]
     _report(build, check, OLDER_HEAD)
     assert server.state[OLDER_HEAD]["conclusion"] == "failure"
@@ -610,9 +616,9 @@ def test_with_a_worker_the_plan_is_unchanged() -> None:
             return "do:" + ",".join(name(s) for s in step["do"])
         return step.get("task") or step.get("get") or step.get("load_var") or "?"
 
-    assert [name(s) for s in _job()["plan"]] == [
+    assert [name(s) for s in job_plan(_job())] == [
         "pr-tick", "live-pipeline", "python313", "built", "image-fetcher", "preflight",
-        f"do:{PROBE}", "pick", "export-pr", "do:fetch-node,gates", "linux-verdict",
+        f"do:{PROBE}", "pick", "judge", "export-pr", "do:fetch-node,gates", "linux-verdict",
         "built_sha", "fetch-image", "do:api-inventory", "linux-verdict", "report-check-run",
     ]
     wrapper = _probe_wrapper()
@@ -668,6 +674,8 @@ def test_no_task_in_the_job_gains_a_credential() -> None:
         "((mykronos-url))", "((thehub-ingestion-token))", "((source-deploy-key))",
         "((thehub-branch))", "((thehub-url))", "((hub-deploy-token))", "((registry))",
         "((.:built_sha))", "((mykronos-ref))",
+        # [TheHub #63296] pick's list, loaded and run `across`: no credential.
+        "((.:judge))",
         # TheHub #63313: not a credential. Concourse's own address, for the
         # job links in TheHub's reports, committed in vars/thehub.yml.
         "((concourse-url))",

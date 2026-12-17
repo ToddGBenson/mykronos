@@ -59,6 +59,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.pipeline_steps import job_plan
+
 PIPELINES = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines"
 PIPELINE = PIPELINES / "thehub.yml"
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -91,7 +93,7 @@ def _job(name: str) -> dict[str, Any]:
 def _located(task: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """The task's step and the timed `do:` that holds it."""
     job = TASKS[task][0]
-    for s in _job(job)["plan"]:
+    for s in job_plan(_job(job)):
         for inner in s.get("do") or []:
             if inner.get("task") == task:
                 return inner, s

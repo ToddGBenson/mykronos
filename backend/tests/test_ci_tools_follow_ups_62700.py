@@ -30,6 +30,8 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.pipeline_steps import job_hook
+
 ROOT = Path(__file__).resolve().parents[2]
 PIPELINES = ROOT / "deploy" / "concourse" / "pipelines"
 DOCKERFILE = ROOT / "deploy" / "images" / "ci-tools" / "Dockerfile"
@@ -134,7 +136,9 @@ def _reports_outside_try(node: Any, inside: bool = False) -> list[str]:
 @pytest.mark.parametrize("hook", ["on_success", "on_failure", "on_error", "on_abort"])
 def test_every_hub_report_in_a_hook_is_inside_try(job: str, hook: str) -> None:
     j = _job("thehub", job)
-    assert _reports_outside_try(j.get(hook)) == [], f"{job}.{hook}"
+    hooked = job_hook(j, hook)
+    assert hooked, f"{job} has no {hook}"
+    assert _reports_outside_try(hooked) == [], f"{job}.{hook}"
 
 
 def test_the_structural_check_sees_a_report_that_left_its_try() -> None:

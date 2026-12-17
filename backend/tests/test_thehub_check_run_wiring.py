@@ -158,7 +158,10 @@ def test_the_report_is_never_retried_and_always_bounded() -> None:
     # 20 since TheHub#349 took `deploy-demo`'s two failure reports out; 23
     # since `pr-gates` (TheHub #61102): its failure, error and success reports.
     # 24 since TheHub #62730: pr-gates' on_abort releases its claim.
-    assert len(reporters) == 24
+    # 26 since TheHub #63296: pr-gates' failure and error hooks are on both
+    # parts of its plan (choosing, judging), one YAML anchor each, so the
+    # walk meets each of those two reports twice.
+    assert len(reporters) == 26
     for step in reporters:
         assert "attempts" not in step
         assert step.get("timeout")

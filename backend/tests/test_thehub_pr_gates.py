@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.pipeline_steps import find, flat, holder
+from tests.pipeline_steps import find, flat, holder, job_hook, job_plan
 
 PIPELINE = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 JOB = "pr-gates"
@@ -46,14 +46,14 @@ def _job() -> dict[str, Any]:
 
 
 def _step(task: str) -> dict[str, Any]:
-    return find(_job()["plan"], task)
+    return find(job_plan(_job()), task)
 
 
 def _hooks() -> list[dict[str, Any]]:
     job = _job()
     # A step inside `try:` is still the hook's step: unwrap it.
     return [s.get("try", s) for hook in ("on_success", "on_failure", "on_error", "on_abort")
-            for s in job.get(hook, {}).get("do", [])]
+            for s in (job_hook(job, hook) or {}).get("do", [])]
 
 
 # -- shape ------------------------------------------------------------------
@@ -61,7 +61,7 @@ def _hooks() -> list[dict[str, Any]]:
 
 def test_it_runs_on_a_clock_because_no_resource_sees_a_pull_request() -> None:
     """[TheHub #62730] Every 2m30s, not 10m: test_thehub_pr_gates_throughput.py."""
-    plan = _job()["plan"]
+    plan = job_plan(_job())
     assert plan[0] == {"get": "pr-tick", "trigger": True, "attempts": 3}
     timer = next(r for r in _doc()["resources"] if r["name"] == "pr-tick")
     assert timer["type"] == "time" and timer["source"]["interval"] == "2m30s"
@@ -88,7 +88,7 @@ def test_the_gates_are_thehubs_script_not_a_copy_here() -> None:
 def test_the_live_definition_is_not_named_pipelines() -> None:
     """hub_report reads an input called `pipelines` as "this job applied a
     pipeline" and files a self-contained run with a `finish` stage."""
-    gets = [s for s in _job()["plan"] if "get" in s]
+    gets = [s for s in job_plan(_job()) if "get" in s]
     assert {"get": "live-pipeline", "resource": "pipelines", "attempts": 3} in gets
     assert not any(s["get"] == "pipelines" for s in gets)
 
@@ -97,7 +97,7 @@ def test_every_report_is_about_the_pull_request_head() -> None:
     reports = [s for s in _hooks() if s.get("task") in ("report-to-hub", "report-check-run")]
     # [TheHub #62730] Seven: on_abort's claim release is the seventh.
     assert len(reports) == 7
-    for step in reports + [_job()["plan"][-1]]:
+    for step in reports + [job_plan(_job())[-1]]:
         assert step.get("input_mapping") == {"source": "pr"}, step.get("task")
 
 
@@ -113,7 +113,7 @@ def test_hub_reports_say_pull_request_and_need_a_judged_commit() -> None:
 
 
 def test_success_is_reported_last_and_only_for_a_judged_head() -> None:
-    last = _job()["plan"][-1]
+    last = job_plan(_job())[-1]
     assert last["task"] == "report-check-run"
     assert last["params"]["PHASE"] == "end"
     assert last["params"]["CONCLUSION"] == "success"
@@ -682,7 +682,7 @@ def test_the_pull_request_runs_no_integration_tier() -> None:
     2026-12-06 (~14:15Z): ONE develop image, for the api-inventory task only,
     on a linux worker. test_thehub_pr_api_inventory.py pins that it is that
     single task; everything else here stands."""
-    plan = _job()["plan"]
+    plan = job_plan(_job())
     tasks = {s.get("task") for s in flat(plan)}
     assert "integration" not in tasks
     pick = _step("pick")
@@ -714,7 +714,7 @@ def test_after_the_gates_only_their_verdict_and_the_check_remain() -> None:
     API inventory check's: after the gates' linux-verdict come only the
     develop image's fetch, the check on a linux worker, its own
     linux-verdict, and the success check."""
-    plan = _job()["plan"]
+    plan = job_plan(_job())
     gates = holder(plan, "gates")
     after = [s.get("task") or s.get("load_var") or (s.get("do") and s["do"][0].get("task"))
              for s in plan[gates + 1:]]
