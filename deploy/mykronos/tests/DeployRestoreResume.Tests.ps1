@@ -45,6 +45,10 @@ BeforeAll {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../$f") -Destination (Join-Path $mk $f)
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PublishedConcourse.ps1') -Destination (Join-Path $mk 'ConcourseRead.ps1')
+    # [TheHub #63474] The operator's settings, and a TestDrive file for them:
+    # never the operator's real endpoints.psd1.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../OperatorEndpoint.ps1') -Destination (Join-Path $script:Base 'tree/deploy/OperatorEndpoint.ps1')
+    $script:OperatorConfig = Join-Path $script:Base 'endpoints.psd1'
     Set-Content -LiteralPath (Join-Path $script:Base 'tree/backend/.env') -Encoding ascii `
         -Value "MYKRONOS_VIEWER_TOKEN=$($script:Token)"
     $script:Deploy = Join-Path $mk 'deploy.ps1'
@@ -59,6 +63,7 @@ $global:World = Get-Content -Raw -LiteralPath $WorldPath | ConvertFrom-Json -AsH
 $global:CallsFile = Join-Path $OutDir 'docker-calls.log'
 $env:MYKRONOS_DEPLOY_LOCK_DIR = $global:World.lockDir
 $env:MYKRONOS_DEPLOY_LOCK_TOKEN = $null
+$env:MYKRONOS_OPERATOR_CONFIG = $global:World.operatorConfig
 function global:Start-Sleep { }
 function global:Invoke-RestMethod { throw 'fake host: no network' }
 function global:Invoke-WebRequest { throw 'fake host: no network' }
@@ -156,7 +161,9 @@ exit $code
         # deploy.ps1 -Restore over the fake host. -Containers: name ->
         # @{ state; health; image } (a name left out is absent).
         param([hashtable]$Containers, [string]$Tag = $script:Prev, [hashtable]$Latest = $null,
-            [string[]]$ComposeLeavesCreated = @(), [switch]$StartFails, [hashtable]$ComposeImage = @{}, [switch]$NoStart)
+            [string[]]$ComposeLeavesCreated = @(), [switch]$StartFails, [hashtable]$ComposeImage = @{}, [switch]$NoStart,
+            # [TheHub #63474] The operator file's Registry (none when empty), and a run without -Registry.
+            [string]$RegistrySetting = '', [switch]$NoRegistry)
         if (-not $Latest) {
             # After a switch-back, :latest is the previous images again.
             $Latest = @{ 'mykronos-backend' = $script:PrevBack; 'mykronos-frontend' = $script:PrevFront }
@@ -166,8 +173,12 @@ exit $code
         New-Item -ItemType Directory -Path $out -Force | Out-Null
         $lockDir = Join-Path $script:Base 'deploy.lock'
         Remove-Item -LiteralPath $lockDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $script:OperatorConfig -Force -ErrorAction SilentlyContinue
+        if ($RegistrySetting) {
+            Set-Content -LiteralPath $script:OperatorConfig -Encoding ascii -Value "@{ Registry = '$RegistrySetting' }"
+        }
         $world = @{
-            deploy = $script:Deploy; lockDir = $lockDir
+            deploy = $script:Deploy; lockDir = $lockDir; operatorConfig = $script:OperatorConfig
             args = @{ Tag = $Tag; Restore = $true; GateWaitMinutes = 0; Registry = 'localhost:5000' }
             containers = $Containers; latest = $Latest; composeLeavesCreated = $ComposeLeavesCreated
             startFails = [bool]$StartFails
@@ -177,6 +188,7 @@ exit $code
                 $script:ThirdBack = $script:Third; $script:ThirdFront = $script:Third }
         }
         if ($NoStart) { $world.args['NoStart'] = $true }
+        if ($NoRegistry) { $world.args.Remove('Registry') }
         $worldPath = Join-Path $out 'world.json'
         $world | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $worldPath -Encoding ascii
         $log = Join-Path $out 'output.log'
@@ -389,6 +401,44 @@ Describe 'deploy.ps1 -Restore still refuses everything that is not a resume (The
         $r.Kind | Should -Be 'pull_failed'
         $r.Text | Should -Not -Match 'kind=restore_resume'
         @($r.Ledger | Where-Object { $_.event -eq 'restore' })[0].PSObject.Properties.Name | Should -Not -Contain 'kind'
+    }
+
+    # [TheHub #63474] G9b: after runbook step 2 the images are in another
+    # host's registry. -Restore (the watcher's way back) takes it from the
+    # operator's one Registry setting, as -Fast does.
+    It 'without -Registry the full restore pulls by digest from the operator''s Registry setting' {
+        $r = Invoke-Restore -NoRegistry -RegistrySetting 'registry.example.test' -Containers @{
+            'mykronos-backend'  = (Box running $script:NewBack 'unhealthy')
+            'mykronos-frontend' = (Box running $script:NewFront)
+        }
+        @($r.Calls | Where-Object { $_ -match '^pull ' }) | Should -Be @("pull registry.example.test/mykronos-backend@sha256:$('b' * 64)")
+        $r.Kind | Should -Be 'pull_failed'
+    }
+
+    It 'without -Registry and with no setting it pulls from today''s localhost:5000, as before' {
+        $r = Invoke-Restore -NoRegistry -Containers @{
+            'mykronos-backend'  = (Box running $script:NewBack 'unhealthy')
+            'mykronos-frontend' = (Box running $script:NewFront)
+        }
+        @($r.Calls | Where-Object { $_ -match '^pull ' }) | Should -Be @("pull localhost:5000/mykronos-backend@sha256:$('b' * 64)")
+    }
+
+    It '-Registry still wins for one run over the setting' {
+        $r = Invoke-Restore -RegistrySetting 'registry.example.test' -Containers @{
+            'mykronos-backend'  = (Box running $script:NewBack 'unhealthy')
+            'mykronos-frontend' = (Box running $script:NewFront)
+        }
+        @($r.Calls | Where-Object { $_ -match '^pull ' }) | Should -Be @("pull localhost:5000/mykronos-backend@sha256:$('b' * 64)")
+    }
+
+    It 'an unfit Registry setting refuses before anything moves, its value unprinted' {
+        $r = Invoke-Restore -NoRegistry -RegistrySetting 'https://s3cret.example.test' -Containers @{
+            'mykronos-backend'  = (Box running $script:NewBack 'unhealthy')
+            'mykronos-frontend' = (Box running $script:NewFront)
+        }
+        $r.Kind | Should -Be 'registry_setting'
+        $r.Moved | Should -BeNullOrEmpty
+        $r.Text | Should -Not -Match 's3cret'
     }
 }
 
