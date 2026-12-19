@@ -30,8 +30,8 @@
                                   optional: the ssh config file that defines
                                   the alias (`ssh -F`), for an account whose
                                   profile holds none, such as the Auto Deploy
-                                  task's own account. Absent: the account's
-                                  own ~/.ssh/config.
+                                  task's own account. Absent: ssh's default,
+                                  the account's own user config.
 
     THE GRAMMAR (the tool's forced command takes exactly this, and so does
     this client, before anything is sent):

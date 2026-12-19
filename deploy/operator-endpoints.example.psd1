@@ -33,7 +33,7 @@
     # environment. Absent, the target is 'local': this host's Docker, as
     # before. 'stack-deploy' is the stack host's deploy tool, over an ssh
     # alias whose host, user, key and pinned host key live in that ssh config
-    # (MykronosStackDeploySshConfig, or the account's own ~/.ssh/config).
+    # (MykronosStackDeploySshConfig, or ssh's default user config).
     # The ssh client defaults to Windows' own OpenSSH.
     # MykronosDeployTarget = 'stack-deploy'
     # MykronosStackDeployAlias = '<ssh config alias>'
