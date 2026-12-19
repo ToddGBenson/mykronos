@@ -42,10 +42,11 @@
   -Optional returns $null when nothing is configured, for scripts that only
   print the value in a hint. A configured placeholder still throws.
 
-  THE ONE EXCEPTION: CONCOURSE (TheHub #63313, DOT-4). Get-ConcourseEndpoint
-  answers with today's address when nothing is configured, because the
-  address is loopback and public already, and every consumer has to keep
-  working the day this ships, before Concourse moves. See that function.
+  THE EXCEPTIONS: CONCOURSE (TheHub #63313, DOT-4) AND THE REGISTRY (TheHub
+  #63474). Get-ConcourseEndpoint and Get-RegistryEndpoint answer with today's
+  value when nothing is configured, because it is loopback and public
+  already, and every consumer has to keep working the day this ships, before
+  the service moves. See those functions.
 
 .NOTES
   ASCII only - see deploy\concourse\setup.ps1.
@@ -300,4 +301,115 @@ function Get-FlyTargetUrl {
         if ($cells.Count -ge 2 -and $cells[0] -ceq $Target) { return $cells[1].TrimEnd('/') }
     }
     return ''
+}
+
+# ---------------------------------------------------------------------------
+# The registry (TheHub #63474, G9b; DOT-4 #62937's registry setting)
+# ---------------------------------------------------------------------------
+
+# Today's registry: the one this host runs, on loopback. The one default every
+# PowerShell consumer shares (deploy.ps1, Auto Deploy).
+$script:RegistryDefault = 'localhost:5000'
+
+function Get-RegistryProblem {
+    <#
+    .SYNOPSIS
+      PURE. Why a value is not a registry docker can pull by digest from, or
+      $null when it is one. The reason never repeats the value.
+
+    .DESCRIPTION
+      A registry is host[:port], exactly what goes before /<image>@<digest>
+      in a docker reference. Refused: a placeholder (a <...> marker or a
+      documentation address), whitespace or a character that is not plain
+      ASCII, a scheme (the scheme follows the host, see Get-RegistryEndpoint),
+      a user name, a path, a query or a fragment, a port out of range, and a
+      bare name with no dot and no port other than localhost: docker reads
+      that as a Docker Hub namespace and would pull from the internet.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyString()] [string]$Value)
+    if ($Value -match '[<>]') { return 'is a placeholder (a <...> marker), not a registry' }
+    if ($Value -match '[^\x21-\x7E]') { return 'has whitespace or a character that is not plain ASCII' }
+    if ($Value -match '://') { return 'has a scheme; it is host[:port] only, and the scheme follows the host' }
+    if ($Value -match '[@/?#%]') { return 'has a user name, a path, a query or a fragment; it is host[:port] only' }
+    $label = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    if ($Value -notmatch "^(?<host>\[[0-9A-Fa-f:.]+\]|$label(?:\.$label)*)(?::(?<port>[0-9]{1,5}))?$") {
+        return 'is not host[:port]'
+    }
+    $hostPart = $Matches['host']
+    $port = $Matches['port']
+    if ($port -and (([int]$port -lt 1) -or ([int]$port -gt 65535))) { return 'has a port out of range' }
+    if (-not $port -and $hostPart -notmatch '\.' -and $hostPart -ne 'localhost' -and -not $hostPart.StartsWith('[')) {
+        return 'is a bare name, which docker reads as a Docker Hub namespace'
+    }
+    if (Test-OperatorEndpointPlaceholder -Value $hostPart.Trim('[', ']')) {
+        return 'is a placeholder (a documentation address), not a registry'
+    }
+    return $null
+}
+
+function Get-RegistryEndpoint {
+    <#
+    .SYNOPSIS
+      The registry this host's deploys pull from: Registry (host[:port], what
+      docker pulls), ApiBase (where its /v2/ API is asked) and Source.
+
+    .DESCRIPTION
+      ONE setting: deploy.ps1 (-Fast, -Restore and the published-digest
+      pull), Auto Deploy's way-back check and its watcher ask this, so moving
+      the registry is a change of value, not of code. First that answers:
+
+        1. -Registry, when the caller passed one (deploy.ps1 -Registry), for
+           one run. It is on the command line, so the run's log shows it.
+        2. The operator's config file (Get-OperatorConfigPath): the key
+           Registry.
+        3. The default: $script:RegistryDefault, today's registry on this host.
+
+      There is no environment variable: a value nobody can see in the command
+      would choose where production's images come from.
+
+      THE SCHEME FOLLOWS THE HOST, it is never set: the API is asked over
+      plain http only on this host (localhost, 127.x.x.x, [::1],
+      host.docker.internal) and over https anywhere else, which is also how
+      docker pulls. localhost is asked as 127.0.0.1 (::1 resets on this host).
+
+      FAILS CLOSED, naming the source and never printing the value: an unfit
+      value (Get-RegistryProblem) and a config file that cannot be read are
+      errors, not a fallback to the default.
+    #>
+    [CmdletBinding()]
+    param([AllowEmptyString()] [string]$Registry = '')
+
+    $value = if ($Registry) { $Registry.Trim() } else { '' }
+    $source = 'the -Registry parameter'
+    if (-not $value) {
+        $source = 'the default'
+        $path = Get-OperatorConfigPath
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            try {
+                $data = Import-PowerShellDataFile -LiteralPath $path -ErrorAction Stop
+            } catch {
+                throw "The operator config $path cannot be read: $($_.Exception.Message). Fix the file; nothing falls back to a default."
+            }
+            if ($data.ContainsKey('Registry')) {
+                $value = ([string]$data['Registry']).Trim()
+                $source = "$path (Registry)"
+            }
+        }
+        if (-not $value) { $value = $script:RegistryDefault }
+    }
+
+    $problem = Get-RegistryProblem -Value $value
+    if ($problem) { throw "The registry from $source $problem." }
+
+    $hostPart = ($value -replace ':[0-9]+$', '').ToLowerInvariant()
+    $thisHost = ($hostPart -in @('localhost', '[::1]', 'host.docker.internal')) -or
+        ($hostPart -match '^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$')
+    $apiBase = if ($thisHost) {
+        'http://' + ($value -replace '^(?i)localhost(?=:|$)', '127.0.0.1')
+    } else {
+        "https://$value"
+    }
+    return [pscustomobject]@{ Registry = $value; ApiBase = $apiBase; Source = $source }
 }

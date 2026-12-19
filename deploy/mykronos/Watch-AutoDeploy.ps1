@@ -39,7 +39,7 @@
         the whole attempt, and records the sha in attempts.json as
         'started' BEFORE anything runs, so a watcher that dies mid-deploy
         has spent the attempt and the next tick does not stack a second run;
-      - runs `deploy.ps1 -Tag <full sha> -Registry localhost:5000 -Fast` in a
+      - runs `deploy.ps1 -Tag <full sha> -Registry <the Registry setting> -Fast` in a
         child pwsh -NonInteractive (a prompt fails instead of hanging), its
         output to deploy-<sha12>-<stamp>.log. deploy.ps1 -Fast (TheHub
         #62424) reads the verdict promote stored for the sha's digests and
@@ -126,7 +126,8 @@ param(
     # verdict reads it, the operator's one setting (ConcourseRead.ps1).
     [string]$HubUrl = 'http://127.0.0.1:8000',
     [string]$HubTokenFile = '',
-    [string]$Registry = 'localhost:5000',
+    # [TheHub #63474] Empty is the operator's one registry setting.
+    [string]$Registry = '',
     [ValidateRange(10, 600)][int]$DeployTimeoutMin = 90,
     [ValidateRange(2, 1000)][int]$StuckTicks = 6,
     [string]$TheHubLockDir = '',
@@ -143,6 +144,9 @@ $here = $PSScriptRoot
 # only), so the decision asks -Fast's pre-move questions before it runs it.
 . (Join-Path $here 'DeployVerdict.ps1')
 . (Join-Path $here 'DeployWatch.ps1')
+# [TheHub #63474] -Registry for one run, else the operator's setting
+# (Get-RegistryEndpoint, through AutoDeploy.ps1); an unfit one stops here.
+$Registry = (Get-RegistryEndpoint -Registry $Registry).Registry
 
 if (-not $StateDir) { $StateDir = Join-Path $env:LOCALAPPDATA 'mykronos\auto-deploy' }
 if (-not $HubTokenFile) { $HubTokenFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.token' }
