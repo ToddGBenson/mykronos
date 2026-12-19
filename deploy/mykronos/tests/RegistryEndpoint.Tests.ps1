@@ -123,25 +123,43 @@ Describe 'Auto Deploy reads the same setting (TheHub #63474)' {
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\AutoDeploy.ps1')
         $script:Sha = 'a' * 40
-    }
-
-    AfterAll {
-        Remove-Item -LiteralPath function:global:docker, function:global:Invoke-WebRequest -ErrorAction SilentlyContinue
+        $script:BackendDigest = 'sha256:' + ('b' * 64)
+        $script:FrontendDigest = 'sha256:' + ('c' * 64)
     }
 
     BeforeEach {
         $env:MYKRONOS_OPERATOR_CONFIG = Join-Path $TestDrive 'endpoints.psd1'
         Set-RegistrySetting ''
-        $global:RegistryCalls = [System.Collections.Generic.List[string]]::new()
-        function global:docker {
-            $global:RegistryCalls.Add("docker $($args -join ' ')")
+        $script:RegistryCalls = [System.Collections.Generic.List[string]]::new()
+        # $null: every `docker images` answers the running sha. A hashtable:
+        # the local tags of each <registry>/<image>, and the RepoDigests of
+        # each <registry>/<image>:<tag>.
+        $script:LocalTags = $null
+        $script:RepoDigests = @{}
+        # Manifest URLs the registry answers 404.
+        $script:Absent = @()
+        # [review B3] Pester's Mock, scoped to this Describe, never a
+        # function:global: fake: a global docker or Invoke-WebRequest outlives
+        # this file in the session (Remove-Item -LiteralPath function:global:x
+        # removes nothing) and answered DeployWatch.Tests.ps1's reads.
+        Mock docker {
+            $a = $args -join ' '
+            $script:RegistryCalls.Add("docker $a")
             $global:LASTEXITCODE = 0
-            if ($args[0] -eq 'images') { return ('a' * 40) }
+            if ($args[0] -eq 'images') {
+                if ($null -eq $script:LocalTags) { return ('a' * 40) }
+                return @($script:LocalTags[[string]$args[-1]])
+            }
+            if ($args[0] -eq 'image' -and $args[1] -eq 'inspect' -and $a -like '*RepoDigests*') {
+                return @($script:RepoDigests[[string]$args[-1]])
+            }
         }
-        function global:Invoke-WebRequest {
-            [CmdletBinding()]
-            param([string]$Method, [string]$Uri, $Headers, $TimeoutSec)
-            $global:RegistryCalls.Add("$Method $Uri")
+        Mock Invoke-WebRequest {
+            $script:RegistryCalls.Add("$Method $Uri")
+            if ($script:Absent -contains $Uri) {
+                $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
+                throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('404 Not Found', $response)
+            }
         }
     }
 
@@ -149,16 +167,82 @@ Describe 'Auto Deploy reads the same setting (TheHub #63474)' {
         Set-RegistrySetting 'registry.example.test'
         $r = Get-RollbackImage -Sha $script:Sha
         $r.Available | Should -BeTrue
-        $global:RegistryCalls | Should -Contain "docker images --format {{.Tag}} registry.example.test/mykronos-backend"
-        $global:RegistryCalls | Should -Contain "Head https://registry.example.test/v2/mykronos-backend/manifests/$($script:Sha)"
-        $global:RegistryCalls | Should -Contain "Head https://registry.example.test/v2/mykronos-frontend/manifests/$($script:Sha)"
-        @($global:RegistryCalls | Where-Object { $_ -match 'localhost|127\.0\.0\.1|http://' }) | Should -BeNullOrEmpty
+        $script:RegistryCalls | Should -Contain "docker images --format {{.Tag}} registry.example.test/mykronos-backend"
+        $script:RegistryCalls | Should -Contain "Head https://registry.example.test/v2/mykronos-backend/manifests/$($script:Sha)"
+        $script:RegistryCalls | Should -Contain "Head https://registry.example.test/v2/mykronos-frontend/manifests/$($script:Sha)"
+        @($script:RegistryCalls | Where-Object { $_ -match 'localhost|127\.0\.0\.1|http://' }) | Should -BeNullOrEmpty
     }
 
     It 'with no setting it asks today''s registry on 127.0.0.1 over http, as before' {
         $r = Get-RollbackImage -Sha $script:Sha
         $r.Available | Should -BeTrue
-        $global:RegistryCalls | Should -Contain "Head http://127.0.0.1:5000/v2/mykronos-backend/manifests/$($script:Sha)"
+        $script:RegistryCalls | Should -Contain "Head http://127.0.0.1:5000/v2/mykronos-backend/manifests/$($script:Sha)"
+        # One name, one lookup per image, asked by tag: nothing else changes.
+        @($script:RegistryCalls | Where-Object { $_ -like 'docker images *' }).Count | Should -Be 2
+        @($script:RegistryCalls | Where-Object { $_ -like '*RepoDigests*' }) | Should -BeNullOrEmpty
+    }
+
+    # [review N1] deploy.ps1 tags the sha it ran under the registry setting
+    # of that day ("<Registry>/<image>:<sha>"). After the setting moves (G9
+    # runbook step 2) the sha production runs is tagged only under today's
+    # name until a deploy runs under the new one, and the way-back check
+    # froze Auto Deploy on rollback_unavailable. The previous name is searched
+    # too, and the new registry is asked for the image's DIGEST (what a
+    # -Restore pulls by), not for a tag the copy may not carry.
+    It 'after the setting moves, finds the running sha under today''s name and asks the new registry for its digests' {
+        Set-RegistrySetting 'registry.example.test'
+        $script:LocalTags = @{
+            'registry.example.test/mykronos-backend'  = @()
+            'registry.example.test/mykronos-frontend' = @()
+            'localhost:5000/mykronos-backend'         = @($script:Sha)
+            'localhost:5000/mykronos-frontend'        = @($script:Sha)
+        }
+        $script:RepoDigests = @{
+            "localhost:5000/mykronos-backend:$($script:Sha)"  = @("localhost:5000/mykronos-backend@$($script:BackendDigest)")
+            "localhost:5000/mykronos-frontend:$($script:Sha)" = @("localhost:5000/mykronos-frontend@$($script:FrontendDigest)")
+        }
+        $r = Get-RollbackImage -Sha $script:Sha
+        $r.Available | Should -BeTrue
+        $r.Tag | Should -Be $script:Sha
+        $script:RegistryCalls | Should -Contain "Head https://registry.example.test/v2/mykronos-backend/manifests/$($script:BackendDigest)"
+        $script:RegistryCalls | Should -Contain "Head https://registry.example.test/v2/mykronos-frontend/manifests/$($script:FrontendDigest)"
+        @($script:RegistryCalls | Where-Object { $_ -match '^Head (?!https://registry\.example\.test/)' }) | Should -BeNullOrEmpty
+    }
+
+    It 'after the setting moves, a digest the new registry does not hold is no way back' {
+        Set-RegistrySetting 'registry.example.test'
+        $script:LocalTags = @{
+            'registry.example.test/mykronos-backend' = @()
+            'localhost:5000/mykronos-backend'        = @($script:Sha)
+        }
+        $script:RepoDigests = @{
+            "localhost:5000/mykronos-backend:$($script:Sha)" = @("localhost:5000/mykronos-backend@$($script:BackendDigest)")
+        }
+        $script:Absent = @("https://registry.example.test/v2/mykronos-backend/manifests/$($script:BackendDigest)")
+        $r = Get-RollbackImage -Sha $script:Sha
+        $r.Available | Should -BeFalse
+        $r.Detail | Should -Match 'registry has no mykronos-backend@sha256'
+    }
+
+    It 'after the setting moves, an image under today''s name with no digest is no way back' {
+        Set-RegistrySetting 'registry.example.test'
+        $script:LocalTags = @{
+            'registry.example.test/mykronos-backend' = @()
+            'localhost:5000/mykronos-backend'        = @($script:Sha)
+        }
+        $r = Get-RollbackImage -Sha $script:Sha
+        $r.Available | Should -BeFalse
+        $r.Detail | Should -Match 'no digest'
+        @($script:RegistryCalls | Where-Object { $_ -like 'Head *' }) | Should -BeNullOrEmpty
+    }
+
+    It 'after the setting moves, the sha under neither name is no way back, naming both' {
+        Set-RegistrySetting 'registry.example.test'
+        $script:LocalTags = @{}
+        $r = Get-RollbackImage -Sha $script:Sha
+        $r.Available | Should -BeFalse
+        $r.Detail | Should -Match 'registry\.example\.test/mykronos-backend'
+        $r.Detail | Should -Match 'localhost:5000/mykronos-backend'
     }
 
     It 'an unfit setting is "could not ask", asks nothing and prints nothing of it' {
@@ -167,7 +251,7 @@ Describe 'Auto Deploy reads the same setting (TheHub #63474)' {
         $r.Available | Should -BeNullOrEmpty
         $r.Detail | Should -Match 'registry setting'
         $r.Detail | Should -Not -Match 's3cret'
-        $global:RegistryCalls | Should -BeNullOrEmpty
+        $script:RegistryCalls | Should -BeNullOrEmpty
     }
 
     It 'the watcher and deploy.ps1 default to the setting, not to a registry of their own' {
@@ -179,5 +263,44 @@ Describe 'Auto Deploy reads the same setting (TheHub #63474)' {
         }
         $watch | Should -Match '\$Registry = \(Get-RegistryEndpoint -Registry \$Registry\)\.Registry'
         $deploy | Should -Match 'Get-RegistryEndpoint -Registry \$Registry'
+    }
+}
+
+Describe 'The fakes above stay inside their Describe (review B3)' {
+
+    It 'leaves no docker or Invoke-WebRequest function in the session' {
+        Get-Command docker -CommandType Function -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+        Get-Command Invoke-WebRequest -CommandType Function -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'The watcher records an unfit registry setting as a skip (TheHub #63474, review N7)' {
+
+    It 'writes a registry_setting skip and a streak, exits 3, and prints nothing of the value' {
+        $state = Join-Path $TestDrive 'auto-deploy'
+        $config = Join-Path $TestDrive 'endpoints-watch.psd1'
+        Set-Content -LiteralPath $config -Encoding ascii -Value "@{ Registry = 'https://s3cret.example.test' }"
+        $pwsh = (Get-Process -Id $PID).Path
+        $watch = Join-Path $PSScriptRoot '..\Watch-AutoDeploy.ps1'
+        $saved = $env:MYKRONOS_OPERATOR_CONFIG
+        try {
+            $env:MYKRONOS_OPERATOR_CONFIG = $config
+            $out = & $pwsh -NoProfile -NonInteractive -File $watch -Mode DryRun -StateDir $state `
+                -HubTokenFile (Join-Path $TestDrive 'no-token') -TheHubLockDir (Join-Path $TestDrive 'no-lock') 2>&1
+            $code = $LASTEXITCODE
+        } finally {
+            $env:MYKRONOS_OPERATOR_CONFIG = $saved
+        }
+        $said = ($out | ForEach-Object { "$_" }) -join [Environment]::NewLine
+        $code | Should -Be 3 -Because $said
+        $jsonl = Join-Path $state 'decisions.jsonl'
+        $jsonl | Should -Exist
+        $entry = Get-Content -LiteralPath $jsonl | Select-Object -Last 1 | ConvertFrom-Json
+        $entry.event | Should -Be 'decision'
+        $entry.action | Should -Be 'Skip'
+        $entry.reason | Should -Be 'registry_setting'
+        $entry.detail | Should -Match 'endpoints-watch\.psd1 \(Registry\)'
+        (Join-Path $state 'streak.json') | Should -Exist
+        ((Get-Content -LiteralPath $jsonl -Raw) + $said) | Should -Not -Match 's3cret'
     }
 }
