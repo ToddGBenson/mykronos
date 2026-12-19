@@ -98,7 +98,7 @@ groups:
   - name: security
     jobs: [secrets, sast, dependencies, iac, containers, ai-models, cloud-posture, dast-staging]
   - name: build
-    jobs: [build, containers, image-refresh]
+    jobs: [build, containers, image-refresh, deploy-tool]
   - name: gate
     jobs: [oracle-gate]
   - name: demo
@@ -137,6 +137,18 @@ resources:
       uri: git@github.com:ToddGBenson/TheHub.git
       branch: ((thehub-branch))
       private_key: ((source-deploy-key))
+
+  # [TheHub #63480] The same repository, branch and key as `source`, filtered
+  # to deploy-tool/. It is the `deploy-tool` job's trigger, so a commit that
+  # does not change deploy-tool/ never starts that job. No other job gets it.
+  - name: deploy-tool-source
+    type: git
+    icon: github
+    source:
+      uri: git@github.com:ToddGBenson/TheHub.git
+      branch: ((thehub-branch))
+      private_key: ((source-deploy-key))
+      paths: [deploy-tool/]
 
   # [TheHub #62689] The toolchain of sast, dependencies and the containers
   # upload, baked: git, curl, jq, semgrep, osv-scanner, syft and the mykronos
@@ -3510,7 +3522,8 @@ jobs:
   #               unit tier does.
   #   dast        every DAST lane plus the host jobs off the commit's
   #               clock: api-inventory, functional-demo, cicd-drift
-  #               (quarterly). Idle for a commit's first ~35m, until
+  #               (quarterly), deploy-tool (only when deploy-tool/
+  #               changes, TheHub #63480). Idle for a commit's first ~35m, until
   #               deploy-demo has passed. [TheHub #62433] So `unit` waits
   #               here: its remote run (27-34m) fits that idle window, and
   #               its fallback on this host (a heavy run, #62325) still sits
@@ -6147,6 +6160,227 @@ jobs:
                     ;;
                 esac
                 echo "pushed ${REGISTRY}/thehub:${SHA} at ${DIGEST}"
+
+  # -- `deploy-tool`: build deploy-tool/ and push estate/stack-deploy (TheHub #63480)
+  #
+  # TheHub keeps a small tool in `deploy-tool/`, with its own Dockerfile. This
+  # job builds it with kaniko, as `build` builds the backend, pushes
+  # ((registry))/estate/stack-deploy:<sha>, scans that digest with Trivy, and
+  # prints the digest line last:
+  #
+  #   pushed <registry>/estate/stack-deploy:<sha> at sha256:<64 hex>
+  #
+  # The line is the scan's, not kaniko's, so it means "built, pushed and
+  # scanned clean", and a reader takes the digest from it. A build whose image
+  # carries a CRITICAL with a published fix prints none. The rule is TheHub
+  # deploy.sh's pre-live scan (TheHub #60649): a fixable CRITICAL blocks, a
+  # CRITICAL with no fix never does (no rebuild could remediate it), and a
+  # scan that could not run is never a pass. Nothing here reads the line:
+  # risk_gate.py's digest verdict reads `build`'s line for thehub:<sha> only.
+  #
+  # Where it differs from `build`, and why:
+  #   * Its trigger is `deploy-tool-source`, not `source`, so a commit that
+  #     does not change deploy-tool/ never starts it. Its Hub reports map that
+  #     checkout onto the reporter's `source`, where it reads the commit.
+  #   * No `superseded`. That step stops a build whose commit is no longer the
+  #     branch head. The newer head rarely touches deploy-tool/, so it would
+  #     never start this job again, and the tool would go unbuilt.
+  #   * No `Concourse / thehub` report. That check is the commit's verdict,
+  #     written only by the gate's chain (TheHub #349).
+  #   * No `passed: [unit]`: `passed:` cannot cross resources, so this build
+  #     does not wait for the commit's tests. Pin a digest only from a green
+  #     build whose commit's `unit` is green too.
+  #   * Its Hub stage is its own, `package_deploy_tool`. `build` reports
+  #     `package_artifact` under the same commit, and a red tool build must
+  #     not turn that row red.
+  #
+  # ADVISORY in TheHub's config/release-gates.yml (TheHub #63480). The risk
+  # gate reads an unclassified live job as gating, and this job has no build
+  # for most commits, so unclassified it would leave every deploy unjudged.
+  #
+  # Lane: `dast`, with the other host jobs off the commit's clock (see "The
+  # lanes" above). No verdict waits for this job. In `unit-chain` a tool
+  # build created with the commit would queue in front of `containers`, a
+  # gating scan. The timeouts are first figures for a small image, not yet
+  # measured; the timeout audit grades them once builds exist.
+  - name: deploy-tool
+    public: true
+    serial_groups: [dast]
+    on_success:
+      do:
+        - <<: *hub_report
+          input_mapping: { source: deploy-tool-source }
+          params: { <<: *hub_params, STAGE: package_deploy_tool, STATUS: success, TARGET_ENV: prod }
+    on_failure:
+      do:
+        - <<: *hub_report
+          input_mapping: { source: deploy-tool-source }
+          params: { <<: *hub_params, JOB: deploy-tool, STAGE: package_deploy_tool, STATUS: failed, TARGET_ENV: prod }
+    on_error:
+      do:
+        - <<: *hub_report
+          input_mapping: { source: deploy-tool-source }
+          params: { <<: *hub_params, JOB: deploy-tool, STAGE: package_deploy_tool, STATUS: errored, TARGET_ENV: prod }
+    on_abort:
+      do:
+        - <<: *hub_report
+          input_mapping: { source: deploy-tool-source }
+          params: { <<: *hub_params, STAGE: package_deploy_tool, STATUS: aborted, TARGET_ENV: prod }
+    plan:
+      - get: deploy-tool-source
+        attempts: *retry_fetch
+        trigger: true
+      - get: kaniko
+        attempts: *retry_fetch
+      - get: trivy
+        attempts: *retry_fetch
+
+      # As in `build`: kaniko's image is busybox with no git, so the SHA is
+      # computed here and handed over as a file. `build`'s cap, for `build`'s
+      # reason: it counts the container start wait.
+      - task: resolve-sha
+        tags: [thehub]
+        container_limits: {cpu: 512}
+        timeout: 15m
+        input_mapping: { source: deploy-tool-source }
+        config:
+          platform: linux
+          image_resource: *ci_tools
+          inputs: [{ name: source }]
+          outputs: [{ name: meta }]
+          run:
+            path: bash
+            args:
+              - -ec
+              - |
+                set -euo pipefail
+                git -C source rev-parse HEAD | tr -d '\n' > meta/sha
+                echo "Building deploy-tool/ at $(cat meta/sha)"
+
+      - task: kaniko
+        tags: [thehub]
+        container_limits: {cpu: 512}
+        timeout: 30m
+        image: kaniko
+        input_mapping: { source: deploy-tool-source }
+        config:
+          platform: linux
+          inputs: [{ name: source }, { name: meta }]
+          outputs: [{ name: built }]
+          params:
+            REGISTRY: ((registry))
+          run:
+            path: /busybox/sh
+            args:
+              - -ec
+              - |
+                SHA=$(cat meta/sha)
+                REF="${REGISTRY}/estate/stack-deploy:${SHA}"
+                # A commit that deletes deploy-tool/ matches the path filter too.
+                if [ ! -f source/deploy-tool/Dockerfile ]; then
+                  echo "kaniko: this commit has no deploy-tool/Dockerfile to build (TheHub #63480)" >&2
+                  exit 1
+                fi
+                # The context is deploy-tool/, the Dockerfile's own folder, so
+                # the build sees the tool's files and nothing else of TheHub.
+                # The label names the commit inside the image as well as on its
+                # tag (what HUB_BUILD_SHA does for `build`). The last three
+                # flags are `build`'s: plain HTTP to the registry, one snapshot,
+                # and --compressed-caching=false (TheHub #61246, #62896), or
+                # kaniko holds each layer compressed in memory and is SIGKILLed
+                # at the snapshot. Flags only between the continuations below:
+                # a comment inside a continued command is joined onto it.
+                /kaniko/executor \
+                  --context source/deploy-tool \
+                  --dockerfile source/deploy-tool/Dockerfile \
+                  --label "org.opencontainers.image.revision=${SHA}" \
+                  --destination "$REF" \
+                  --digest-file built/digest \
+                  --insecure --skip-tls-verify \
+                  --single-snapshot \
+                  --compressed-caching=false
+                # [TheHub #62515] Shell builtins only from here on: kaniko
+                # builds into this container's root filesystem and takes
+                # /busybox with it. A digest that is not sha256:<64 hex> fails
+                # the build here, by name.
+                DIGEST=
+                read -r DIGEST < built/digest || true
+                HEX=${DIGEST#sha256:}
+                case "$HEX" in
+                  "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+                esac
+                case "${#HEX}" in
+                  64) ;;
+                  *)
+                    echo "kaniko: ${REF} was built but built/digest holds '${DIGEST}', not sha256:<64 hex>, so nothing can name the image (TheHub #62515)" >&2
+                    exit 1
+                    ;;
+                esac
+                echo "kaniko: built ${REF} (${DIGEST}); scan-image prints its digest line if the scan passes"
+
+      - task: scan-image
+        tags: [thehub]
+        container_limits: {cpu: 512}
+        timeout: 30m
+        image: trivy
+        config:
+          platform: linux
+          inputs: [{ name: meta }, { name: built }]
+          # infra/reason: a scan that could not run reports `errored`, not
+          # `failed` (hub_report reads it).
+          outputs: [{ name: infra }]
+          params:
+            REGISTRY: ((registry))
+          run:
+            path: sh
+            args:
+              - -ec
+              - |
+                SHA=$(cat meta/sha)
+                REPO="${REGISTRY}/estate/stack-deploy"
+                DIGEST=
+                read -r DIGEST < built/digest || true
+                HEX=${DIGEST#sha256:}
+                case "$HEX" in
+                  "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+                esac
+                if [ "${#HEX}" -ne 64 ]; then
+                  echo "scan-image: built/digest holds '${DIGEST}', not sha256:<64 hex>, so there is nothing to scan (TheHub #63480)" >&2
+                  exit 1
+                fi
+                # By digest, not by tag: the tag can move between the push and
+                # the scan, the digest is the bytes kaniko pushed. `--insecure`
+                # is the registry's plain HTTP, as in `containers`. Exit 3 means
+                # "found": trivy's own errors exit 1, and the two must not read
+                # alike.
+                echo "Scanning ${REPO}@${DIGEST}"
+                rc=0
+                trivy image "${REPO}@${DIGEST}" \
+                  --insecure \
+                  --scanners vuln \
+                  --severity CRITICAL \
+                  --ignore-unfixed \
+                  --exit-code 3 \
+                  --format table \
+                  --quiet \
+                  --parallel 1 \
+                  --timeout 20m || rc=$?
+                case "$rc" in
+                  0) ;;
+                  3)
+                    echo "::error::${REPO}@${DIGEST} has a CRITICAL vulnerability with a published fix (listed above), so its digest line is not printed. Rebuild it on patched images."
+                    exit 1
+                    ;;
+                  *)
+                    reason="NOT A VERDICT: trivy exited ${rc} before it judged ${REPO}@${DIGEST}, so the image is unscanned, not clean. Re-run the build (TheHub #63480)."
+                    echo "::error:: ${reason}"
+                    printf '%s\n' "$reason" > infra/reason
+                    exit "$rc"
+                    ;;
+                esac
+                # The one line a reader takes the digest from: built, pushed and
+                # scanned clean. Printed once, last.
+                echo "pushed ${REPO}:${SHA} at ${DIGEST}"
 
   # == Stage 3: security ====================================================
   #
