@@ -207,8 +207,10 @@ def deploy(
     mk = tree / "deploy" / "mykronos"
     mk.mkdir(parents=True, exist_ok=True)
     (tree / "backend").mkdir(exist_ok=True)
-    for name in ("deploy.ps1", "DeployLock.ps1", "DeployVerdict.ps1", "DeployWatch.ps1"):
+    for name in ("deploy.ps1", "DeployLock.ps1", "DeployVerdict.ps1", "DeployWatch.ps1",
+                 "StackDeployClient.ps1"):
         shutil.copy(HERE / name, mk / name)
+    shutil.copy(HERE.parent / "OperatorEndpoint.ps1", tree / "deploy" / "OperatorEndpoint.ps1")
     operator_config = tmp_path / "endpoints.psd1"
     operator_config.unlink(missing_ok=True)
     stack_state = tmp_path / "stack-world.json"

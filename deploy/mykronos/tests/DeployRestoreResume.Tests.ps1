@@ -41,9 +41,12 @@ BeforeAll {
     $mk = Join-Path $script:Base 'tree/deploy/mykronos'
     New-Item -ItemType Directory -Path $mk -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $script:Base 'tree/backend') -Force | Out-Null
-    foreach ($f in @('deploy.ps1', 'DeployLock.ps1', 'DeployWatch.ps1', 'DeployVerdict.ps1')) {
+    foreach ($f in @('deploy.ps1', 'DeployLock.ps1', 'DeployWatch.ps1', 'DeployVerdict.ps1', 'StackDeployClient.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../$f") -Destination (Join-Path $mk $f)
     }
+    # [TheHub #63477] The deploy target's reader needs this beside it; the
+    # operator config is a file that does not exist, so the target is local.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../OperatorEndpoint.ps1') -Destination (Join-Path $script:Base 'tree/deploy/OperatorEndpoint.ps1')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PublishedConcourse.ps1') -Destination (Join-Path $mk 'ConcourseRead.ps1')
     Set-Content -LiteralPath (Join-Path $script:Base 'tree/backend/.env') -Encoding ascii `
         -Value "MYKRONOS_VIEWER_TOKEN=$($script:Token)"
@@ -59,6 +62,7 @@ $global:World = Get-Content -Raw -LiteralPath $WorldPath | ConvertFrom-Json -AsH
 $global:CallsFile = Join-Path $OutDir 'docker-calls.log'
 $env:MYKRONOS_DEPLOY_LOCK_DIR = $global:World.lockDir
 $env:MYKRONOS_DEPLOY_LOCK_TOKEN = $null
+$env:MYKRONOS_OPERATOR_CONFIG = Join-Path $OutDir 'no-endpoints.psd1'
 function global:Start-Sleep { }
 function global:Invoke-RestMethod { throw 'fake host: no network' }
 function global:Invoke-WebRequest { throw 'fake host: no network' }

@@ -104,6 +104,11 @@ def deploy(
     shutil.copy(SCRIPT.parent / "DeployVerdict.ps1",
                 tree / "deploy" / "mykronos" / "DeployVerdict.ps1")
     shutil.copy(PUBLISHED_CONCOURSE, tree / "deploy" / "mykronos" / "ConcourseRead.ps1")
+    # [TheHub #63477] The deploy target's reader, and the operator config it
+    # reads: a file that does not exist, so the target is local.
+    shutil.copy(SCRIPT.parent / "StackDeployClient.ps1",
+                tree / "deploy" / "mykronos" / "StackDeployClient.ps1")
+    shutil.copy(SCRIPT.parent.parent / "OperatorEndpoint.ps1", tree / "deploy" / "OperatorEndpoint.ps1")
     (tree / "backend" / ".env").write_text(env, encoding="utf-8")
     fixture = tmp_path / "answers.json"
     fixture.write_text(json.dumps(answers), encoding="utf-8")
@@ -116,6 +121,7 @@ def deploy(
     no_start = "" if start else "-NoStart"
     program = f"""
 $env:MYKRONOS_DEPLOY_LOCK_DIR = '{tmp_path / "deploy.lock"}'
+$env:MYKRONOS_OPERATOR_CONFIG = '{tmp_path / "no-endpoints.psd1"}'
 $global:Answers = @(Get-Content -Raw '{fixture}' | ConvertFrom-Json)
 $global:Asked = 0
 function Invoke-RestMethod {{
