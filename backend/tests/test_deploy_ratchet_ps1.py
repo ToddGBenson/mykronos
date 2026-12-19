@@ -108,7 +108,8 @@ def deploy(
     # reads: a file that does not exist, so the target is local.
     shutil.copy(SCRIPT.parent / "StackDeployClient.ps1",
                 tree / "deploy" / "mykronos" / "StackDeployClient.ps1")
-    shutil.copy(SCRIPT.parent.parent / "OperatorEndpoint.ps1", tree / "deploy" / "OperatorEndpoint.ps1")
+    shutil.copy(SCRIPT.parent.parent / "OperatorEndpoint.ps1",
+                tree / "deploy" / "OperatorEndpoint.ps1")
     (tree / "backend" / ".env").write_text(env, encoding="utf-8")
     fixture = tmp_path / "answers.json"
     fixture.write_text(json.dumps(answers), encoding="utf-8")

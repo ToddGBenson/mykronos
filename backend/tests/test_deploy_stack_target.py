@@ -120,7 +120,8 @@ class TestTheStackTargetDeploysThroughTheTool:
         assert r["code"] == 0, r["output"]
         healthz = [u for u in r["web"] if u.endswith("/healthz")]
         assert healthz and set(healthz) == {f"{HUB}/healthz"}
-        assert r["asked"] and all(u.startswith(f"{HUB}/api/oracle/deploy-gate?") for u in r["asked"])
+        gate = f"{HUB}/api/oracle/deploy-gate?"
+        assert r["asked"] and all(u.startswith(gate) for u in r["asked"])
         ledger_asked = {e.get("asked") for e in r["ledger"] if e.get("asked")}
         assert ledger_asked == {HUB}
 
