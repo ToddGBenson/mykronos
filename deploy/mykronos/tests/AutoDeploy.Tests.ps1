@@ -1079,3 +1079,66 @@ Describe 'deploy.ps1 -Fast binds the swap to the verdict and says how it ended i
         $script:WatchPs1R | Should -Match 'no result line'
     }
 }
+
+Describe 'Auto Deploy on the stack-deploy target (TheHub #63477)' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\StackDeployClient.ps1')
+        $script:WatchPs1S = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Watch-AutoDeploy.ps1') -Raw
+        $script:StackBack = [pscustomobject]@{ Backend = "sha256:$('3' * 64)"; Frontend = "sha256:$('4' * 64)"; BackendHex = ('3' * 64)
+            FrontendHex = ('4' * 64); BackendSha = $script:Prev; FrontendSha = $script:Prev }
+    }
+    It 'does not ask this host''s Vault or Docker VM: nothing runs here' {
+        $in = Get-GreenInput; $in.VaultSealed = $null; $in.VmFreeMB = $null; $in.RemoteTarget = $true
+        $d = Get-AutoDeployDecision @in
+        $d.Action | Should -Be 'Deploy'
+        $d.Checks | Should -Contain 'vault_not_here'
+        $d.Checks | Should -Contain 'vm_memory_not_here'
+        $local = Get-GreenInput; $local.VaultSealed = $null
+        (Get-AutoDeployDecision @local).Reason | Should -Be 'vault_unread'
+    }
+    It 'refuses -NoFast: only deploy.ps1 -Fast deploys to the stack host' {
+        $in = Get-GreenInput; $in.Fast = $false; $in.RemoteTarget = $true
+        $d = Get-AutoDeployDecision @in
+        $d.Action | Should -Not -Be 'Deploy'
+        @($d.Reasons | ForEach-Object { $_.Code }) | Should -Contain 'remote_needs_fast'
+    }
+    It 'never asks for a -Restore rollback: deploy.ps1 switched back itself, and the rest needs a person' {
+        $r = [pscustomobject]@{ outcome = 'switch_back_failed'; target = 'stack-deploy' }
+        $o = Get-AutoDeployOutcome -Code 1 -DeployResult $r -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true
+        $o.Result | Should -Be 'failed'
+        $o.Counted | Should -BeTrue
+        $o.Rollback | Should -BeFalse
+        $o.Why | Should -Match 'a person is needed'
+        (Get-AutoDeployOutcome -Code 1 -DeployResult $r -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true).Rollback | Should -BeTrue
+        $back = Get-AutoDeployOutcome -Code 1 -DeployResult ([pscustomobject]@{ outcome = 'switched_back'; target = 'stack-deploy' }) `
+            -HealthyOnNew $false -HealthyOnPrevious $true -PreviousKnown $true -RemoteTarget $true
+        $back.Result | Should -Be 'failed'; $back.Rollback | Should -BeFalse
+        $held = Get-AutoDeployOutcome -Code 0 -DeployResult ([pscustomobject]@{ outcome = 'held'; target = 'stack-deploy' }) `
+            -HealthyOnNew $true -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true
+        $held.Result | Should -Be 'success'
+        foreach ($k in @('stack_refused', 'stack_busy', 'stack_unreachable', 'target_invalid')) {
+            $n = Get-AutoDeployOutcome -Code 1 -PreMoveRefusal $k -HealthyOnNew $false -HealthyOnPrevious $true -PreviousKnown $true -RemoteTarget $true
+            $n.Result | Should -Be 'not_attempted' -Because $k
+            $n.Counted | Should -BeFalse -Because $k
+        }
+    }
+    It 'reads the way back and the rollback supply from the stack host''s status' {
+        $t = [pscustomobject]@{ Kind = 'stack-deploy'; Remote = $true }
+        Get-AutoDeployWayBack -Target $t -StackWayBack $script:StackBack | Should -BeTrue
+        Get-AutoDeployWayBack -Target $t -StackWayBack $null | Should -BeFalse
+        $s = Get-AutoDeployStackRollback -StackWayBack $script:StackBack -Running $script:Prev
+        $s.Available | Should -BeTrue; $s.Tag | Should -Be $script:Prev
+        (Get-AutoDeployStackRollback -StackWayBack $null -Running $script:Prev).Available | Should -BeFalse
+        (Get-AutoDeployStackRollback -StackWayBack $null -Running $null).Available | Should -BeNullOrEmpty
+    }
+    It 'the watcher reads the target first, asks the stack host on it, and the ratchet where production runs' {
+        $script:WatchPs1S | Should -Match "\. \(Join-Path \`$here 'StackDeployClient\.ps1'\)"
+        $script:WatchPs1S | Should -Match '\$stackTarget = Get-MykronosDeployTarget'
+        $script:WatchPs1S | Should -Match '\$stackWayBack = Get-StackDeployWayBack -Target \$stackTarget'
+        $script:WatchPs1S | Should -Match "-EnvPath \(Join-Path \`$repoRoot 'backend\\\.env'\) -PlatformUrl \`$stackTarget\.PlatformUrl"
+        $script:WatchPs1S | Should -Match '-Mode \$Mode -RemoteTarget \$remote'
+        $script:WatchPs1S | Should -Match '\$after = \$\(if \(\$remote\) \{ Get-StackDeployStackState -Target \$stackTarget \} else \{ Get-StackState \}\)'
+        $script:WatchPs1S | Should -Match "-RemoteTarget \(\`$remote -or \(\`$deployResult -and `"\`$\(\`$deployResult\.target\)`" -eq 'stack-deploy'\)\)"
+        $script:WatchPs1S.IndexOf('$stackTarget = Get-MykronosDeployTarget') | Should -BeLessThan $script:WatchPs1S.IndexOf('$promote = Get-PromotedSha')
+    }
+}
