@@ -101,6 +101,16 @@ Describe 'the deploy target is a setting in the operator config file (ADR 3.5)' 
         { Get-MykronosDeployTarget -Path (New-Config @{ MykronosDeployTarget = 'stack-deploy'; MykronosStackDeployAlias = 'stack-test'; MykronosStackDeploySsh = (Join-Path $TestDrive 'no-ssh.exe') }) } |
             Should -Throw '*does not exist*'
     }
+    It 'takes the ssh config file that defines the alias, for an account whose profile has none' {
+        $sshCfg = Join-Path $TestDrive 'task-ssh-config'
+        Set-Content -LiteralPath $sshCfg -Value 'Host stack-test' -Encoding ascii
+        $t = Get-MykronosDeployTarget -Path (New-Config @{ MykronosDeployTarget = 'stack-deploy'; MykronosStackDeployAlias = 'stack-test'; MykronosStackDeploySsh = $script:Stub; MykronosStackDeploySshConfig = $sshCfg })
+        $t.SshConfig | Should -Be $sshCfg
+        (Get-MykronosDeployTarget -Path (New-Config @{ MykronosDeployTarget = 'stack-deploy'; MykronosStackDeployAlias = 'stack-test'; MykronosStackDeploySsh = $script:Stub })).SshConfig |
+            Should -BeNullOrEmpty
+        { Get-MykronosDeployTarget -Path (New-Config @{ MykronosDeployTarget = 'stack-deploy'; MykronosStackDeployAlias = 'stack-test'; MykronosStackDeploySsh = $script:Stub; MykronosStackDeploySshConfig = '<path to the ssh config>' }) } |
+            Should -Throw '*not an ssh config file that exists*'
+    }
     It 'refuses a target it does not know rather than reading it as local' {
         { Get-MykronosDeployTarget -Path (New-Config @{ MykronosDeployTarget = 'Stack-Deploy' }) } | Should -Throw '*nothing deploys*'
         { Get-MykronosDeployTarget -Path (New-Config @{ MykronosDeployTarget = 'remote' }) } | Should -Throw '*nothing deploys*'
@@ -168,6 +178,18 @@ Describe 'the grammar is checked before anything is sent (ADR 2.2)' {
         $call | Should -Contain 'StrictHostKeyChecking=yes'
         $call[-2] | Should -BeExactly 'stack-test'
         $call[-1] | Should -BeExactly 'status mykronos-backend'
+        $call | Should -Not -Contain '-F'
+    }
+    It 'reads the alias from the configured ssh config with -F, before every other argument' {
+        $t = New-World
+        $sshCfg = Join-Path $TestDrive 'task-ssh-config'
+        Set-Content -LiteralPath $sshCfg -Value 'Host stack-test' -Encoding ascii
+        $t.SshConfig = $sshCfg
+        (Get-StackDeployStatus -Target $t -Service mykronos-frontend).Ok | Should -BeTrue
+        $call = @(@((Get-World).calls)[0])
+        $call[0] | Should -BeExactly '-F'
+        $call[1] | Should -BeExactly $sshCfg
+        $call[-2] | Should -BeExactly 'stack-test'
     }
 }
 
