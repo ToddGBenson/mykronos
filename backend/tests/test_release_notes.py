@@ -215,6 +215,16 @@ class TestDeployAsksOnlyAfterAConfirmedDeploy:
         assert helper < text.index(fast) < text.index("\n}", helper)
         completes = [line.strip() for line in text.splitlines()
                      if "Complete-ConfirmedDeploy " in line and "function" not in line]
-        assert completes == ["Complete-ConfirmedDeploy -Sha $Tag -PreviousSha $previousSha"]
-        assert text.index('Write-Host "WATCH HELD: ') < text.index(completes[0])
+        call = "Complete-ConfirmedDeploy -Sha $Tag -PreviousSha $previousSha"
+        # [TheHub #63477] One call per path: the stack host's release holding
+        # (its own -Fast block, which refuses -Restore before anything moves),
+        # then this host's 15-minute watch holding.
+        assert completes == [call, call]
+        stack = text.index("if ($Fast -and $stackTarget.Remote) {")
+        stack_end = text.index("# [TheHub #62424] By digest", stack)
+        first = text.index(call)
+        second = text.index(call, first + 1)
+        assert stack < text.index('Write-Host "HELD on the stack host: ') < first < stack_end
+        assert text.index('Write-Host "WATCH HELD: ') < second
         assert "if ($Fast -and $Restore) {" in text
+        assert "if (-not $Fast -or $Restore -or $NoStart -or $MigrateFrom) {" in text
