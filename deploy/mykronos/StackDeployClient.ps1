@@ -26,6 +26,12 @@
         MykronosStackDeploySsh    optional: the ssh client. Windows' own
                                   OpenSSH by default, the one that talks to
                                   the Windows ssh-agent.
+        MykronosStackDeploySshConfig
+                                  optional: the ssh config file that defines
+                                  the alias (`ssh -F`), for an account whose
+                                  profile holds none, such as the Auto Deploy
+                                  task's own account. Absent: the account's
+                                  own ~/.ssh/config.
 
     THE GRAMMAR (the tool's forced command takes exactly this, and so does
     this client, before anything is sent):
@@ -119,7 +125,7 @@ function Get-MykronosDeployTarget {
             "'stack-deploy' (the stack host's deploy tool); nothing deploys on a target this script does not know.")
     }
     if ($kind -ceq 'local') {
-        return [pscustomobject]@{ Kind = 'local'; Remote = $false; Alias = $null; Ssh = $null
+        return [pscustomobject]@{ Kind = 'local'; Remote = $false; Alias = $null; Ssh = $null; SshConfig = $null
             PlatformUrl = $script:StackDeployLocalPlatformUrl; Healthz = $null; Source = $Path }
     }
     $alias = ''
@@ -137,7 +143,14 @@ function Get-MykronosDeployTarget {
     if ($ssh -match '[<>]' -or -not (Test-Path -LiteralPath $ssh -PathType Leaf)) {
         throw "The ssh client for the stack-deploy target ($ssh, from $Path or the default) does not exist."
     }
-    return [pscustomobject]@{ Kind = 'stack-deploy'; Remote = $true; Alias = $alias; Ssh = $ssh
+    $sshConfig = $null
+    if ($data.ContainsKey('MykronosStackDeploySshConfig') -and "$($data['MykronosStackDeploySshConfig'])".Trim()) {
+        $sshConfig = "$($data['MykronosStackDeploySshConfig'])".Trim()
+        if ($sshConfig -match '[<>]' -or -not (Test-Path -LiteralPath $sshConfig -PathType Leaf)) {
+            throw "MykronosStackDeploySshConfig in $Path ($sshConfig) is not an ssh config file that exists."
+        }
+    }
+    return [pscustomobject]@{ Kind = 'stack-deploy'; Remote = $true; Alias = $alias; Ssh = $ssh; SshConfig = $sshConfig
         PlatformUrl = $script:StackDeployPlatformUrl; Healthz = $script:StackDeployHealthz; Source = $Path }
 }
 
@@ -269,6 +282,7 @@ function Invoke-StackDeploy {
     # the host key is the pinned one or nothing. These override the ssh config.
     $sshArgs = @('-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ClearAllForwardings=yes',
         '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4', $Target.Alias, $command)
+    if ($Target.SshConfig) { $sshArgs = @('-F', $Target.SshConfig) + $sshArgs }
     $ErrorActionPreference = 'Continue'
     $out = @()
     $err = @()

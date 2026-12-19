@@ -27,4 +27,16 @@
     # CONCOURSE_CA_CERT in the environment override the pair for one run.
     # ConcourseUrl = 'https://192.0.2.20'
     # ConcourseCaCert = '<path to the operator CA, ca.crt>'
+
+    # Where deploy.ps1 -Fast deploys MyKronos (TheHub #63477), read by
+    # deploy/mykronos/StackDeployClient.ps1 from this FILE only, never the
+    # environment. Absent, the target is 'local': this host's Docker, as
+    # before. 'stack-deploy' is the stack host's deploy tool, over an ssh
+    # alias whose host, user, key and pinned host key live in that ssh config
+    # (MykronosStackDeploySshConfig, or the account's own ~/.ssh/config).
+    # The ssh client defaults to Windows' own OpenSSH.
+    # MykronosDeployTarget = 'stack-deploy'
+    # MykronosStackDeployAlias = '<ssh config alias>'
+    # MykronosStackDeploySshConfig = '<path to the ssh config that defines the alias>'
+    # MykronosStackDeploySsh = 'C:\Windows\System32\OpenSSH\ssh.exe'
 }
