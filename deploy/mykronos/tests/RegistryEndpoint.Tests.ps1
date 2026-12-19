@@ -59,9 +59,18 @@ Describe 'Get-RegistryEndpoint: one registry setting, https unless it is this ho
         $e.Source | Should -Be 'the -Registry parameter'
     }
 
-    It 'has no environment source: a value nobody sees in the command never picks the registry' {
+    It 'reads no environment variable for the value: MYKRONOS_REGISTRY never picks the registry' {
         $env:MYKRONOS_REGISTRY = 'other.example.test'
         (Get-RegistryEndpoint).Registry | Should -Be 'localhost:5000'
+    }
+
+    It 'reads the file MYKRONOS_OPERATOR_CONFIG names, and says which file in Source (review N2)' {
+        $other = Join-Path $TestDrive 'other-endpoints.psd1'
+        Set-Content -LiteralPath $other -Encoding ascii -Value "@{ Registry = 'reg.example.test:5000' }"
+        $env:MYKRONOS_OPERATOR_CONFIG = $other
+        $e = Get-RegistryEndpoint
+        $e.Registry | Should -Be 'reg.example.test:5000'
+        $e.Source | Should -Be "$other (Registry)"
     }
 
     It 'asks <Value> over plain http: it is this host' -TestCases @(

@@ -366,8 +366,15 @@ function Get-RegistryEndpoint {
            Registry.
         3. The default: $script:RegistryDefault, today's registry on this host.
 
-      There is no environment variable: a value nobody can see in the command
-      would choose where production's images come from.
+      No environment variable names the registry itself (MYKRONOS_REGISTRY
+      is not read): a value nobody can see in the command would choose
+      where production's images come from. The FILE can be redirected:
+      MYKRONOS_OPERATOR_CONFIG (Get-OperatorConfigPath) points every
+      operator setting at another file, so a process that sets it chooses
+      the file this value is read from. What bounds that: every pull is by
+      a digest CI recorded, so the registry decides availability, never
+      content; and deploy.ps1 prints the registry and the file it came from
+      (Source) before anything is pulled.
 
       THE SCHEME FOLLOWS THE HOST, it is never set: the API is asked over
       plain http only on this host (localhost, 127.x.x.x, [::1],

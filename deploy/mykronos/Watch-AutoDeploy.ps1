@@ -144,10 +144,6 @@ $here = $PSScriptRoot
 # only), so the decision asks -Fast's pre-move questions before it runs it.
 . (Join-Path $here 'DeployVerdict.ps1')
 . (Join-Path $here 'DeployWatch.ps1')
-# [TheHub #63474] -Registry for one run, else the operator's setting
-# (Get-RegistryEndpoint, through AutoDeploy.ps1); an unfit one stops here.
-$Registry = (Get-RegistryEndpoint -Registry $Registry).Registry
-
 if (-not $StateDir) { $StateDir = Join-Path $env:LOCALAPPDATA 'mykronos\auto-deploy' }
 if (-not $HubTokenFile) { $HubTokenFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.token' }
 if (-not $TheHubLockDir) { $TheHubLockDir = Join-Path $env:LOCALAPPDATA 'Temp\thehub-deploy.lock' }
@@ -280,6 +276,22 @@ function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha) {
     Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'stuck'; mode = $Mode; reason = $Reason; sha = $Sha
         ticks = $streak.Count; detail = $Detail; hub = $hub; incident = $incident }
     Write-Host "STUCK $Reason for $($streak.Count) ticks" -ForegroundColor Red
+}
+
+# [TheHub #63474] -Registry for one run, else the operator's setting
+# (Get-RegistryEndpoint, through AutoDeploy.ps1). [review N7] Read here, once
+# the state directory, decisions.jsonl and the streak exist: an unfit setting
+# is a recorded skip that counts toward the stuck alert, never a tick that
+# ends with no record. The message names the source, never the value.
+try {
+    $Registry = (Get-RegistryEndpoint -Registry $Registry).Registry
+} catch {
+    $why = "the registry setting is unfit: $($_.Exception.Message)"
+    Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'decision'; mode = $Mode; action = 'Skip';
+        reason = 'registry_setting'; detail = $why }
+    Write-Host "SKIP registry_setting: $why" -ForegroundColor Yellow
+    Invoke-StreakTick -Reason 'registry_setting' -Detail $why -Sha $null
+    exit 3
 }
 
 # ---------------------------------------------------------------- collect
