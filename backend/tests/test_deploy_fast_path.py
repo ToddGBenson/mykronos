@@ -177,6 +177,7 @@ def deploy(
     running_image: str = NEW_BACK_ID, image_unreadable_after_swap: bool = False,
     pulled_id_unreadable: bool = False, superseded_at: int = 0, tag_throws: bool = False,
     tag_moved: bool = False, ledger_lines: list[dict[str, Any]] | None = None,
+    registry_setting: str | None = None,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -197,6 +198,8 @@ def deploy(
     pushed again after publish, so a pull BY TAG gets an image stamped OTHER;
     by digest, BACK is still SHA. `ledger_lines` are written to the ledger
     before the run (a restore needs the deploy it rolls back).
+    `registry_setting` [TheHub #63474] is the operator file's `Registry`;
+    the run reads a scratch operator file, never the operator's own.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
@@ -204,6 +207,11 @@ def deploy(
     (tree / "backend").mkdir(exist_ok=True)
     for name in ("deploy.ps1", "DeployLock.ps1", "DeployVerdict.ps1", "DeployWatch.ps1"):
         shutil.copy(HERE / name, mk / name)
+    shutil.copy(HERE.parent / "OperatorEndpoint.ps1", tree / "deploy" / "OperatorEndpoint.ps1")
+    operator_config = tmp_path / "endpoints.psd1"
+    operator_config.unlink(missing_ok=True)
+    if registry_setting is not None:
+        operator_config.write_text(f"@{{ Registry = '{registry_setting}' }}\n", encoding="ascii")
     world_path = tmp_path / "world.json"
     world_path.write_text(json.dumps(w), encoding="utf-8")
     reads = tmp_path / "reads.txt"
@@ -234,6 +242,7 @@ def deploy(
     ps_bool = {True: "$true", False: "$false"}
     program = f"""
 $env:MYKRONOS_DEPLOY_LOCK_DIR = '{tmp_path / "deploy.lock"}'
+$env:MYKRONOS_OPERATOR_CONFIG = '{operator_config}'
 $global:Answers = @(Get-Content -Raw '{answers_path}' | ConvertFrom-Json)
 $global:Asked = 0
 $global:Access = @(Get-Content -Raw '{access_path}' | ConvertFrom-Json)
@@ -535,6 +544,30 @@ class TestAGreenVerdictSwapsAtOnceAndWatches:
         assert r["code"] == 0, r["output"]
         assert f"pull localhost:5000/mykronos-backend@{BACK}" in r["docker"]
         assert not any("ghcr.io" in c for c in r["docker"])
+
+    def test_without_a_registry_it_pulls_from_the_operators_registry_setting(
+        self, tmp_path: Path,
+    ) -> None:
+        """[TheHub #63474] G9b: after runbook step 2 the images are in another
+        host's registry; -Fast takes it from the operator's one setting."""
+        r = deploy(tmp_path, world(), start=False, registry=None,
+                   registry_setting="registry.example.test")
+
+        assert r["code"] == 0, r["output"]
+        assert [c for c in r["docker"] if c.startswith("pull ")] == [
+            f"pull registry.example.test/mykronos-backend@{BACK}",
+            f"pull registry.example.test/mykronos-frontend@{FRONT}",
+        ]
+
+    def test_an_unfit_registry_setting_refuses_before_anything_moves(self, tmp_path: Path) -> None:
+        """A scheme, a credential or a path is not a registry; the value is
+        never printed (it might carry a credential)."""
+        r = deploy(tmp_path, world(), start=False, registry=None,
+                   registry_setting="https://ci:s3cret@registry.example.test")
+
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=registry_setting" in r["output"], r["output"]
+        assert moved(r["docker"]) == []
+        assert "s3cret" not in r["output"]
 
     def test_no_start_pulls_by_digest_and_changes_nothing_running(self, tmp_path: Path) -> None:
         r = deploy(tmp_path, world(), start=False)

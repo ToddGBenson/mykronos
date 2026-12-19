@@ -243,7 +243,10 @@ param(
     # [TheHub #62970] The LAN registry the pipeline pushes to, and the only
     # one whose digests a publish record names. Every pull is by digest, so a
     # registry here decides availability, never content.
-    [string]$Registry = "localhost:5000",
+    # [TheHub #63474] Empty is the operator's ONE registry setting
+    # (Get-RegistryEndpoint in deploy\OperatorEndpoint.ps1, key Registry),
+    # today's localhost:5000 when the file names none. Pass it for one run.
+    [string]$Registry = "",
     # Which published image to deploy. REQUIRED, and a commit sha (D-125).
     #
     # There is no default and `latest` is no longer a thing to pass. `:latest`
@@ -364,6 +367,19 @@ function Stop-BeforeMove {
 
 $backendEnv = Join-Path $here "..\..\backend\.env"
 if (-not (Test-Path $backendEnv)) { Stop-BeforeMove -Kind "env_missing" -Message "Missing $backendEnv" }
+
+# [TheHub #63474] WHICH REGISTRY: -Registry for one run, else the operator's
+# setting, else today's localhost:5000. Read once, before the gate is asked or
+# anything is pulled, so moving the registry (G9 runbook step 2) is a change
+# of value, not of code. An unfit value refuses here, its value unprinted.
+try {
+    . (Join-Path $here "..\OperatorEndpoint.ps1")
+    $registryEndpoint = Get-RegistryEndpoint -Registry $Registry
+} catch {
+    Stop-BeforeMove -Kind "registry_setting" -Message "The registry setting: $($_.Exception.Message)"
+}
+$Registry = $registryEndpoint.Registry
+Write-Host "Registry: $Registry (from $($registryEndpoint.Source))"
 
 function Read-EnvValue {
     param([string]$Path, [string]$Key)
@@ -1508,7 +1524,7 @@ if ($Fast) {
         docker pull "$Registry/$name@$($fastImages[$name])"
         if ($LASTEXITCODE -ne 0) {
             Stop-BeforeMove -Kind "pull_failed" -Message ("Could not pull $Registry/$name@$($fastImages[$name]). " +
-                "The verdict names the digest the pipeline pushed to the LAN registry; is -Registry localhost:5000?")
+                "The verdict names the digest the pipeline pushed to the LAN registry; is it $Registry (the Registry setting, or -Registry)?")
         }
     }
     foreach ($name in $fastImages.Keys) {
@@ -1563,7 +1579,7 @@ foreach ($name in $publishedImages.Keys) {
                     "Could not pull $Registry/$name@$($publishedImages[$name]).",
                     "",
                     "  * The publish record names the digest the pipeline pushed to the LAN",
-                    "    registry. Is -Registry the registry it pushed to (localhost:5000)?",
+                    "    registry. Is $Registry the registry it pushed to (the Registry setting, or -Registry)?",
                     "  * Is the registry up? docker ps --filter name=mykronos-registry"
                 )) -join [Environment]::NewLine)
     }

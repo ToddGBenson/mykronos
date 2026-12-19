@@ -119,6 +119,10 @@
 $script:PreMoveRefusalMarker = 'DEPLOY-PRE-MOVE-REFUSAL'
 $script:DeployLockExitCode = 75
 
+# [TheHub #63474] The registry is the operator's one setting
+# (Get-RegistryEndpoint), the one deploy.ps1 reads.
+. (Join-Path $PSScriptRoot '..\OperatorEndpoint.ps1')
+
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
@@ -923,18 +927,27 @@ function Get-RollbackImage {
         image inspect). The tag may be the full sha or a prefix a hand
         deploy used, so the local tags are searched for either.
         Returns Available ($true, $false, $null = could not ask), Tag, Detail.
+        [TheHub #63474] An empty -Registry is the operator's setting
+        (Get-RegistryEndpoint), and the registry's API is asked over https
+        unless it is this host. An unfit setting is "could not ask".
     #>
     param(
         [string]$Sha,
-        [string]$Registry = 'localhost:5000',
+        [string]$Registry = '',
         [string[]]$Images = @('mykronos-backend', 'mykronos-frontend')
     )
     function Format-Answer($Available, [string]$Tag, [string]$Detail) {
         return [pscustomobject]@{ Available = $Available; Tag = $Tag; Detail = $Detail }
     }
     if (-not $Sha) { return (Format-Answer $null $null 'no running sha') }
-    # ::1 resets on this host; the registry answers on 127.0.0.1.
-    $api = 'http://' + ($Registry -replace '^localhost', '127.0.0.1')
+    try {
+        $endpoint = Get-RegistryEndpoint -Registry $Registry
+    } catch {
+        return (Format-Answer $null $null "the registry setting is unfit: $($_.Exception.Message)")
+    }
+    $Registry = $endpoint.Registry
+    # http on this host only, localhost as 127.0.0.1 (::1 resets here); https elsewhere.
+    $api = $endpoint.ApiBase
     $accept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, ' +
         'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
     $tag = $null

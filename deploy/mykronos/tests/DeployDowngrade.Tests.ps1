@@ -68,6 +68,9 @@ BeforeAll {
     # [TheHub #62970] The publish record the pull is bound to, from a stand-in.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\DeployVerdict.ps1') -Destination (Join-Path $deployDir 'DeployVerdict.ps1')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PublishedConcourse.ps1') -Destination (Join-Path $deployDir 'ConcourseRead.ps1')
+    # [TheHub #63474] deploy.ps1 reads the registry setting; a TestDrive operator file, never the real one.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\OperatorEndpoint.ps1') -Destination (Join-Path $script:Tree 'deploy\OperatorEndpoint.ps1')
+    $script:OperatorConfig = Join-Path $script:Base 'endpoints.psd1'
     $script:LockDir = Join-Path $script:Base 'deploy.lock'
     $script:Deploy = Join-Path $deployDir 'deploy.ps1'
     $script:Ledger = Join-Path $deployDir 'deploy-risk-log.jsonl'
@@ -112,7 +115,8 @@ exit 1
         if ($LedgerBlocked) { New-Item -ItemType Directory -Path $script:Ledger -Force | Out-Null }
         $log = Join-Path $script:Base ("run-" + [guid]::NewGuid().ToString('N') + '.log')
         $saved = @{ PATH = $env:PATH; R = $env:STUB_RUNNING; L = $env:STUB_DOCKER_LOG; E = $env:STUB_EXEC_FAILS
-            RL = $env:STUB_RUNNING_LATER; SF = $env:STUB_SWITCH_FILE; LD = $env:MYKRONOS_DEPLOY_LOCK_DIR; LT = $env:MYKRONOS_DEPLOY_LOCK_TOKEN }
+            RL = $env:STUB_RUNNING_LATER; SF = $env:STUB_SWITCH_FILE; LD = $env:MYKRONOS_DEPLOY_LOCK_DIR; LT = $env:MYKRONOS_DEPLOY_LOCK_TOKEN
+            OC = $env:MYKRONOS_OPERATOR_CONFIG }
         try {
             $env:PATH = "$script:StubDir;$env:PATH"
             $env:STUB_RUNNING = $Running
@@ -122,12 +126,14 @@ exit 1
             $env:STUB_SWITCH_FILE = $script:SwitchFile
             $env:MYKRONOS_DEPLOY_LOCK_DIR = $script:LockDir
             $env:MYKRONOS_DEPLOY_LOCK_TOKEN = $null
+            $env:MYKRONOS_OPERATOR_CONFIG = $script:OperatorConfig
             & $script:Pwsh -NoProfile -NonInteractive -File $script:Deploy @DeployArgs *> $log
             $code = $LASTEXITCODE
         } finally {
             $env:PATH = $saved.PATH; $env:STUB_RUNNING = $saved.R; $env:STUB_DOCKER_LOG = $saved.L; $env:STUB_EXEC_FAILS = $saved.E
             $env:STUB_RUNNING_LATER = $saved.RL; $env:STUB_SWITCH_FILE = $saved.SF
             $env:MYKRONOS_DEPLOY_LOCK_DIR = $saved.LD; $env:MYKRONOS_DEPLOY_LOCK_TOKEN = $saved.LT
+            $env:MYKRONOS_OPERATOR_CONFIG = $saved.OC
         }
         $text = (Get-Content -LiteralPath $log -Raw)
         $kind = $null
