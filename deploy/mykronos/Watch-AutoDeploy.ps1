@@ -143,6 +143,11 @@ $here = $PSScriptRoot
 # only), so the decision asks -Fast's pre-move questions before it runs it.
 . (Join-Path $here 'DeployVerdict.ps1')
 . (Join-Path $here 'DeployWatch.ps1')
+# [TheHub #63477] Where deploy.ps1 deploys: this host's Docker (local) or the
+# stack host (stack-deploy), from the operator's private config. On the stack
+# host the running sha, the way back and the state after a deploy come from
+# the host's deploy tool, the same readers deploy.ps1 uses.
+. (Join-Path $here 'StackDeployClient.ps1')
 
 if (-not $StateDir) { $StateDir = Join-Path $env:LOCALAPPDATA 'mykronos\auto-deploy' }
 if (-not $HubTokenFile) { $HubTokenFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.token' }
@@ -281,13 +286,34 @@ function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha) {
 # ---------------------------------------------------------------- collect
 
 $tickStart = [DateTime]::UtcNow
+try {
+    $stackTarget = Get-MykronosDeployTarget
+} catch {
+    # Fail closed: a target that cannot be read is never read as "local".
+    $why = "the deploy target could not be read: $($_.Exception.Message)"
+    Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'decision'; mode = $Mode; action = 'Skip'; reason = 'target_invalid'; detail = $why }
+    Write-Host "SKIP target_invalid: $why" -ForegroundColor Yellow
+    Invoke-StreakTick -Reason 'target_invalid' -Detail $why -Sha $null
+    exit 3
+}
+$remote = [bool]$stackTarget.Remote
 $promote = Get-PromotedSha
 $mainHead = Get-MainHead -RepoRoot $repoRoot
+$stackWayBack = $null
+if ($remote) {
+    # One read of both services: the pair each runs and is pinned to (the way
+    # back and the rollback supply) and the backend's stamp (the running sha).
+    $stackWayBack = Get-StackDeployWayBack -Target $stackTarget
+    $running = $(if ($stackWayBack) { $stackWayBack.BackendSha } else { Get-StackDeployRunningSha -Target $stackTarget -Quiet })
+    $rollbackSupply = Get-AutoDeployStackRollback -StackWayBack $stackWayBack -Running $running
+} else {
 $running = Get-RunningSha
 $rollbackSupply = Get-RollbackImage -Sha $running -Registry $Registry
-# D-183: the ratchet's answer about the promoted sha over the running one.
+}
+# D-183: the ratchet's answer about the promoted sha over the running one,
+# asked where production runs (the target's platform).
 $ratchet = Get-RatchetAnswer -Sha $promote.Sha -Deployed $running `
-    -EnvPath (Join-Path $repoRoot 'backend\.env')
+    -EnvPath (Join-Path $repoRoot 'backend\.env') -PlatformUrl $stackTarget.PlatformUrl
 # [TheHub #62774] What deploy.ps1 -Fast would refuse before anything moves:
 # no clean stored verdict, or no way back. Asked by its own readers, read-only,
 # on every tick whose promoted sha differs from what runs. That is not rare: a
@@ -299,13 +325,14 @@ $fastVerdict = $null
 $wayBack = $null
 if (-not $NoFast -and $promote.Sha -and $running -and -not (Test-ShaMatch $promote.Sha $running)) {
     $fastVerdict = Get-AutoDeployFastVerdict -Sha $promote.Sha
-    $wayBack = Get-AutoDeployWayBack
+    $wayBack = Get-AutoDeployWayBack -Target $stackTarget -StackWayBack $stackWayBack
 }
 $lockPath = Get-MykronosDeployLockPath
 $lockHeld = Test-Path -LiteralPath $lockPath
 $otherHeld = Test-Path -LiteralPath $TheHubLockDir
-$sealed = Get-VaultSealed
-$vmFree = Get-VmFreeMB
+# This host's Vault and Docker VM: not asked when nothing runs here.
+$sealed = $(if ($remote) { $null } else { Get-VaultSealed })
+$vmFree = $(if ($remote) { $null } else { Get-VmFreeMB })
 $winFree = Get-WindowsFreeMB
 try {
     $attempts = @(Read-AutoDeployAttemptList -Path $attemptsFile)
@@ -323,9 +350,10 @@ try {
 $decision = Get-AutoDeployDecision -PromotedSha $promote.Sha -MainHead $mainHead -RunningSha $running `
     -LockHeld $lockHeld -OtherDeployRunning $otherHeld -VaultSealed $sealed -VmFreeMB $vmFree `
     -WindowsFreeMB $winFree -NowUtc $tickStart -Attempts $attempts -RollbackAvailable $rollbackSupply.Available `
-    -Ratchet $ratchet -Fast (-not $NoFast) -FastVerdict $fastVerdict -WayBack $wayBack -Mode $Mode
+    -Ratchet $ratchet -Fast (-not $NoFast) -FastVerdict $fastVerdict -WayBack $wayBack -Mode $Mode -RemoteTarget $remote
 
 $inputs = [ordered]@{
+    target = $stackTarget.Kind
     promoted_sha = $promote.Sha; promote_build = $promote.Build; main_head = $mainHead; running_sha = $running
     ratchet_allow = $(if ($ratchet) { $ratchet.allow } else { $null })
     ratchet_codes = $(if ($ratchet) { @($ratchet.reasons | ForEach-Object { $_.code }) } else { @() })
@@ -388,7 +416,7 @@ try {
 
     $code = Invoke-DeployScript -Tag $sha -LogPath $deployLog -RequireFullSha -Fast:(-not $NoFast)
     $deployEnd = [DateTime]::UtcNow
-    $after = Get-StackState
+    $after = $(if ($remote) { Get-StackDeployStackState -Target $stackTarget } else { Get-StackState })
     if ($SimulateFailedHealth) { Write-Host 'SimulateFailedHealth: treating the post-deploy check as failed.' -ForegroundColor Yellow }
     # A refusal before anything moved is said by deploy.ps1 itself: a failing
     # exit and one DEPLOY-PRE-MOVE-REFUSAL line (61644).
@@ -406,7 +434,8 @@ try {
     }
     $outcome = Get-AutoDeployOutcome -Code $code -PreMoveRefusal $preMove -DeployResult $deployResult -HealthyOnNew (Test-StackOn $after $sha) `
         -HealthyOnPrevious ([bool]$previous -and (Test-StackOn $after $previous)) `
-        -PreviousKnown ([bool]$previousTag) -Simulate ([bool]$SimulateFailedHealth)
+        -PreviousKnown ([bool]$previousTag) -Simulate ([bool]$SimulateFailedHealth) `
+        -RemoteTarget ($remote -or ($deployResult -and "$($deployResult.target)" -eq 'stack-deploy'))
     $result = $outcome.Result
     $rollback = 'not-needed'
     $rollbackCode = $null
@@ -414,6 +443,11 @@ try {
     if ($result -eq 'timeout') {
         $timedOut = $true
         $rollback = 'not-attempted (deploy.ps1 still running)'
+    } elseif ($result -eq 'failed' -and $remote) {
+        # [TheHub #63477] No -Restore on the stack host: deploy.ps1 switched
+        # back itself, and what it could not put back needs a person.
+        $rollback = $(if ($deployResult -and "$($deployResult.outcome)" -eq 'switched_back') { 'done by deploy.ps1 on the stack host (switched_back)' }
+            else { 'not here: the stack-deploy target has no -Restore; a person reads status on the stack host' })
     } elseif ($result -eq 'failed' -and -not $outcome.Rollback) {
         $rollback = 'impossible (no previous tag was recorded)'
     } elseif ($outcome.Rollback) {

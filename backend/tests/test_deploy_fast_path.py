@@ -177,6 +177,7 @@ def deploy(
     running_image: str = NEW_BACK_ID, image_unreadable_after_swap: bool = False,
     pulled_id_unreadable: bool = False, superseded_at: int = 0, tag_throws: bool = False,
     tag_moved: bool = False, ledger_lines: list[dict[str, Any]] | None = None,
+    stack: dict[str, Any] | None = None, platform_url: str | None = None,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -197,13 +198,30 @@ def deploy(
     pushed again after publish, so a pull BY TAG gets an image stamped OTHER;
     by digest, BACK is still SHA. `ledger_lines` are written to the ledger
     before the run (a restore needs the deploy it rolls back).
+    `stack` [TheHub #63477] makes the operator config's target the stack host:
+    the world StackDeployStub.ps1 answers `ssh` from (see that file). Without
+    it the config is a file that does not exist, so the target is local and
+    the host's own operator config is never read.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
     mk.mkdir(parents=True, exist_ok=True)
     (tree / "backend").mkdir(exist_ok=True)
-    for name in ("deploy.ps1", "DeployLock.ps1", "DeployVerdict.ps1", "DeployWatch.ps1"):
+    for name in ("deploy.ps1", "DeployLock.ps1", "DeployVerdict.ps1", "DeployWatch.ps1",
+                 "StackDeployClient.ps1"):
         shutil.copy(HERE / name, mk / name)
+    shutil.copy(HERE.parent / "OperatorEndpoint.ps1", tree / "deploy" / "OperatorEndpoint.ps1")
+    operator_config = tmp_path / "endpoints.psd1"
+    operator_config.unlink(missing_ok=True)
+    stack_state = tmp_path / "stack-world.json"
+    if stack is not None:
+        stub = tmp_path / "StackDeployStub.ps1"
+        shutil.copy(HERE / "tests" / "StackDeployStub.ps1", stub)
+        stack_state.write_text(json.dumps(stack), encoding="utf-8")
+        operator_config.write_text(
+            "@{\n    MykronosDeployTarget = 'stack-deploy'\n"
+            f"    MykronosStackDeployAlias = '{stack['alias']}'\n"
+            f"    MykronosStackDeploySsh = '{stub}'\n}}\n", encoding="utf-8")
     world_path = tmp_path / "world.json"
     world_path.write_text(json.dumps(w), encoding="utf-8")
     reads = tmp_path / "reads.txt"
@@ -231,9 +249,14 @@ def deploy(
     args = " ".join(f"'{a}'" if " " in a else a for a in extra)
     flags = ("-Fast " if fast else "") + ("" if start else "-NoStart ")
     flags += f"-Registry {registry} " if registry else ""
+    flags += f"-PlatformUrl {platform_url} " if platform_url else ""
+    web = tmp_path / "web.txt"
+    web.unlink(missing_ok=True)
     ps_bool = {True: "$true", False: "$false"}
     program = f"""
 $env:MYKRONOS_DEPLOY_LOCK_DIR = '{tmp_path / "deploy.lock"}'
+$env:MYKRONOS_OPERATOR_CONFIG = '{operator_config}'
+$env:STACK_DEPLOY_STUB_STATE = '{stack_state}'
 $global:Answers = @(Get-Content -Raw '{answers_path}' | ConvertFrom-Json)
 $global:Asked = 0
 $global:Access = @(Get-Content -Raw '{access_path}' | ConvertFrom-Json)
@@ -257,6 +280,7 @@ function Invoke-RestMethod {{
 }}
 function Invoke-WebRequest {{
   param([string]$Uri, [switch]$UseBasicParsing, $TimeoutSec, $Method, $Headers)
+  Add-Content -Path '{web}' -Value $Uri
   if ({ps_bool[healthz_down]} -and $global:Current -eq '{SHA}') {{
     throw 'The operation has timed out.'
   }}
@@ -385,7 +409,9 @@ try {{
     return {
         "code": out.returncode, "output": output, "ledger": ledger, "docker": lines(calls),
         "reads": lines(reads), "asked": lines(asked), "notes": lines(notes),
-        "running_after": stamp[-1] if stamp else None,
+        "running_after": stamp[-1] if stamp else None, "web": lines(web),
+        "stack": (json.loads(stack_state.read_text(encoding="utf-8-sig"))
+                  if stack is not None else None),
     }
 
 

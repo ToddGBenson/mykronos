@@ -65,6 +65,17 @@
       windows_memory_unread
       windows_memory_low    below the Windows floor (1536 MB)
       quiet_hours           22:00-07:00 America/Phoenix (UTC-7 all year)
+      remote_needs_fast     [TheHub #63477] the deploy target is the stack
+                            host (MykronosDeployTarget = stack-deploy) and
+                            the watcher runs -NoFast: deploy.ps1 deploys
+                            there with -Fast only
+
+    THE STACK HOST (TheHub #63477). With -RemoteTarget the running sha, the
+    way back and the rollback supply come from the host's deploy tool
+    (`status`, StackDeployClient.ps1), and the two rules about THIS host's
+    Docker (Vault's seal, the Docker VM's memory) do not apply: nothing runs
+    here. Nor does the -Restore rollback: deploy.ps1 switches the stack host
+    back itself, and what it cannot put back needs a person (the incident).
 
     PRE-MOVE REFUSAL VS ATTEMPT (TheHub #61644). deploy.ps1 has two kinds
     of failure and the one-attempt-per-sha memo must not confuse them:
@@ -354,9 +365,16 @@ function Get-AutoDeployOutcome {
         [bool]$HealthyOnNew,
         [bool]$HealthyOnPrevious,
         [bool]$PreviousKnown,
-        [bool]$Simulate = $false
+        [bool]$Simulate = $false,
+        # [TheHub #63477] The deploy went to the stack host: there is no
+        # -Restore there, so Rollback is never asked for; a person is.
+        [bool]$RemoteTarget = $false
     )
     function Format-Outcome([string]$Result, [bool]$Counted, [bool]$Rollback, [string]$Why, [string]$Reason = $null) {
+        if ($RemoteTarget -and $Rollback) {
+            $Rollback = $false
+            $Why = "$Why. The stack-deploy target has no -Restore here: deploy.ps1 already tried the way back, so a person is needed (the incident)"
+        }
         return [pscustomobject]@{ Result = $Result; Counted = $Counted; Rollback = $Rollback; Why = $Why
             Reason = $(if ($Reason) { $Reason } else { $null }) }
     }
@@ -497,7 +515,10 @@ function Get-AutoDeployDecision {
         [int]$WindowsFloorMB = 1536,
         [int]$QuietStartHour = 22,
         [int]$QuietEndHour = 7,
-        [int]$UtcOffsetHours = -7
+        [int]$UtcOffsetHours = -7,
+        # [TheHub #63477] The deploy target is the stack host: this host's
+        # Vault and Docker VM are not what a deploy there depends on.
+        [bool]$RemoteTarget = $false
     )
 
     $reasons = New-Object System.Collections.Generic.List[object]
@@ -613,7 +634,16 @@ function Get-AutoDeployDecision {
     if ($LockHeld) { Add-Reason 'lock_held' 'another MyKronos deploy holds the deploy lock' } else { $checks.Add('lock_free') }
     if ($OtherDeployRunning) { Add-Reason 'thehub_deploy_running' 'TheHub deploy.sh holds its lock; one deploy on the host at a time' } else { $checks.Add('no_thehub_deploy') }
 
-    if ($null -eq $VaultSealed) {
+    if ($RemoteTarget) {
+        # [TheHub #63477] Nothing runs on this host's Docker: its Vault and VM
+        # are not asked. Only deploy.ps1 -Fast deploys to the stack host.
+        $checks.Add('vault_not_here')
+        $checks.Add('vm_memory_not_here')
+        if (-not $Fast) {
+            Add-Reason 'remote_needs_fast' ('MykronosDeployTarget is stack-deploy and only deploy.ps1 -Fast deploys there; ' +
+                're-register the task without -NoFast')
+        }
+    } elseif ($null -eq $VaultSealed) {
         Add-Reason 'vault_unread' 'vault status could not be read from mykronos-vault'
     } elseif ([bool]$VaultSealed) {
         Add-Reason 'vault_sealed' 'Vault is sealed: run deploy/concourse/vault-unseal.ps1; a sealed Vault is a skip, not a half deploy'
@@ -621,7 +651,9 @@ function Get-AutoDeployDecision {
         $checks.Add('vault_unsealed')
     }
 
-    if ($null -eq $VmFreeMB) {
+    if ($RemoteTarget) {
+        # Counted above (vm_memory_not_here).
+    } elseif ($null -eq $VmFreeMB) {
         Add-Reason 'vm_memory_unread' 'MemAvailable in the Docker VM could not be read'
     } elseif ([int]$VmFreeMB -lt $VmFloorMB) {
         Add-Reason 'vm_memory_low' "Docker VM has $([int]$VmFreeMB) MB available, below the $VmFloorMB MB floor"
@@ -864,6 +896,11 @@ function Get-AutoDeployWayBack {
     # Get-SwitchBackImage (DeployWatch.ps1, dot-sourced by the caller), reads
     # the image ids both running containers use; $false otherwise, the case
     # in which -Fast refuses with no_way_back. Read-only; never throws.
+    # [TheHub #63477] For the stack-deploy -Target, deploy.ps1's reader is
+    # Get-StackDeployWayBack (StackDeployClient.ps1); the caller passes what
+    # it read as -StackWayBack, so the host is asked once per tick.
+    param([AllowNull()][object]$Target = $null, [AllowNull()][object]$StackWayBack = $null)
+    if ($Target -and $Target.Remote) { return ($null -ne $StackWayBack) }
     try {
         return ($null -ne (Get-SwitchBackImage))
     } catch {
@@ -966,6 +1003,24 @@ function Get-RollbackImage {
         if (-not $tag) { $tag = $t }
     }
     return (Format-Answer $true $tag "both images present as :$tag")
+}
+
+function Get-AutoDeployStackRollback {
+    <#
+        [TheHub #63477] The rollback supply on the stack host, in
+        Get-RollbackImage's shape: Available when Get-StackDeployWayBack read
+        the pair each service runs and is pinned to (the tool can deploy it
+        again: it is in the host's registry, it runs now); $false on drift or
+        an unread status; $null with no running sha. Tag is the running sha.
+    #>
+    param([AllowNull()][object]$StackWayBack, [AllowNull()][AllowEmptyString()][string]$Running)
+    if (-not $Running) { return [pscustomobject]@{ Available = $null; Tag = $null; Detail = 'no running sha from the stack host' } }
+    if ($null -eq $StackWayBack) {
+        return [pscustomobject]@{ Available = $false; Tag = $null
+            Detail = 'the stack host did not report each service on its pinned pair (drift, or status unread)' }
+    }
+    return [pscustomobject]@{ Available = $true; Tag = $Running
+        Detail = "the stack host runs and pins backend $($StackWayBack.BackendSha.Substring(0, 12)), frontend $($StackWayBack.FrontendSha.Substring(0, 12))" }
 }
 
 function Get-StackState {
