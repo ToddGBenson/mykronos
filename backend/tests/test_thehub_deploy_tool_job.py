@@ -1,14 +1,23 @@
 """thehub/deploy-tool: build deploy-tool/ and push estate/stack-deploy (TheHub #63480).
 
 TheHub keeps a small tool in `deploy-tool/`, with its own Dockerfile. This job
-builds it with kaniko, pushes `((registry))/estate/stack-deploy:<sha>`, scans
-the pushed digest with Trivy, and only then prints the one line a reader takes
-the digest from:
+runs the tool's own test suite, builds it with kaniko, pushes
+`((registry))/estate/stack-deploy:<sha>`, scans the pushed digest with Trivy,
+and only then prints the one line a reader takes the digest from:
 
     pushed <registry>/estate/stack-deploy:<sha> at sha256:<64 hex>
 
 What these hold, each for a reason:
 
+* The plan runs in one order: the checkout, the two images, the SHA, the
+  suite, kaniko, the scan, and the scan reads the digest kaniko wrote.
+* The suite runs before kaniko, from the job's own checkout, in thehub-ci by
+  its pinned digest, and a failure, an error, an empty run or a single skip
+  stops the job before `/kaniko/executor` runs (review B1 of TheHub #63480).
+  A skip counts because the suite's conftest skips every test when it cannot
+  find `deploy-tool/`, and a run that tested nothing is not a green one.
+* kaniko passes the commit as `STACK_DEPLOY_BUILD_SHA`, which the Dockerfile
+  bakes into the image and the runbook's install check reads (review B2).
 * Only a commit that changes `deploy-tool/` starts it. Its trigger is a second
   git resource on TheHub's branch with `paths: [deploy-tool/]`, and nothing in
   the job gets `source`, which every commit moves.
@@ -27,13 +36,17 @@ What these hold, each for a reason:
   repository, so the job names no host, address, host path or allowlist.
 
 The kaniko and scan steps run as the job's real scripts with stub executables.
+The suite step runs as its real script with this interpreter's pytest, over
+small suites laid out where the job's checkout has the real one.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -45,6 +58,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = ROOT / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 JOB = "deploy-tool"
 STAGE = "package_deploy_tool"
+SUITE = "deploy-tool-suite"
+SUITE_DIR = "backend/tests/unit/deploy_tool"
 EXECUTOR = "/kaniko/executor"
 SHA = "b" * 40
 HEX = "e" * 64
@@ -176,6 +191,53 @@ def test_it_never_stops_for_a_newer_head() -> None:
     )
 
 
+# -- the order of the plan (review N3) -------------------------------------------
+
+# Every step of the plan, top level, in the order Concourse runs them. A step
+# wrapped in `try:`, `do:` or `in_parallel:` shows as that wrapper, so a suite
+# whose failure no longer stops the plan cannot hide in this list.
+PLAN = [
+    ("get", "deploy-tool-source"),
+    ("get", "kaniko"),
+    ("get", "trivy"),
+    ("task", "resolve-sha"),
+    ("task", SUITE),
+    ("task", "kaniko"),
+    ("task", "scan-image"),
+]
+
+
+def _plan_order() -> list[tuple[str, str]]:
+    order: list[tuple[str, str]] = []
+    for step in _job()["plan"]:
+        kind = next((k for k in ("get", "put", "task") if k in step), None)
+        if kind is None:
+            order.append(("+".join(sorted(step)), ""))
+        else:
+            order.append((kind, str(step[kind])))
+    return order
+
+
+def test_the_plan_is_checkout_images_sha_suite_kaniko_scan_in_that_order() -> None:
+    assert _plan_order() == PLAN
+
+
+def test_scan_image_reads_the_digest_file_kaniko_wrote() -> None:
+    """The scan judges what kaniko pushed: `built` is kaniko's output, no other
+    step writes it, and the scan takes it under its own name."""
+    producers = [
+        t["task"]
+        for t in _tasks(_job())
+        if {"name": "built"} in ((t.get("config") or {}).get("outputs") or [])
+    ]
+    assert producers == ["kaniko"], producers
+    scan = _plan_task("scan-image")
+    assert {"name": "built"} in scan["config"]["inputs"]
+    assert "built" not in (scan.get("input_mapping") or {})
+    assert "--digest-file built/digest" in " ".join(_script("kaniko").split())
+    assert "< built/digest" in _script("scan-image")
+
+
 # -- where it runs -------------------------------------------------------------
 
 
@@ -234,12 +296,202 @@ def test_it_never_writes_the_commits_check() -> None:
     assert not [t for t in _tasks(_job()) if t["task"] == "report-check-run"]
 
 
+# -- the suite, before kaniko (review B1) ----------------------------------------
+
+
+def _anchor(name: str) -> dict[str, Any]:
+    found: dict[str, Any] = _doc()["anchors"][name]
+    return found
+
+
+def test_the_suite_runs_from_the_jobs_own_checkout() -> None:
+    """The git resource hands over the whole commit, so the suite and
+    deploy-tool/ are both in the checkout kaniko builds from."""
+    task = _plan_task(SUITE)
+    assert task.get("input_mapping") == {"source": _tool_resource_name()}
+    assert {"name": "source"} in task["config"]["inputs"]
+    script = _script(SUITE)
+    assert f"python -B -m pytest {SUITE_DIR}" in script
+    assert f"--confcutdir={SUITE_DIR}" in script, "backend/tests/conftest.py imports the app"
+
+
+def test_the_suite_runs_in_thehub_ci_by_the_pinned_digest() -> None:
+    """thehub-ci has pytest baked in, so nothing is installed at run time, and
+    is pinned by digest. Its image_resource is the `thehub_ci` anchor's pin,
+    written twice because YAML cannot build one from the other."""
+    task = _plan_task(SUITE)
+    assert "image" not in task and "file" not in task
+    resource = task["config"]["image_resource"]
+    assert resource == _anchor("thehub_ci_image")
+    pin = _anchor("thehub_ci")
+    assert resource["type"] == "registry-image"
+    assert resource["source"] == {
+        "repository": f"((registry))/{pin['THEHUB_CI_REPOSITORY']}",
+        "tag": pin["THEHUB_CI_TAG"],
+        "insecure": True,
+    }
+    assert resource["version"] == {"digest": pin["THEHUB_CI_DIGEST"]}
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", pin["THEHUB_CI_DIGEST"])
+    assert not re.search(r"apt-get|pip3? install|apk add", _script(SUITE))
+
+
+def test_the_job_comment_no_longer_leaves_the_suite_to_a_reader() -> None:
+    """The comment used to tell the reader to check `unit` by hand before
+    pinning; the suite step does that now, and the comment says so."""
+    lines = PIPELINE.read_text(encoding="utf-8").splitlines()
+    start = lines.index(f"  - name: {JOB}")
+    top = start
+    while top > 0 and lines[top - 1].lstrip().startswith("#"):
+        top -= 1
+    header = " ".join(" ".join(ln.lstrip("# ").split()) for ln in lines[top:start])
+    assert "Pin a digest only from a green build" not in header
+    assert f"`{SUITE}`" in header
+    assert "0 skipped is the bar" in header
+
+
+def _python_shim(tmp_path: Path) -> Path:
+    """`python` on the PATH is this interpreter, which has pytest, as
+    thehub-ci's has."""
+    shim = tmp_path / "shim"
+    shim.mkdir(exist_ok=True)
+    python = shim / "python"
+    python.write_text(
+        f"#!/bin/sh\nexec '{Path(sys.executable).as_posix()}' \"$@\"\n", encoding="utf-8"
+    )
+    python.chmod(0o755)
+    return shim
+
+
+def _lay_out(tmp_path: Path, suite: dict[str, str] | None) -> None:
+    """A checkout as the git resource hands it over: deploy-tool/ with its
+    Dockerfile, backend/pytest.ini (TheHub's sets --color=yes), and the suite's
+    files under backend/tests/unit/deploy_tool, or no such folder at all."""
+    source = tmp_path / "source"
+    tool = source / "deploy-tool"
+    tool.mkdir(parents=True)
+    (tool / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (source / "backend" / "pytest.ini").parent.mkdir(parents=True)
+    (source / "backend" / "pytest.ini").write_text(
+        "[pytest]\naddopts = -v --color=yes\n", encoding="utf-8"
+    )
+    (tmp_path / "suite").mkdir()
+    if suite is None:
+        return
+    folder = source / SUITE_DIR
+    folder.mkdir(parents=True)
+    for name, body in suite.items():
+        (folder / name).write_text(body, encoding="utf-8")
+
+
+def _run_suite(tmp_path: Path) -> tuple[int, str]:
+    """The suite task's real script, with pytest from this interpreter."""
+    sh = _bash()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "COV_CORE_"))}
+    env["PATH"] = str(_python_shim(tmp_path)) + os.pathsep + os.environ.get("PATH", "")
+    out = subprocess.run(
+        [sh, "-ec", _script(SUITE)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    return out.returncode, out.stdout + out.stderr
+
+
+def _walk_the_plan(tmp_path: Path) -> tuple[dict[str, tuple[int, str]], list[str]]:
+    """The plan's tasks in the plan's order, as Concourse runs them: the first
+    that fails stops the job. The suite and kaniko run as their real scripts
+    (kaniko with a stub executor); resolve-sha's file is laid down by
+    _run_kaniko and the scan is not reached here. Returns each task's (rc,
+    output) and the arguments /kaniko/executor got, [] if it never ran."""
+    ran: dict[str, tuple[int, str]] = {}
+    executor: list[str] = []
+    for step in _job()["plan"]:
+        name = step.get("task")
+        if name == SUITE:
+            ran[name] = _run_suite(tmp_path)
+        elif name == "kaniko":
+            rc, out, executor = _run_kaniko(tmp_path)
+            ran[name] = (rc, out)
+        else:
+            continue
+        if ran[name][0] != 0:
+            break
+    return ran, executor
+
+
+GREEN = {
+    "test_tool.py": "def test_one():\n    assert True\n\n\ndef test_two():\n    assert True\n",
+}
+FAILING = "def test_bad():\n    assert 1 == 2\n"
+SKIP_ONE = "import pytest\n\n\ndef test_three():\n    pytest.skip('POSIX only')\n"
+# The suite's own conftest does this when it cannot find deploy-tool/.
+SKIP_ALL = (
+    "import pytest\n\n\n@pytest.fixture(autouse=True)\ndef _tool_present():\n"
+    "    pytest.skip('deploy-tool/ is not mounted in the container layout')\n"
+)
+XFAIL = (
+    "import pytest\n\n\n@pytest.mark.xfail(reason='known')\n"
+    "def test_known():\n    assert False\n"
+)
+FAILED = "the deploy-tool suite failed"
+# (the suite's files, or None for no suite folder; what the suite step says)
+RED: dict[str, tuple[dict[str, str] | None, str]] = {
+    "a failing test": ({**GREEN, "test_bad.py": FAILING}, f"{FAILED} (pytest exit 1)"),
+    "a collection error": (
+        {**GREEN, "test_broken.py": "import no_such_module_63480\n"},
+        f"{FAILED} (pytest exit 2)",
+    ),
+    "one skipped test": ({**GREEN, "test_posix.py": SKIP_ONE}, "1 deploy-tool test(s) skipped"),
+    "a conftest that skips every test": (
+        {**GREEN, "conftest.py": SKIP_ALL},
+        "2 deploy-tool test(s) skipped",
+    ),
+    "an xfail": ({**GREEN, "test_known.py": XFAIL}, "1 deploy-tool test(s) skipped"),
+    "no tests at all": ({"__init__.py": ""}, f"{FAILED} (pytest exit 5)"),
+    "no suite folder": (None, "has no backend/tests/unit/deploy_tool"),
+}
+
+
+def test_a_green_suite_lets_kaniko_build(tmp_path: Path) -> None:
+    _lay_out(tmp_path, GREEN)
+    ran, executor = _walk_the_plan(tmp_path)
+    assert list(ran) == [SUITE, "kaniko"], ran
+    rc, out = ran[SUITE]
+    assert rc == 0, out
+    assert "deploy-tool suite: 2 passed, 0 skipped" in out, out
+    assert ran["kaniko"][0] == 0, ran["kaniko"][1]
+    assert executor, "kaniko never ran after a green suite"
+
+
+@pytest.mark.parametrize("case", sorted(RED))
+def test_a_red_or_skipped_suite_stops_the_job_before_kaniko(tmp_path: Path, case: str) -> None:
+    files, said = RED[case]
+    _lay_out(tmp_path, files)
+    ran, executor = _walk_the_plan(tmp_path)
+    assert SUITE in ran, "the plan never ran the suite"
+    rc, out = ran[SUITE]
+    assert rc != 0, out
+    assert said in out, out
+    assert "kaniko" not in ran and executor == [], f"{EXECUTOR} ran after {case}: {executor}"
+
+
+def test_a_skip_is_named_in_the_log(tmp_path: Path) -> None:
+    """The log says which test skipped and why, so the fix is one read away."""
+    _lay_out(tmp_path, RED["one skipped test"][0])
+    rc, out = _run_suite(tmp_path)
+    assert rc != 0, out
+    assert re.search(r"skipped: \S*test_posix::test_three \(.*POSIX only\)", out), out
+
+
 # -- kaniko --------------------------------------------------------------------
 
 
 def _busybox(tmp_path: Path) -> Path:
     box = tmp_path / "busybox"
-    box.mkdir()
+    box.mkdir(exist_ok=True)
     for tool in BUSYBOX:
         real = shutil.which(tool)
         if real is None:
@@ -276,11 +528,11 @@ def _run_kaniko(
         f"'{Path(rm).as_posix()}' -f '{box.as_posix()}'/*\n",
         encoding="utf-8",
     )
-    (tmp_path / "meta").mkdir()
+    (tmp_path / "meta").mkdir(exist_ok=True)
     (tmp_path / "meta" / "sha").write_text(SHA, encoding="utf-8")
-    (tmp_path / "built").mkdir()
+    (tmp_path / "built").mkdir(exist_ok=True)
     tool = tmp_path / "source" / "deploy-tool"
-    tool.mkdir(parents=True)
+    tool.mkdir(parents=True, exist_ok=True)
     if dockerfile:
         (tool / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     script = _script("kaniko")
@@ -313,6 +565,18 @@ def test_kaniko_builds_the_tool_in_its_own_folder_and_pushes_estate_stack_deploy
         assert flag in args, flag
 
 
+def test_kaniko_passes_the_commit_as_stack_deploy_build_sha(tmp_path: Path) -> None:
+    """Review B2. TheHub's deploy-tool/Dockerfile takes STACK_DEPLOY_BUILD_SHA
+    as a build argument, defaults it to `unknown` and bakes it into the image's
+    environment and revision label; the runbook's install check reads it. With
+    no build argument every CI image would say `unknown`."""
+    rc, out, args = _run_kaniko(tmp_path)
+    assert rc == 0, out
+    build_args = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--build-arg"]
+    named = [arg for arg in build_args if arg.startswith("STACK_DEPLOY_BUILD_SHA=")]
+    assert named == [f"STACK_DEPLOY_BUILD_SHA={SHA}"], build_args
+
+
 def test_kaniko_prints_no_digest_line_of_its_own(tmp_path: Path) -> None:
     """The line means "built and scanned clean", so the scan prints it."""
     rc, out, _ = _run_kaniko(tmp_path)
@@ -341,8 +605,11 @@ def test_a_commit_with_no_dockerfile_fails_by_name_before_kaniko(tmp_path: Path)
 # -- the scan, and the digest line -----------------------------------------------
 
 
-def _run_scan(tmp_path: Path, trivy_rc: int, digest: str = DIGEST) -> tuple[int, str, list[str]]:
-    """The scan task's script with a stub trivy. Returns (rc, output, trivy's args)."""
+def _run_scan(
+    tmp_path: Path, trivy_rc: int, digest: str | None = DIGEST
+) -> tuple[int, str, list[str]]:
+    """The scan task's script with a stub trivy. Returns (rc, output, trivy's args).
+    With `digest=None` it scans what an earlier step left in built/digest."""
     sh = _bash()
     box = _busybox(tmp_path)
     calls = tmp_path / "trivy-args"
@@ -355,9 +622,10 @@ def _run_scan(tmp_path: Path, trivy_rc: int, digest: str = DIGEST) -> tuple[int,
     )
     stub.chmod(0o755)
     for name in ("meta", "built", "infra"):
-        (tmp_path / name).mkdir()
+        (tmp_path / name).mkdir(exist_ok=True)
     (tmp_path / "meta" / "sha").write_text(SHA, encoding="utf-8")
-    (tmp_path / "built" / "digest").write_text(digest, encoding="utf-8")
+    if digest is not None:
+        (tmp_path / "built" / "digest").write_text(digest, encoding="utf-8")
     out = subprocess.run(
         [sh, "-ec", _script("scan-image")],
         cwd=tmp_path,
@@ -383,6 +651,18 @@ def test_the_scan_reads_the_pushed_digest_not_the_tag(tmp_path: Path) -> None:
     _, _, args = _run_scan(tmp_path, trivy_rc=0)
     assert args[:2] == ["image", f"{REPO}@{DIGEST}"], args
     assert f"{REPO}:{SHA}" not in args
+
+
+def test_the_scan_judges_the_digest_kaniko_wrote(tmp_path: Path) -> None:
+    """Review N3, run end to end: the digest kaniko wrote to built/digest is
+    the one the scan scans and the one its line prints."""
+    pushed = "sha256:" + "7" * 64
+    rc, out, _ = _run_kaniko(tmp_path, digest=pushed)
+    assert rc == 0, out
+    rc, out, args = _run_scan(tmp_path, trivy_rc=0, digest=None)
+    assert rc == 0, out
+    assert args[:2] == ["image", f"{REPO}@{pushed}"], args
+    assert PUSHED.findall(out) == [(f"{REPO}:{SHA}", pushed)], out
 
 
 def test_the_scan_blocks_on_a_fixable_critical_as_the_pre_live_scan_does(tmp_path: Path) -> None:

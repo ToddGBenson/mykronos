@@ -107,7 +107,9 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # heredocs) is an anchor now, run in the plan and, not-judged, in the
 # linux-worker probe's on_failure and on_error: the walker reaches its two
 # programs in the anchor and at those three sites, four times where it was once.
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 78, "personal-soc": 9}
+# thehub 78 -> 79 (TheHub #63480): deploy-tool's suite step counts the junit
+# report's skips, `<<'COUNT'`.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 79, "personal-soc": 9}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:

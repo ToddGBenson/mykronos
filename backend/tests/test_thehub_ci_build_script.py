@@ -191,6 +191,9 @@ def test_it_builds_develops_blob_not_the_working_tree(tmp_path: Path) -> None:
     assert f"THEHUB_CI_REQUIREMENTS_SHA256: \"{want}\"" in r.stdout
     assert f"THEHUB_CI_DIGEST: \"{DIGEST}\"" in r.stdout
     assert sha in r.stdout, "the develop commit it was built from"
+    # TheHub #63480: deploy-tool's suite runs in thehub-ci through a second
+    # copy of the pin, the `thehub_ci_image` image_resource.
+    assert "(anchor thehub_ci_image)" in r.stdout
 
 
 def test_it_builds_without_provenance_from_the_pinned_base_under_the_exclusive_lock(
