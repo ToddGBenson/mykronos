@@ -27,4 +27,14 @@
     # CONCOURSE_CA_CERT in the environment override the pair for one run.
     # ConcourseUrl = 'https://192.0.2.20'
     # ConcourseCaCert = '<path to the operator CA, ca.crt>'
+
+    # The registry this host's deploys pull from (TheHub #63474), read by
+    # Get-RegistryEndpoint: deploy/mykronos/deploy.ps1 (-Fast, -Restore and
+    # the published-digest pull) and Auto Deploy. host[:port] only, as in a
+    # docker reference: no scheme, the registry API is asked over https
+    # unless it is this host. It has a default, today's localhost:5000, so
+    # it stays commented out until the registry moves. deploy.ps1 -Registry
+    # overrides it for one run; no environment variable names it, though
+    # MYKRONOS_OPERATOR_CONFIG chooses which file this is, for every key.
+    # Registry = 'registry.example.test'
 }

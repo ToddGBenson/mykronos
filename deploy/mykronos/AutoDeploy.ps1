@@ -119,6 +119,10 @@
 $script:PreMoveRefusalMarker = 'DEPLOY-PRE-MOVE-REFUSAL'
 $script:DeployLockExitCode = 75
 
+# [TheHub #63474] The registry is the operator's one setting
+# (Get-RegistryEndpoint), the one deploy.ps1 reads.
+. (Join-Path $PSScriptRoot '..\OperatorEndpoint.ps1')
+
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
@@ -923,45 +927,108 @@ function Get-RollbackImage {
         image inspect). The tag may be the full sha or a prefix a hand
         deploy used, so the local tags are searched for either.
         Returns Available ($true, $false, $null = could not ask), Tag, Detail.
+        [TheHub #63474] An empty -Registry is the operator's setting
+        (Get-RegistryEndpoint), and the registry's API is asked over https
+        unless it is this host. An unfit setting is "could not ask".
+        [TheHub #63474, review N1] deploy.ps1 tags the sha it ran under the
+        registry setting of THAT day ("<Registry>/<image>:<sha>"). After the
+        setting moves (G9 runbook step 2) the sha production runs is tagged
+        under today's default name only, until a deploy runs under the new
+        one, so every tick was rollback_unavailable. When the setting is not
+        the default, the default name is searched too, and an image found
+        only there is asked of the setting's registry BY ITS DIGEST (the
+        RepoDigests entry its pull recorded, what a -Restore pulls by), not by
+        a tag the move's copy may not carry.
+        [review N9] An image found under the setting's own name once it moved
+        (a -Restore or a deploy since the move) is asked by its recorded
+        digest too, and by tag only when it records none under that name.
+        [review N10] A recorded digest that is not sha256:<64 lowercase hex>
+        is no way back and is never put in a URL. With the setting at its
+        default, every image is asked by tag, as before.
     #>
     param(
         [string]$Sha,
-        [string]$Registry = 'localhost:5000',
+        [string]$Registry = '',
         [string[]]$Images = @('mykronos-backend', 'mykronos-frontend')
     )
     function Format-Answer($Available, [string]$Tag, [string]$Detail) {
         return [pscustomobject]@{ Available = $Available; Tag = $Tag; Detail = $Detail }
     }
     if (-not $Sha) { return (Format-Answer $null $null 'no running sha') }
-    # ::1 resets on this host; the registry answers on 127.0.0.1.
-    $api = 'http://' + ($Registry -replace '^localhost', '127.0.0.1')
+    try {
+        $endpoint = Get-RegistryEndpoint -Registry $Registry
+    } catch {
+        return (Format-Answer $null $null "the registry setting is unfit: $($_.Exception.Message)")
+    }
+    $Registry = $endpoint.Registry
+    # http on this host only, localhost as 127.0.0.1 (::1 resets here); https elsewhere.
+    $api = $endpoint.ApiBase
     $accept = 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, ' +
         'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+    # The setting's own name first; today's default name too once it moved.
+    $localNames = @($Registry)
+    if ($Registry -ne $script:RegistryDefault) { $localNames += $script:RegistryDefault }
     $tag = $null
     foreach ($name in $Images) {
-        try {
-            $local = @(docker images --format '{{.Tag}}' "$Registry/$name" 2>$null)
-            if ($LASTEXITCODE -ne 0) { return (Format-Answer $null $null 'docker images failed') }
-        } catch {
-            return (Format-Answer $null $null 'docker images failed')
+        $t = $null
+        $localName = $null
+        foreach ($candidate in $localNames) {
+            try {
+                $local = @(docker images --format '{{.Tag}}' "$candidate/$name" 2>$null)
+                if ($LASTEXITCODE -ne 0) { return (Format-Answer $null $null 'docker images failed') }
+            } catch {
+                return (Format-Answer $null $null 'docker images failed')
+            }
+            if ($tag -and ($local -contains $tag)) {
+                $t = $tag
+            } else {
+                $match = @($local | Where-Object { Test-ShaMatch $_ $Sha } | Sort-Object Length -Descending)
+                if ($match.Count -gt 0) { $t = [string]$match[0] }
+            }
+            if ($t) { $localName = $candidate; break }
         }
-        if ($tag -and ($local -contains $tag)) {
-            $t = $tag
+        if (-not $t) {
+            $searched = ($localNames | ForEach-Object { "$_/$name" }) -join ' or '
+            return (Format-Answer $false $null "no local $searched tag for $Sha")
+        }
+        $ask = $t
+        if ($localName -eq $Registry -and $Registry -eq $script:RegistryDefault) {
+            # The setting is today's default: asked by tag, exactly as before.
+            docker image inspect "$Registry/${name}:$t" 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { return (Format-Answer $false $null "docker image inspect $Registry/${name}:$t failed") }
         } else {
-            $match = @($local | Where-Object { Test-ShaMatch $_ $Sha } | Sort-Object Length -Descending)
-            if ($match.Count -eq 0) { return (Format-Answer $false $null "no local $Registry/$name tag for $Sha") }
-            $t = [string]$match[0]
+            # The setting moved. [review N1] Tagged under today's name only:
+            # the digest its pull recorded, or no way back. [review N9] Tagged
+            # under the setting's own name (a -Restore or deploy since the
+            # move): its recorded digest too, because the move's copy may
+            # carry the digest and no <sha> tag; by tag only when the image
+            # records no digest under that name. [review N10] A recorded
+            # digest reaches the URL only as sha256:<64 lowercase hex>.
+            $ref = "$localName/${name}:$t"
+            $repoDigests = @(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' $ref 2>$null)
+            if ($LASTEXITCODE -ne 0) { return (Format-Answer $false $null "docker image inspect $ref failed") }
+            $prefix = "$localName/$name@"
+            $recorded = @($repoDigests | ForEach-Object { "$_".Trim() } |
+                    Where-Object { $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } |
+                    ForEach-Object { $_.Substring($prefix.Length) })
+            if ($recorded.Count -gt 0) {
+                if (-not ($recorded[0] -cmatch '^sha256:[0-9a-f]{64}\z')) {
+                    return (Format-Answer $false $null "$ref records a digest that is not sha256:<64 hex>; not asked")
+                }
+                $ask = $recorded[0]
+            } elseif ($localName -ne $Registry) {
+                return (Format-Answer $false $null "$ref has no digest to ask $Registry for")
+            }
         }
-        docker image inspect "$Registry/${name}:$t" 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) { return (Format-Answer $false $null "docker image inspect $Registry/${name}:$t failed") }
         try {
-            Invoke-WebRequest -Method Head -Uri "$api/v2/$name/manifests/$t" -Headers @{ Accept = $accept } `
+            Invoke-WebRequest -Method Head -Uri "$api/v2/$name/manifests/$ask" -Headers @{ Accept = $accept } `
                 -TimeoutSec 15 -ErrorAction Stop | Out-Null
         } catch {
             $status = $null
             try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = $null }
-            if ($status -eq 404) { return (Format-Answer $false $null "the registry has no ${name}:$t (retention?)") }
-            return (Format-Answer $null $null "the registry did not answer for ${name}:$t")
+            $what = $(if ($ask -eq $t) { "${name}:$t" } else { "$name@$ask" })
+            if ($status -eq 404) { return (Format-Answer $false $null "the registry has no $what (retention?)") }
+            return (Format-Answer $null $null "the registry did not answer for $what")
         }
         if (-not $tag) { $tag = $t }
     }

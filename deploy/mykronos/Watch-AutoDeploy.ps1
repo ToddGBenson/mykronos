@@ -39,7 +39,7 @@
         the whole attempt, and records the sha in attempts.json as
         'started' BEFORE anything runs, so a watcher that dies mid-deploy
         has spent the attempt and the next tick does not stack a second run;
-      - runs `deploy.ps1 -Tag <full sha> -Registry localhost:5000 -Fast` in a
+      - runs `deploy.ps1 -Tag <full sha> -Registry <the Registry setting> -Fast` in a
         child pwsh -NonInteractive (a prompt fails instead of hanging), its
         output to deploy-<sha12>-<stamp>.log. deploy.ps1 -Fast (TheHub
         #62424) reads the verdict promote stored for the sha's digests and
@@ -126,7 +126,8 @@ param(
     # verdict reads it, the operator's one setting (ConcourseRead.ps1).
     [string]$HubUrl = 'http://127.0.0.1:8000',
     [string]$HubTokenFile = '',
-    [string]$Registry = 'localhost:5000',
+    # [TheHub #63474] Empty is the operator's one registry setting.
+    [string]$Registry = '',
     [ValidateRange(10, 600)][int]$DeployTimeoutMin = 90,
     [ValidateRange(2, 1000)][int]$StuckTicks = 6,
     [string]$TheHubLockDir = '',
@@ -143,7 +144,6 @@ $here = $PSScriptRoot
 # only), so the decision asks -Fast's pre-move questions before it runs it.
 . (Join-Path $here 'DeployVerdict.ps1')
 . (Join-Path $here 'DeployWatch.ps1')
-
 if (-not $StateDir) { $StateDir = Join-Path $env:LOCALAPPDATA 'mykronos\auto-deploy' }
 if (-not $HubTokenFile) { $HubTokenFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.token' }
 if (-not $TheHubLockDir) { $TheHubLockDir = Join-Path $env:LOCALAPPDATA 'Temp\thehub-deploy.lock' }
@@ -276,6 +276,22 @@ function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha) {
     Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'stuck'; mode = $Mode; reason = $Reason; sha = $Sha
         ticks = $streak.Count; detail = $Detail; hub = $hub; incident = $incident }
     Write-Host "STUCK $Reason for $($streak.Count) ticks" -ForegroundColor Red
+}
+
+# [TheHub #63474] -Registry for one run, else the operator's setting
+# (Get-RegistryEndpoint, through AutoDeploy.ps1). [review N7] Read here, once
+# the state directory, decisions.jsonl and the streak exist: an unfit setting
+# is a recorded skip that counts toward the stuck alert, never a tick that
+# ends with no record. The message names the source, never the value.
+try {
+    $Registry = (Get-RegistryEndpoint -Registry $Registry).Registry
+} catch {
+    $why = "the registry setting is unfit: $($_.Exception.Message)"
+    Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'decision'; mode = $Mode; action = 'Skip';
+        reason = 'registry_setting'; detail = $why }
+    Write-Host "SKIP registry_setting: $why" -ForegroundColor Yellow
+    Invoke-StreakTick -Reason 'registry_setting' -Detail $why -Sha $null
+    exit 3
 }
 
 # ---------------------------------------------------------------- collect
