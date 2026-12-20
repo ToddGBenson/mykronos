@@ -245,6 +245,65 @@ Describe 'Auto Deploy reads the same setting (TheHub #63474)' {
         @($script:RegistryCalls | Where-Object { $_ -like 'Head *' }) | Should -BeNullOrEmpty
     }
 
+    # [review N9] After a -Restore under the new name, deploy.ps1 tags the
+    # restored sha "<new registry>/<image>:<sha>", but the registry may hold
+    # its digest and no <sha> tag (the move's copy is by digest). The check
+    # asks by the digest the pull recorded, which is what -Restore pulls by.
+    It 'after a restore under the new name, asks the new registry by the recorded digest, not by a tag it may not hold' {
+        Set-RegistrySetting 'registry.example.test'
+        $script:LocalTags = @{
+            'registry.example.test/mykronos-backend'  = @($script:Sha)
+            'registry.example.test/mykronos-frontend' = @($script:Sha)
+        }
+        $script:RepoDigests = @{
+            "registry.example.test/mykronos-backend:$($script:Sha)"  = @("registry.example.test/mykronos-backend@$($script:BackendDigest)")
+            "registry.example.test/mykronos-frontend:$($script:Sha)" = @("registry.example.test/mykronos-frontend@$($script:FrontendDigest)")
+        }
+        $script:Absent = @(
+            "https://registry.example.test/v2/mykronos-backend/manifests/$($script:Sha)",
+            "https://registry.example.test/v2/mykronos-frontend/manifests/$($script:Sha)"
+        )
+        $r = Get-RollbackImage -Sha $script:Sha
+        $r.Available | Should -BeTrue
+        $r.Tag | Should -Be $script:Sha
+        $script:RegistryCalls | Should -Contain "Head https://registry.example.test/v2/mykronos-backend/manifests/$($script:BackendDigest)"
+        $script:RegistryCalls | Should -Contain "Head https://registry.example.test/v2/mykronos-frontend/manifests/$($script:FrontendDigest)"
+        @($script:RegistryCalls | Where-Object { $_ -like "Head *manifests/$($script:Sha)" }) | Should -BeNullOrEmpty
+    }
+
+    It 'after a restore under the new name, a recorded digest the registry does not hold is still no way back' {
+        Set-RegistrySetting 'registry.example.test'
+        $script:LocalTags = @{ 'registry.example.test/mykronos-backend' = @($script:Sha) }
+        $script:RepoDigests = @{
+            "registry.example.test/mykronos-backend:$($script:Sha)" = @("registry.example.test/mykronos-backend@$($script:BackendDigest)")
+        }
+        $script:Absent = @("https://registry.example.test/v2/mykronos-backend/manifests/$($script:BackendDigest)")
+        $r = Get-RollbackImage -Sha $script:Sha -Images @('mykronos-backend')
+        $r.Available | Should -BeFalse
+        $r.Detail | Should -Match 'registry has no mykronos-backend@sha256'
+    }
+
+    # [review N10] A RepoDigests entry goes into the manifest URL only as
+    # sha256:<64 lowercase hex>. Anything else is refused before any request:
+    # no way back, nothing asked (fail closed).
+    It 'refuses a recorded digest that is not sha256 and 64 lowercase hex (<Case>), asking nothing' -TestCases @(
+        @{ Case = 'today''s name, a path in it'; Under = 'localhost:5000'; Bad = 'sha256:../../_catalog?x=' }
+        @{ Case = 'today''s name, 63 hex'; Under = 'localhost:5000'; Bad = 'sha256:' + ('b' * 63) }
+        @{ Case = 'the new name, a path in it'; Under = 'registry.example.test'; Bad = 'sha256:../../_catalog?x=' }
+        @{ Case = 'the new name, upper-case hex'; Under = 'registry.example.test'; Bad = 'sha256:' + ('B' * 64) }
+    ) {
+        param($Case, $Under, $Bad)
+        Set-RegistrySetting 'registry.example.test'
+        $script:LocalTags = @{ 'registry.example.test/mykronos-backend' = @() }
+        $script:LocalTags["$Under/mykronos-backend"] = @($script:Sha)
+        $script:RepoDigests = @{ "$Under/mykronos-backend:$($script:Sha)" = @("$Under/mykronos-backend@$Bad") }
+        $r = Get-RollbackImage -Sha $script:Sha -Images @('mykronos-backend')
+        $r.Available | Should -BeFalse
+        $r.Detail | Should -Match 'not sha256:<64 hex>'
+        $r.Detail | Should -Not -Match '_catalog'
+        @($script:RegistryCalls | Where-Object { $_ -like 'Head *' }) | Should -BeNullOrEmpty
+    }
+
     It 'after the setting moves, the sha under neither name is no way back, naming both' {
         Set-RegistrySetting 'registry.example.test'
         $script:LocalTags = @{}
