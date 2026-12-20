@@ -939,6 +939,12 @@ function Get-RollbackImage {
         only there is asked of the setting's registry BY ITS DIGEST (the
         RepoDigests entry its pull recorded, what a -Restore pulls by), not by
         a tag the move's copy may not carry.
+        [review N9] An image found under the setting's own name once it moved
+        (a -Restore or a deploy since the move) is asked by its recorded
+        digest too, and by tag only when it records none under that name.
+        [review N10] A recorded digest that is not sha256:<64 lowercase hex>
+        is no way back and is never put in a URL. With the setting at its
+        default, every image is asked by tag, as before.
     #>
     param(
         [string]$Sha,
@@ -986,19 +992,33 @@ function Get-RollbackImage {
             return (Format-Answer $false $null "no local $searched tag for $Sha")
         }
         $ask = $t
-        if ($localName -eq $Registry) {
+        if ($localName -eq $Registry -and $Registry -eq $script:RegistryDefault) {
+            # The setting is today's default: asked by tag, exactly as before.
             docker image inspect "$Registry/${name}:$t" 2>$null | Out-Null
             if ($LASTEXITCODE -ne 0) { return (Format-Answer $false $null "docker image inspect $Registry/${name}:$t failed") }
         } else {
-            # Tagged under today's name only: the digest its pull recorded.
-            $repoDigests = @(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$localName/${name}:$t" 2>$null)
-            if ($LASTEXITCODE -ne 0) { return (Format-Answer $false $null "docker image inspect $localName/${name}:$t failed") }
-            $digest = @($repoDigests | ForEach-Object { "$_".Trim() } |
-                    Where-Object { $_ -like "$localName/$name@sha256:*" } | Select-Object -First 1)
-            if ($digest.Count -eq 0) {
-                return (Format-Answer $false $null "$localName/${name}:$t has no digest to ask $Registry for")
+            # The setting moved. [review N1] Tagged under today's name only:
+            # the digest its pull recorded, or no way back. [review N9] Tagged
+            # under the setting's own name (a -Restore or deploy since the
+            # move): its recorded digest too, because the move's copy may
+            # carry the digest and no <sha> tag; by tag only when the image
+            # records no digest under that name. [review N10] A recorded
+            # digest reaches the URL only as sha256:<64 lowercase hex>.
+            $ref = "$localName/${name}:$t"
+            $repoDigests = @(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' $ref 2>$null)
+            if ($LASTEXITCODE -ne 0) { return (Format-Answer $false $null "docker image inspect $ref failed") }
+            $prefix = "$localName/$name@"
+            $recorded = @($repoDigests | ForEach-Object { "$_".Trim() } |
+                    Where-Object { $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } |
+                    ForEach-Object { $_.Substring($prefix.Length) })
+            if ($recorded.Count -gt 0) {
+                if (-not ($recorded[0] -cmatch '^sha256:[0-9a-f]{64}\z')) {
+                    return (Format-Answer $false $null "$ref records a digest that is not sha256:<64 hex>; not asked")
+                }
+                $ask = $recorded[0]
+            } elseif ($localName -ne $Registry) {
+                return (Format-Answer $false $null "$ref has no digest to ask $Registry for")
             }
-            $ask = $digest[0].Substring($digest[0].IndexOf('@') + 1)
         }
         try {
             Invoke-WebRequest -Method Head -Uri "$api/v2/$name/manifests/$ask" -Headers @{ Accept = $accept } `
