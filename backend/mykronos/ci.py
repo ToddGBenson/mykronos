@@ -2345,6 +2345,17 @@ UNMAPPED_CAPABILITY = "unknown"
 _UNMAPPED_DECLARATIONS: tuple[tuple[tuple[str, ...], str, str], ...] = (
     # Build and delivery. Nothing scans; there is no lake record to be absent.
     ((MYKRONOS, THEHUB), "build", "builds the image, runs no scanner and uploads nothing"),
+    # [TheHub #63480] Builds deploy-tool/ and pushes estate/stack-deploy, only
+    # when deploy-tool/ changes. Its Trivy scan is a gate inside the job (a
+    # fixable CRITICAL fails it and withholds the digest line), not a lake
+    # record: an upload under `containers` from a second job on the same
+    # commit is a different question, left to a follow-up.
+    (
+        (THEHUB,),
+        "deploy-tool",
+        "builds and pushes the stack-deploy image and gates it on its own Trivy scan;"
+        " uploads no findings",
+    ),
     (
         (MYKRONOS,),
         "publish-backend",

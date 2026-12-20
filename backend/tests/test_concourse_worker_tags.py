@@ -67,7 +67,8 @@ PIPELINES = ("mykronos", "thehub", "personal-soc")
 # pr-gates since TheHub #62416: its integration task (and so its
 # MEMORY_BUDGET_MB) left the pull request, but its `pick` holds the deploy
 # key, so its host steps keep the placement check of a heavy job.
-HEAVY_NAMES = frozenset({"unit", "sast", "containers", "build", "pr-gates"})
+# deploy-tool since TheHub #63480: a second kaniko build, beside `build`.
+HEAVY_NAMES = frozenset({"unit", "sast", "containers", "build", "pr-gates", "deploy-tool"})
 
 # Where each pipeline's heavy jobs run. Empty is worker-1, the untagged one.
 PLACEMENT: dict[str, frozenset[str]] = {
@@ -291,7 +292,7 @@ def test_the_declared_placement_covers_every_pipeline() -> None:
 def test_the_heavy_jobs_are_found() -> None:
     """A walker that found nothing would pass every test below."""
     names = {job["name"] for job in _heavy_jobs("thehub")}
-    assert {"unit", "sast", "containers", "build", "post-merge", "pr-gates"} <= names
+    assert {"unit", "sast", "containers", "build", "post-merge", "pr-gates", "deploy-tool"} <= names
     assert {"unit", "sast", "containers", "build"} <= {j["name"] for j in _heavy_jobs("mykronos")}
 
 
