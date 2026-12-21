@@ -24,6 +24,8 @@ or a step's tags contradict its row. Standard library and PyYAML only.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import sys
 from collections import Counter
@@ -122,12 +124,16 @@ RULES: dict[str, str] = {
           "with its tag is running, and waits, before its own `timeout:` starts, when one is "
           "running but not chosen; so while the remote hosts are off a bare one fails its "
           "job, or holds it and its serial group",
-    "R9": "build gate: the check of a resource a job triggers on, or of an unpinned resource "
-          "a job gets without `passed:`. On Concourse 8.3.4 a build of that job starts only "
-          "once the check has run since the build was created (atc/db/build.go "
-          "`NonTriggeringResourcesChecked`, `ResourcesChecked`). A check on a remote worker "
-          "that is off freezes, and every new build of the job stays pending with nothing "
-          "reported. A resource pinned by `version:` is exempt from that gate",
+    "R9": "build gate: the check of a resource a job triggers on, of an unpinned resource a "
+          "job gets without `passed:`, or of a resource pinned by `version:` that a job gets. "
+          "For the first two, on Concourse 8.3.4 a build of the job starts only once the check "
+          "has run since the build was created (atc/db/build.go "
+          "`NonTriggeringResourcesChecked`, `ResourcesChecked`). A pin exempts its resource "
+          "from that wait, but a job resolves a pinned version only once a check has recorded "
+          "it (atc/scheduler/algorithm/pinned_resolver.go), so after a pin change the job "
+          "starts no build until the check has run. A check on a remote worker that is off "
+          "freezes, and the job's new builds then wait, or are never created, with nothing "
+          "reported",
     "R10": "unread: a task whose config is in a `file:` the classifier does not read; held "
            "here until the config is inline or the classifier reads the file",
 }
@@ -438,11 +444,13 @@ def classify(pipeline: str, root: Path = CONCOURSE) -> list[Row]:
     resources = {r["name"]: r for r in doc.get("resources") or []}
     jobs = doc.get("jobs") or []
     gets = [s.step for job in jobs for s in walk_job(job) if s.kind == "get"]
+    got = {str(g.get("resource", g["get"])) for g in gets}
     triggers = {str(g.get("resource", g["get"])) for g in gets if g.get("trigger")}
     # A build waits for the check of every unpinned resource its job gets
-    # without `passed:` (TheHub #63494, B1).
+    # without `passed:` (TheHub #63494, B1), and a job resolves a pinned
+    # resource's new version only once its check has recorded it (D1).
     waited = {str(g.get("resource", g["get"])) for g in gets if not g.get("passed")}
-    rows = [_check_row(pipeline, "resource", r, values, triggers, waited)
+    rows = [_check_row(pipeline, "resource", r, values, triggers, waited, got)
             for r in doc.get("resources") or []]
     # Where a custom type's image is fetched: for each check and step of the type.
     users = Counter(str(r.get("type")) for r, row in zip(doc.get("resources") or [], rows,
@@ -461,14 +469,17 @@ def classify(pipeline: str, root: Path = CONCOURSE) -> list[Row]:
 
 
 def _check_row(pipeline: str, kind: str, item: dict[str, Any], values: dict[str, Any],
-               triggers: set[str], waited: set[str]) -> Row:
+               triggers: set[str], waited: set[str], got: set[str]) -> Row:
     """A resource's or resource type's check. Its `tags` place the check, and
     the fetch of its type's image for that check; no get or put of it. What
-    the check gates is R9: a job's builds wait for it unless it is pinned."""
+    the check gates is R9: a job's builds wait for it, or, for a pinned
+    resource, for the check that records a new pin."""
     evidence = resource_evidence(item, values)
     if not evidence and item["name"] in triggers:
         evidence = ["R9 a job triggers on it"]
-    elif not evidence and item["name"] in waited and not item.get("version"):
+    elif not evidence and item.get("version") and item["name"] in got:
+        evidence = ["R9 a job resolves a new pin only once its check has recorded it"]
+    elif not evidence and item["name"] in waited:
         evidence = ["R9 a build waits for its check (a job gets it without passed:)"]
     every = str(item.get("check_every") or "1m (default)")
     where = f"check_every {every}" + (", version pinned" if item.get("version") else "")
@@ -483,7 +494,7 @@ def _type_row(pipeline: str, item: dict[str, Any], values: dict[str, Any],
     image for every check and step of the type that has no tags of its own
     (atc FetchImagePlan takes the type's tags before the step's), so the type
     stays wherever any of those runs here."""
-    row = _check_row(pipeline, "resource type", item, values, set(), set())
+    row = _check_row(pipeline, "resource type", item, values, set(), set(), set())
     here = users.get(str(item["name"]), 0)
     if row.evidence or not here:
         return row
@@ -568,13 +579,24 @@ def _job_rows(pipeline: str, job: dict[str, Any], resources: dict[str, dict[str,
 
 
 #: Outputs of a task that reads a private repository, which a reviewer has read
-#: and found history-free: (pipeline, job, step) -> output names. Pinned
-#: literally, as PINNED_REMOTE is; every other output of such a task counts as
-#: private (TheHub #63494, B3). `plan` writes `refresh/date` and
-#: `refresh/plan.tsv` (a list of image names and build contexts) and nothing else.
-HISTORY_FREE_OUTPUTS: dict[tuple[str, str, str], frozenset[str]] = {
-    ("thehub", "image-refresh", "task: plan"): frozenset({"refresh"}),
+#: and found history-free: (pipeline, job, step) -> (the `script_digest` of the
+#: task the reviewer read, output names). Pinned literally; every other output
+#: of such a task counts as private (TheHub #63494, B3), and so does every
+#: output once the task's script changes (review N3). `plan` writes
+#: `refresh/date` and `refresh/plan.tsv` (a list of image names and build
+#: contexts) and nothing else.
+HISTORY_FREE_OUTPUTS: dict[tuple[str, str, str], tuple[str, frozenset[str]]] = {
+    ("thehub", "image-refresh", "task: plan"): ("b44d6cbe97b9130a", frozenset({"refresh"})),
 }
+
+
+def script_digest(step: dict[str, Any]) -> str:
+    """What a task runs, hashed: its `run` and the params its script can read.
+    An exemption keyed on this lapses when the script changes (review N3)."""
+    config = step.get("config") or {}
+    what = {"run": config.get("run"), "params": [config.get("params"), step.get("params")]}
+    text = json.dumps(what, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def _private_artifacts(pipeline: str, job: str, steps: list[_Step], from_get: dict[str, str],
@@ -584,9 +606,10 @@ def _private_artifacts(pipeline: str, job: str, steps: list[_Step], from_get: di
     A private git get, and every output of a task that reads one or holds the
     repository's deploy key. Fails closed: such an output is history-free only
     when the task's script copies with `--exclude=./.git` (`export-tree`,
-    `export-pr`) or the task is named in HISTORY_FREE_OUTPUTS. A copy that
-    never names `.git` (`cp -a private/. out/`, `rsync -a`, `tar -C private .`)
-    carries the history.
+    `export-pr`) or HISTORY_FREE_OUTPUTS names the output and the task's
+    script still has the digest a reviewer read. A copy that never names
+    `.git` (`cp -a private/. out/`, `rsync -a`, `tar -C private .`) carries
+    the history.
     """
     private = {a for a, r in from_get.items() if private_git(resources.get(r, {}))}
     keys = {str((resources.get(r) or {}).get("source", {}).get("private_key", ""))
@@ -600,8 +623,10 @@ def _private_artifacts(pipeline: str, job: str, steps: list[_Step], from_get: di
             continue
         if "--exclude=./.git" in text:
             continue
-        private |= outputs_of(s.step) - HISTORY_FREE_OUTPUTS.get((pipeline, job, s.label),
-                                                                  frozenset())
+        digest, cleared = HISTORY_FREE_OUTPUTS.get((pipeline, job, s.label), ("", frozenset()))
+        if digest != script_digest(s.step):
+            cleared = frozenset()
+        private |= outputs_of(s.step) - cleared
     return private
 
 
@@ -702,15 +727,18 @@ def render(root: Path = CONCOURSE) -> str:
            "own step's tags. A check also gates the start of a build (R9). No resource here "
            "sets `check_every`, so every check runs every minute (Concourse's default; the "
            "web node sets no interval). A `version:` pin is shown beside its check: it does "
-           "not change where the check would run, and it exempts the resource from the "
-           "build-start gate, so no build waits for a pinned resource's check.", ""]
+           "not change where the check would run. It exempts the resource from the wait at "
+           "build start, but a job resolves a new pin only once the check has recorded it, "
+           "so the check of a pinned resource a job gets is held by R9 too.", ""]
     out += [f"- **{rule}** {text}." for rule, text in RULES.items()]
     out += ["", "Evidence is read from what each step references after anchors and merge "
             "keys are expanded, never from its name. A row lists every R1-R4 rule with "
-            "evidence. R5-R10 are tried only where R1-R4 found nothing, and the row lists "
-            "the first that holds it; so a row that needs this host may also carry a Vault "
-            "var (R7) or another hold the table does not show. The summary counts a row "
-            "under its first rule.", "",
+            "evidence. R5-R10 are tried only where R1-R4 found nothing: R7 first, then by "
+            "the kind of row, R10, R6 and R8 for a task, R8 for a put, R5 and R8 for a get, "
+            "R9 for a resource's check and R5 for a resource type's. The row lists the first "
+            "that holds it; so a row that needs this host may also carry a Vault var (R7) or "
+            "another hold the table does not show. The summary counts a row under its first "
+            "rule.", "",
             "## Summary", "", "Rows are step occurrences (a hook that runs in three places "
             "is three) and resource or resource type checks. A row's placement columns and "
             "its `here` columns add up to its `rows`.", ""]

@@ -3,8 +3,9 @@
 `scripts/step_placement.py` classifies each step and check of the three
 pipelines by what it references (the registry, Docker, a host service, the
 LAN) and by the rules that hold a step here although it needs none of those
-(its consumers, the host side of a remote step, trust, the timed wrapper, a
-trigger). It writes `deploy/concourse/STEP-PLACEMENT.md`.
+(its consumers, the host side of a remote step, trust, the timed wrapper, the
+build gate a check is, a task config it cannot read). It writes
+`deploy/concourse/STEP-PLACEMENT.md`.
 
 These tests fail when that table is stale, when a step's or resource's tags
 contradict its row (a row that needs nothing from this host and is not tagged
@@ -42,13 +43,14 @@ def _load_script() -> Any:
 
 placement = _load_script()
 
-# The resource checks that run on the `linux` workers. A check gates the start
-# of every build of a job that gets its resource without `passed:` (R9), so
-# only `zap` moves: it is pinned by `version:`, which exempts it from that
-# gate, and it is the one canary until the web node runs on the remote host.
+# The resource checks that run on the `linux` workers: none. A check gates the
+# start of every build of a job that gets its resource without `passed:`, and
+# a job resolves a pinned resource's new version only once its check has
+# recorded it (R9), so every check a job depends on stays here until the web
+# node runs on the remote host and has held (review D1).
 # Pinned literally, so widening the list is a reviewed change.
-MOVED_CHECKS = {
-    "thehub": {"zap"},
+MOVED_CHECKS: dict[str, set[str]] = {
+    "thehub": set(),
     "mykronos": set(),
     "personal-soc": set(),
 }
@@ -156,7 +158,8 @@ SYNTHETIC: dict[str, Any] = {
          "source": {"repository": "((registry))/x/y"}},
         {"name": "tick", "type": "time", "source": {"interval": "1h"}},
         {"name": "store", "type": "s3", "source": {"endpoint": "((hub-url))"}},
-        # Pinned: no build waits for its check, so the check may move.
+        # Pinned and got: no build waits for its check, but `j` resolves a new
+        # pin only once the check has recorded it, so the check stays (D1).
         {"name": "pinned", "type": "registry-image", "source": {"repository": "alpine"},
          "version": {"digest": "sha256:0"}},
         # Got only with `passed:`: no build waits for its check either.
@@ -248,7 +251,7 @@ def test_the_classifier_tells_the_rules_apart(synthetic: dict[str, Any]) -> None
         "check: private": "R7",
         "check: public": "R9",  # a build of `j` waits for it
         "check: img": "R9",
-        "check: pinned": "linux",  # pinned: no build waits for it
+        "check: pinned": "R9",  # a new pin resolves only once its check records it
         "check: built": "linux",  # got only with passed:
         "check: local": "R1",
         "check: tick": "R9",
@@ -310,6 +313,48 @@ def test_a_copy_that_keeps_the_history_is_a_fault(synthetic: dict[str, Any]) -> 
 def test_a_task_config_from_a_file_is_held_here(synthetic: dict[str, Any]) -> None:
     """Review N3: the classifier does not read `file:`, so it cannot clear it."""
     assert placement.tag_faults(synthetic["task: from-file"])
+
+
+def test_a_pinned_check_a_job_gets_is_held_here(synthetic: dict[str, Any]) -> None:
+    """Review D1 (2026-12-21): a `version:` pin exempts its resource from the
+    wait at build start, but a job resolves a new pin only once the check has
+    recorded it (atc/scheduler/algorithm/pinned_resolver.go). Tagged, a pin
+    changed while no `linux` worker runs would stop every job that gets it,
+    with nothing reported."""
+    row = synthetic["check: pinned"]
+    assert row.rules == ("R9",), row
+    assert placement.tag_faults(type(row)(**{**row.__dict__, "tags": ("linux",)}))
+
+
+def _task(doc: dict[str, Any], job_name: str, label: str) -> dict[str, Any]:
+    job = next(j for j in doc["jobs"] if j["name"] == job_name)
+    step: dict[str, Any] = next(s.step for s in placement.walk_job(job) if s.label == label)
+    return step
+
+
+def test_every_history_free_exemption_is_the_script_a_reviewer_read() -> None:
+    """Delta review N3: an exemption names the script it was read for, so an
+    edit to the task lapses it. Re-read the task, then pin the digest shown."""
+    for (pipeline, job, label), (digest, _) in placement.HISTORY_FREE_OUTPUTS.items():
+        doc, _ = placement.load(pipeline)
+        now = placement.script_digest(_task(doc, job, label))
+        assert now == digest, f"{pipeline} {job} {label} changed: re-read it, then pin {now}"
+
+
+def test_an_edited_exempt_task_loses_its_exemption(tmp_path: Path) -> None:
+    """Delta review N3: give `plan` a copy of the repository and its `refresh`
+    holds the history again, so the remote `build` that reads it is a fault."""
+    doc, values = placement.load("thehub")
+    run = _task(doc, "image-refresh", "task: plan")["config"]["run"]
+    run["args"] = [*run["args"][:-1], run["args"][-1] + "cp -a source/. refresh/\n"]
+    (tmp_path / "pipelines").mkdir()
+    (tmp_path / "vars").mkdir()
+    (tmp_path / "pipelines" / "thehub.yml").write_text(yaml.safe_dump(doc))
+    (tmp_path / "vars" / "thehub.yml").write_text(yaml.safe_dump(values))
+    build = next(r for r in placement.classify("thehub", tmp_path)
+                 if r.job == "image-refresh" and r.step == "task: build")
+    assert build.rules == ("R7",), build
+    assert placement.tag_faults(build)
 
 
 def test_tags_are_inherited_as_concourse_does() -> None:

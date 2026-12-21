@@ -123,8 +123,9 @@ groups:
 # A check on a remote worker that is off freezes, and those builds stay
 # pending with nothing reported. So every such check stays here (R9) until the
 # web node runs on the remote host and has held.
-# Only `zap` is tagged: it is pinned by `version:`, and a pinned resource is
-# exempt from that gate, so its check is the one canary.
+# No resource here is tagged: every image check gates a build. A pinned one
+# (`zap`) does too after a pin change: a job resolves a pinned version only
+# once that check has recorded it (atc pinned_resolver.go).
 # deploy/concourse/STEP-PLACEMENT.md classifies every step and check of this
 # pipeline, and scripts/step_placement.py writes it;
 # backend/tests/test_step_placement.py fails when a tag here contradicts it.
@@ -246,7 +247,6 @@ resources:
 
   - name: zap
     type: registry-image
-    tags: [linux]
     icon: spider
     # The same image `deploy/demo/docker-compose.yml` pins for the mykronos
     # DAST lane (D-114/B-053). Two pins of one tool at two versions means a
