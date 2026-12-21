@@ -49,6 +49,19 @@ groups:
   - name: pipeline
     jobs: [set-pipeline]
 
+# [TheHub #63494] `tags: [linux]` on a resource places its CHECK on the remote
+# `linux` workers, and nothing else: every get and put of it keeps its own
+# step's tags (atc/builds/planner.go). The tagged ones are public images no job
+# triggers on, so their checks (every minute, Concourse's default) need nothing
+# from this host. While the remote hosts are off these checks stop: jobs keep
+# the versions they have, and an image whose tag changed waits (with the jobs
+# that get it) for a remote worker to check it. A job's trigger stays here
+# (R9). deploy/concourse/STEP-PLACEMENT.md classifies every step and
+# check of this pipeline, and scripts/step_placement.py writes it;
+# backend/tests/test_step_placement.py fails when a tag here contradicts it.
+# The resource TYPE below stays untagged: a type's tags come before a step's
+# for the fetch of its image (atc FetchImagePlan), so tagging it would send
+# that fetch, for every registry-image step and check here, to a remote worker.
 resource_types:
   - name: registry-image
     type: registry-image
@@ -122,6 +135,7 @@ resources:
 
   - name: python
     type: registry-image
+    tags: [linux]
     icon: language-python
     source: { repository: python, tag: "3.13-slim" }
 
@@ -130,6 +144,7 @@ resources:
   # estate read code the same way.
   - name: pwsh
     type: registry-image
+    tags: [linux]
     icon: powershell
     source: { repository: mcr.microsoft.com/powershell, tag: "7.5-debian-12" }
 
@@ -138,11 +153,13 @@ resources:
   # depend on it.
   - name: checkov
     type: registry-image
+    tags: [linux]
     icon: file-cog-outline
     source: { repository: bridgecrew/checkov, tag: "3.2.334" }
 
   - name: node
     type: registry-image
+    tags: [linux]
     icon: nodejs
     source: { repository: node, tag: "24-slim" }
 
@@ -150,6 +167,7 @@ resources:
   # privileged task: Trivy pulls the image itself.
   - name: trivy
     type: registry-image
+    tags: [linux]
     icon: shield-search
     source: { repository: aquasec/trivy, tag: "0.58.1" }
 
