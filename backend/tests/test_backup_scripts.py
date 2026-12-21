@@ -156,9 +156,9 @@ class TestCodec:
         src, dst = tmp_path / "p.bin", tmp_path / "p.hubenc"
         src.write_bytes(plain)
         result = call_json(
-            f"$fs = [IO.File]::OpenRead('{src}'); "
+            f"& {{ $fs = [IO.File]::OpenRead('{src}'); "
             f"try {{ Protect-BackupStream -Stream $fs -Destination '{dst}' -Key '{KEY}' "
-            "-ChunkBytes 3000 } finally { $fs.Dispose() }"
+            "-ChunkBytes 3000 } finally { $fs.Dispose() } }"
         )
         assert result["Frames"] == 4
         assert result["PlaintextBytes"] == len(plain)

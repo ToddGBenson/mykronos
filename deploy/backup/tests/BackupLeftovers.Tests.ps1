@@ -206,7 +206,7 @@ Describe 'the streamed encryptor (Protect-BackupStream)' {
         $src = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes(("$($script:MarkerText)broken " * 200000)))
         $broken = [BrokenStream]::new($src, 5MB)
         $dest = Join-Path $TestDrive 'broken.hubenc'
-        { Protect-BackupStream -Stream $broken -Destination $dest -Key $script:TestKey } | Should -Throw
+        { Protect-BackupStream -Stream $broken -Destination $dest -Key $script:TestKey } | Should -Throw -ExpectedMessage '*the pipe broke*'
         Test-Path -LiteralPath $dest | Should -BeFalse
         Test-Path -LiteralPath "$dest.partial" | Should -BeFalse
         Find-Plaintext -Path $TestDrive | Should -BeNullOrEmpty
