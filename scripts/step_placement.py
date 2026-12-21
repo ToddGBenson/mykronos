@@ -559,10 +559,10 @@ def tag_faults(row: Row) -> list[str]:
         return [f"{name}: needs nothing from this host ({row.placement}) but is not tagged linux"]
     if row.placement.startswith("linux-3") and tags != {"small"}:
         return [f"{name}: runs on linux-3 and must say exactly [small], not {sorted(tags)}"]
-    if row.placement in (HOST_PLACE, WEB_PLACE) or row.placement in DEFERRED.values():
-        if tags & REMOTE_TAGS:
-            why = "; ".join(row.evidence) or row.placement
-            return [f"{name}: tagged {sorted(tags)} but stays on {row.placement}: {why}"]
+    stays = row.placement in (HOST_PLACE, WEB_PLACE) or row.placement in DEFERRED.values()
+    if stays and tags & REMOTE_TAGS:
+        why = "; ".join(row.evidence) or row.placement
+        return [f"{name}: tagged {sorted(tags)} but stays on {row.placement}: {why}"]
     return []
 
 

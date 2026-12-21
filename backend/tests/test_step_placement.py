@@ -182,7 +182,7 @@ SYNTHETIC: dict[str, Any] = {
             {"do": [{"get": "tools", "tags": ["linux"]},
                     {"task": "remote-tools", "tags": ["linux"], "image": "tools"}],
              "timeout": "10m"},
-            {"put": "store"},
+            {"put": "store", "inputs": ["public"]},
             {"set_pipeline": "self", "file": "public/p.yml"},
         ],
     }],
