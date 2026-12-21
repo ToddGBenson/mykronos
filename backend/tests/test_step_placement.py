@@ -9,7 +9,8 @@ trigger). It writes `deploy/concourse/STEP-PLACEMENT.md`.
 These tests fail when that table is stale, when a step's or resource's tags
 contradict its row (a row that needs nothing from this host and is not tagged
 `linux`, or a tagged one that must stay), and when the classifier stops being
-able to tell the rules apart.
+able to tell the rules apart. A step's tags are the ones it runs with,
+inherited from its `do:`, `in_parallel:` or job when it has none of its own.
 """
 
 from __future__ import annotations
@@ -41,12 +42,14 @@ def _load_script() -> Any:
 
 placement = _load_script()
 
-# The resource checks that run on the `linux` workers: public images no job
-# triggers on. Pinned literally, so widening the list is a reviewed change.
+# The resource checks that run on the `linux` workers. A check gates the start
+# of every build of a job that gets its resource without `passed:` (R9), so
+# only `zap` moves: it is pinned by `version:`, which exempts it from that
+# gate, and it is the one canary until the web node runs on the remote host.
+# Pinned literally, so widening the list is a reviewed change.
 MOVED_CHECKS = {
-    "thehub": {"python", "image-fetcher", "pwsh", "python313", "checkov", "trivy", "zap",
-               "prowler", "kaniko"},
-    "mykronos": {"python", "pwsh", "checkov", "node", "trivy"},
+    "thehub": {"zap"},
+    "mykronos": set(),
     "personal-soc": set(),
 }
 
@@ -117,6 +120,13 @@ def test_the_table_has_a_row_for_every_step_and_check(
     assert len(rows[pipeline]) == steps + checks
 
 
+def test_the_summary_adds_up(rows: dict[str, list[Any]]) -> None:
+    """Review N1: the `linux` column counted the linux-3 rows too."""
+    for line in placement._summary(rows)[2:]:
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        assert int(cells[1]) == sum(int(c) for c in cells[2:]), line
+
+
 def test_the_table_states_every_rule() -> None:
     text = placement.TABLE.read_text(encoding="utf-8")
     for rule in placement.RULES:
@@ -146,10 +156,16 @@ SYNTHETIC: dict[str, Any] = {
          "source": {"repository": "((registry))/x/y"}},
         {"name": "tick", "type": "time", "source": {"interval": "1h"}},
         {"name": "store", "type": "s3", "source": {"endpoint": "((hub-url))"}},
+        # Pinned: no build waits for its check, so the check may move.
+        {"name": "pinned", "type": "registry-image", "source": {"repository": "alpine"},
+         "version": {"digest": "sha256:0"}},
+        # Got only with `passed:`: no build waits for its check either.
+        {"name": "built", "type": "registry-image", "source": {"repository": "o/built"}},
     ],
     "jobs": [{
         "name": "j",
         "plan": [
+            {"get": "pinned"},
             {"get": "tick", "trigger": True},
             {"get": "private"},
             {"get": "img"},
@@ -184,6 +200,34 @@ SYNTHETIC: dict[str, Any] = {
              "timeout": "10m"},
             {"put": "store", "inputs": ["public"]},
             {"set_pipeline": "self", "file": "public/p.yml"},
+            # B2: a host step that takes `linux` from its `do:` or `in_parallel:`.
+            {"do": [{"task": "host-in-do", "image": "img", "params": {"URL": "((hub-url))"}}],
+             "tags": ["linux"], "timeout": "10m"},
+            {"in_parallel": [{"task": "host-in-parallel", "image": "img",
+                              "params": {"URL": "((hub-url))"}}],
+             "tags": ["linux"]},
+            # B3: a full copy that never names .git still carries the history.
+            {"task": "copy-all", "image": "img",
+             "config": {"inputs": [{"name": "private"}], "outputs": [{"name": "copied-all"}],
+                        "run": {"path": "sh", "args": ["-c", "cp -a private/. copied-all/"]}}},
+            {"do": [{"task": "reads-copy-all", "tags": ["linux"], "image": "img",
+                     "config": {"inputs": [{"name": "copied-all"}]}}],
+             "timeout": "10m"},
+            # N3: a config the classifier does not read is held here.
+            {"do": [{"task": "from-file", "tags": ["linux"], "file": "public/task.yml"}],
+             "timeout": "10m"},
+            {"put": "built", "inputs": ["public"]},
+        ],
+    }, {
+        # B2: a host step that takes `linux` from its job.
+        "name": "tagged-job",
+        "tags": ["linux"],
+        "plan": [
+            {"get": "built", "passed": ["j"]},
+            {"task": "host-in-job", "params": {"URL": "((hub-url))"},
+             "config": {"image_resource": {"type": "registry-image",
+                                           "source": {"repository": "python"}},
+                        "inputs": [{"name": "built"}]}},
         ],
     }],
 }
@@ -202,8 +246,10 @@ def test_the_classifier_tells_the_rules_apart(synthetic: dict[str, Any]) -> None
     want = {
         "check: registry-image": "R5",  # checks and steps of the type run here
         "check: private": "R7",
-        "check: public": "linux",
-        "check: img": "linux",
+        "check: public": "R9",  # a build of `j` waits for it
+        "check: img": "R9",
+        "check: pinned": "linux",  # pinned: no build waits for it
+        "check: built": "linux",  # got only with passed:
         "check: local": "R1",
         "check: tick": "R9",
         "check: store": "R3",
@@ -227,12 +273,62 @@ def test_the_classifier_tells_the_rules_apart(synthetic: dict[str, Any]) -> None
         "task: remote-tools": "linux",
         "put: store": "R3",
         "set_pipeline: self": "web node",
+        "task: host-in-do": "R3",
+        "task: host-in-parallel": "R3",
+        "task: host-in-job": "R3",
+        "task: copy-all": "R7",
+        "task: reads-copy-all": "R7",  # copied-all keeps private's .git
+        "task: from-file": "R10",
     }
     got = {
         step: (row.placement if row.placement != placement.HOST_PLACE else row.rules[0])
         for step, row in synthetic.items() if step in want
     }
     assert got == want
+
+
+@pytest.mark.parametrize("step", ["task: host-in-do", "task: host-in-parallel",
+                                  "task: host-in-job"])
+def test_an_inherited_tag_on_a_host_step_is_a_fault(
+    step: str, synthetic: dict[str, Any]
+) -> None:
+    """Review B2: Concourse 8.3.4 gives a step with no tags of its own those of
+    its `do:`, `in_parallel:` or job (atc/builds/planner.go effectiveTags)."""
+    row = synthetic[step]
+    assert row.tags == ("linux",)
+    assert placement.tag_faults(row), row
+
+
+def test_a_copy_that_keeps_the_history_is_a_fault(synthetic: dict[str, Any]) -> None:
+    """Review B3: `cp -a private/. copied-all/` never names .git; the tagged
+    task that reads its output would put the history on a remote worker."""
+    row = synthetic["task: reads-copy-all"]
+    assert row.rules == ("R7",)
+    assert placement.tag_faults(row), row
+
+
+def test_a_task_config_from_a_file_is_held_here(synthetic: dict[str, Any]) -> None:
+    """Review N3: the classifier does not read `file:`, so it cannot clear it."""
+    assert placement.tag_faults(synthetic["task: from-file"])
+
+
+def test_tags_are_inherited_as_concourse_does() -> None:
+    """Own tags first, then the nearest `do:` / `in_parallel:` with tags, then
+    the job's. A hook inherits what its step inherited, not the step's own;
+    `try:` passes tags through; the web node's steps take none."""
+    job = {"name": "x", "tags": ["job"], "plan": [
+        {"task": "a"},
+        {"do": [{"task": "b"}, {"task": "c", "tags": ["own"]}], "tags": ["do"],
+         "on_failure": {"task": "d"}},
+        {"in_parallel": {"steps": [{"get": "e"}]}, "tags": ["par"]},
+        {"try": {"put": "f"}},
+        {"set_pipeline": "self", "file": "p/p.yml"},
+    ], "ensure": {"task": "g"}}
+    got = {s.label: s.tags for s in placement.walk_job(job)}
+    assert got == {
+        "task: a": ("job",), "task: b": ("do",), "task: c": ("own",), "task: d": ("job",),
+        "get: e": ("par",), "put: f": ("job",), "set_pipeline: self": (), "task: g": ("job",),
+    }
 
 
 def test_a_contradicting_tag_is_a_fault(synthetic: dict[str, Any]) -> None:

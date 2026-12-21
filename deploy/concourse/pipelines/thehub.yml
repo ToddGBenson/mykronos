@@ -115,14 +115,18 @@ groups:
     jobs: [set-pipeline, cicd-drift]
 
 # [TheHub #63494] `tags: [linux]` on a resource places its CHECK on the remote
-# `linux` workers, and nothing else: every get and put of it keeps its own
-# step's tags (atc/builds/planner.go). The tagged ones are public images no job
-# triggers on, so their checks (every minute, Concourse's default) need nothing
-# from this host. While the remote hosts are off these checks stop: jobs keep
-# the versions they have, and an image whose tag changed waits (with the jobs
-# that get it) for a remote worker to check it. A job's trigger stays here
-# (R9). deploy/concourse/STEP-PLACEMENT.md classifies every step and
-# check of this pipeline, and scripts/step_placement.py writes it;
+# `linux` workers, and with it the fetch of its type's image for that check
+# (the type below is custom). Every get and put of it keeps its own step's
+# tags (atc/builds/planner.go). A check also gates build start (Concourse
+# 8.3.4): a build of a job that gets an unpinned resource without `passed:`
+# starts only once that resource's check has run since the build was created.
+# A check on a remote worker that is off freezes, and those builds stay
+# pending with nothing reported. So every such check stays here (R9) until the
+# web node runs on the remote host and has held.
+# Only `zap` is tagged: it is pinned by `version:`, and a pinned resource is
+# exempt from that gate, so its check is the one canary.
+# deploy/concourse/STEP-PLACEMENT.md classifies every step and check of this
+# pipeline, and scripts/step_placement.py writes it;
 # backend/tests/test_step_placement.py fails when a tag here contradicts it.
 # The resource TYPE below stays untagged: a type's tags come before a step's
 # for the fetch of its image (atc FetchImagePlan), so tagging it would send
@@ -179,7 +183,6 @@ resources:
 
   - name: python
     type: registry-image
-    tags: [linux]
     icon: language-python
     # 3.14 to match TheHub's own backend/Dockerfile. The lane ran 3.13 against
     # a 3.14 codebase, which is one more variable than a test lane should have.
@@ -191,7 +194,6 @@ resources:
   # image and tag as `resource_types` above.
   - name: image-fetcher
     type: registry-image
-    tags: [linux]
     icon: docker
     source: { repository: concourse/registry-image-resource, tag: "1.10" }
 
@@ -200,7 +202,6 @@ resources:
   # lanes read code the same way.
   - name: pwsh
     type: registry-image
-    tags: [linux]
     icon: powershell
     source: { repository: mcr.microsoft.com/powershell, tag: "7.5-debian-12" }
 
@@ -217,13 +218,11 @@ resources:
   # is the same 3.13 the mykronos pipeline's passing sast lane uses.
   - name: python313
     type: registry-image
-    tags: [linux]
     icon: language-python
     source: { repository: python, tag: "3.13-slim" }
 
   - name: checkov
     type: registry-image
-    tags: [linux]
     icon: file-cog-outline
     source: { repository: bridgecrew/checkov, tag: "3.2.334" }
 
@@ -242,7 +241,6 @@ resources:
 
   - name: trivy
     type: registry-image
-    tags: [linux]
     icon: shield-search
     source: { repository: aquasec/trivy, tag: "0.58.1" }
 
@@ -278,13 +276,11 @@ resources:
 
   - name: prowler
     type: registry-image
-    tags: [linux]
     icon: cloud-search-outline
     source: { repository: toniblyx/prowler, tag: ((prowler-version)) }
 
   - name: kaniko
     type: registry-image
-    tags: [linux]
     icon: hammer-wrench
     source: { repository: gcr.io/kaniko-project/executor, tag: v1.23.2-debug }
 

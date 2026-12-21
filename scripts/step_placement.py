@@ -118,14 +118,27 @@ RULES: dict[str, str] = {
           "here (only a history-free tree and the image `fetch-image` makes cross); "
           "moving them is the operator's call",
     "R8": "wrapper: a step a remote worker could run that is not inside a timed `do:` or "
-          "`try:`. A tagged step waits for a worker before its own `timeout:` starts, so a "
-          "bare one holds its job and serial group forever while the remote hosts are off",
-    "R9": "trigger: the check of a resource a job triggers on. On a remote worker that is off "
-          "it would stop every lane behind it with nothing reported",
+          "`try:`. A tagged step errors at once (\"no workers satisfying\") when no worker "
+          "with its tag is running, and waits, before its own `timeout:` starts, when one is "
+          "running but not chosen; so while the remote hosts are off a bare one fails its "
+          "job, or holds it and its serial group",
+    "R9": "build gate: the check of a resource a job triggers on, or of an unpinned resource "
+          "a job gets without `passed:`. On Concourse 8.3.4 a build of that job starts only "
+          "once the check has run since the build was created (atc/db/build.go "
+          "`NonTriggeringResourcesChecked`, `ResourcesChecked`). A check on a remote worker "
+          "that is off freezes, and every new build of the job stays pending with nothing "
+          "reported. A resource pinned by `version:` is exempt from that gate",
+    "R10": "unread: a task whose config is in a `file:` the classifier does not read; held "
+           "here until the config is inline or the classifier reads the file",
 }
 
 #: The rules that say a row needs this host, as against holding it here.
 NEEDS_HOST = ("R1", "R2", "R3", "R4")
+
+
+def rule_of(evidence: str) -> str:
+    """The rule an evidence string cites: its first word (`R10`, not `R1`)."""
+    return evidence.split(" ", 1)[0]
 
 
 @dataclass(frozen=True)
@@ -148,6 +161,8 @@ class _Step:
     kind: str
     fallback: bool
     timed: bool
+    #: The tags the step runs with: its own, else its `do:` / `in_parallel:`'s, else its job's.
+    tags: tuple[str, ...] = ()
     evidence: list[str] = field(default_factory=list)
     placement: str = ""
 
@@ -199,17 +214,44 @@ def _body(step: dict[str, Any]) -> list[dict[str, Any]]:
     return body
 
 
-def _subtree(step: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    yield step
+def _tags(node: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(str(t) for t in node.get("tags") or ())
+
+
+def effective_tags(step: dict[str, Any], inherited: tuple[str, ...]) -> tuple[str, ...]:
+    """The tags a step runs with on Concourse 8.3.4 (atc/builds/planner.go
+    `effectiveTags`): a task, get or put takes its own `tags` when it has any,
+    else those of the nearest enclosing `do:` or `in_parallel:` that has any,
+    else the job's. `set_pipeline` and `load_var` run on the web node and take
+    none."""
+    if kind_of(step) in ("set_pipeline", "load_var"):
+        return ()
+    return _tags(step) or inherited
+
+
+def _inner_tags(step: dict[str, Any], inherited: tuple[str, ...]) -> tuple[str, ...]:
+    """What the body of `step` inherits: a `do:` or `in_parallel:` with tags
+    replaces the inherited ones for its body (planner VisitDo, VisitInParallel);
+    `try:` passes them through. A hook is visited outside the step it hangs off,
+    so it inherits what that step inherited, never the step's own tags."""
+    if ("do" in step or "in_parallel" in step) and _tags(step):
+        return _tags(step)
+    return inherited
+
+
+def _subtree(step: dict[str, Any],
+             inherited: tuple[str, ...]) -> Iterator[tuple[dict[str, Any], tuple[str, ...]]]:
+    """`step`, its body and its hooks, each with the tags it runs with."""
+    yield step, effective_tags(step, inherited)
     for child in _body(step):
-        yield from _subtree(child)
+        yield from _subtree(child, _inner_tags(step, inherited))
     for hook in HOOKS:
         if isinstance(step.get(hook), dict):
-            yield from _subtree(step[hook])
+            yield from _subtree(step[hook], inherited)
 
 
-def remote_tagged(step: dict[str, Any]) -> bool:
-    return bool(REMOTE_TAGS & set(step.get("tags") or []))
+def remote_tagged(tags: tuple[str, ...]) -> bool:
+    return bool(REMOTE_TAGS & set(tags))
 
 
 def walk_job(job: dict[str, Any]) -> list[_Step]:
@@ -218,28 +260,34 @@ def walk_job(job: dict[str, Any]) -> list[_Step]:
     `timed`: inside the body of a `do:` or `try:` that carries a timeout; a
     wrapper's hooks run outside its deadline, so they inherit the outer value.
     `fallback`: in the `on_failure` / `on_error` of a step holding a remote one.
+    `tags`: the step's effective tags (`effective_tags`), inherited from the
+    job and any enclosing `do:` or `in_parallel:` (TheHub #63494, B2).
     """
     found: list[_Step] = []
 
-    def walk(step: dict[str, Any], where: str, fallback: bool, timed: bool) -> None:
+    def walk(step: dict[str, Any], where: str, fallback: bool, timed: bool,
+             inherited: tuple[str, ...]) -> None:
         kind = kind_of(step)
         if kind:
-            found.append(_Step(step, where, f"{kind}: {step[kind]}", kind, fallback, timed))
+            found.append(_Step(step, where, f"{kind}: {step[kind]}", kind, fallback, timed,
+                               effective_tags(step, inherited)))
         here = timed or bool(step.get("timeout") and ("do" in step or "try" in step))
         for child in _body(step):
-            walk(child, where, fallback, here)
-        holds_remote = any(remote_tagged(s) or reads_exit_record(s) for s in _subtree(step))
+            walk(child, where, fallback, here, _inner_tags(step, inherited))
+        holds_remote = any(remote_tagged(tags) or reads_exit_record(s, tags)
+                           for s, tags in _subtree(step, inherited))
         for hook in HOOKS:
             if isinstance(step.get(hook), dict):
                 walk(step[hook], f"{where} > {hook}",
-                     fallback or (hook in FALLBACK_HOOKS and holds_remote), timed)
+                     fallback or (hook in FALLBACK_HOOKS and holds_remote), timed, inherited)
 
+    job_tags = _tags(job)
     for step in job.get("plan") or []:
         if isinstance(step, dict):
-            walk(step, "plan", False, False)
+            walk(step, "plan", False, False, job_tags)
     for hook in HOOKS:
         if isinstance(job.get(hook), dict):
-            walk(job[hook], f"job > {hook}", False, False)
+            walk(job[hook], f"job > {hook}", False, False, job_tags)
     return found
 
 
@@ -281,9 +329,10 @@ def outputs_of(step: dict[str, Any]) -> set[str]:
     return set()
 
 
-def reads_exit_record(step: dict[str, Any]) -> bool:
-    """A host task that reads `ran` or `probed`, by either of its names."""
-    if kind_of(step) != "task" or remote_tagged(step):
+def reads_exit_record(step: dict[str, Any], tags: tuple[str, ...]) -> bool:
+    """A host task that reads `ran` or `probed`, by either of its names.
+    `tags`: the task's effective tags."""
+    if kind_of(step) != "task" or remote_tagged(tags):
         return False
     declared = {
         str(i.get("name"))
@@ -337,7 +386,7 @@ def text_evidence(text: str, values: dict[str, Any]) -> list[str]:
 
 def _as_registry(found: list[str]) -> list[str]:
     """Evidence in an image's source is a registry read, whatever it names."""
-    return [f"R1 {e.split(' ', 1)[1]}" if e[:2] in ("R3", "R4") else e for e in found]
+    return [f"R1 {e.split(' ', 1)[1]}" if rule_of(e) in ("R3", "R4") else e for e in found]
 
 
 def vault_evidence(text: str, values: dict[str, Any], params: dict[str, Any]) -> list[str]:
@@ -378,7 +427,7 @@ def _dedupe(items: list[str]) -> list[str]:
 
 
 def rules_of(evidence: list[str] | tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(sorted({e[:2] for e in evidence}))
+    return tuple(sorted({rule_of(e) for e in evidence}, key=lambda r: int(r[1:])))
 
 
 # ── classifying ───────────────────────────────────────────────────────────
@@ -388,11 +437,12 @@ def classify(pipeline: str, root: Path = CONCOURSE) -> list[Row]:
     doc, values = load(pipeline, root)
     resources = {r["name"]: r for r in doc.get("resources") or []}
     jobs = doc.get("jobs") or []
-    triggers = {
-        str(s.step.get("resource", s.step["get"]))
-        for job in jobs for s in walk_job(job) if s.kind == "get" and s.step.get("trigger")
-    }
-    rows = [_check_row(pipeline, "resource", r, values, triggers)
+    gets = [s.step for job in jobs for s in walk_job(job) if s.kind == "get"]
+    triggers = {str(g.get("resource", g["get"])) for g in gets if g.get("trigger")}
+    # A build waits for the check of every unpinned resource its job gets
+    # without `passed:` (TheHub #63494, B1).
+    waited = {str(g.get("resource", g["get"])) for g in gets if not g.get("passed")}
+    rows = [_check_row(pipeline, "resource", r, values, triggers, waited)
             for r in doc.get("resources") or []]
     # Where a custom type's image is fetched: for each check and step of the type.
     users = Counter(str(r.get("type")) for r, row in zip(doc.get("resources") or [], rows,
@@ -411,11 +461,15 @@ def classify(pipeline: str, root: Path = CONCOURSE) -> list[Row]:
 
 
 def _check_row(pipeline: str, kind: str, item: dict[str, Any], values: dict[str, Any],
-               triggers: set[str]) -> Row:
-    """A resource's or resource type's check: its `tags` place the check alone."""
+               triggers: set[str], waited: set[str]) -> Row:
+    """A resource's or resource type's check. Its `tags` place the check, and
+    the fetch of its type's image for that check; no get or put of it. What
+    the check gates is R9: a job's builds wait for it unless it is pinned."""
     evidence = resource_evidence(item, values)
     if not evidence and item["name"] in triggers:
         evidence = ["R9 a job triggers on it"]
+    elif not evidence and item["name"] in waited and not item.get("version"):
+        evidence = ["R9 a build waits for its check (a job gets it without passed:)"]
     every = str(item.get("check_every") or "1m (default)")
     where = f"check_every {every}" + (", version pinned" if item.get("version") else "")
     return Row(pipeline, f"({kind} check)", f"check: {item['name']}", where,
@@ -429,7 +483,7 @@ def _type_row(pipeline: str, item: dict[str, Any], values: dict[str, Any],
     image for every check and step of the type that has no tags of its own
     (atc FetchImagePlan takes the type's tags before the step's), so the type
     stays wherever any of those runs here."""
-    row = _check_row(pipeline, "resource type", item, values, set())
+    row = _check_row(pipeline, "resource type", item, values, set(), set())
     here = users.get(str(item["name"]), 0)
     if row.evidence or not here:
         return row
@@ -454,7 +508,7 @@ def _job_rows(pipeline: str, job: dict[str, Any], resources: dict[str, dict[str,
     steps = walk_job(job)
     from_get = {str(s.step["get"]): str(s.step.get("resource", s.step["get"]))
                 for s in steps if s.kind == "get"}
-    private = _private_artifacts(steps, from_get, resources)
+    private = _private_artifacts(pipeline, job["name"], steps, from_get, resources)
 
     for s in steps:
         if s.kind == "get":
@@ -478,7 +532,10 @@ def _job_rows(pipeline: str, job: dict[str, Any], resources: dict[str, dict[str,
         if pinned:
             s.placement = pinned
             continue
-        if not s.evidence and s.kind == "task" and (s.fallback or reads_exit_record(s.step)):
+        if not s.evidence and s.kind == "task" and s.step.get("file"):
+            s.evidence = [f"R10 config in {s.step['file']}"]
+        if not s.evidence and s.kind == "task" and (
+                s.fallback or reads_exit_record(s.step, s.tags)):
             s.evidence = ["R6 the host side of a remote step"]
         if not s.evidence and not s.timed:
             s.evidence = ["R8 not in a timed wrapper"]
@@ -505,20 +562,31 @@ def _job_rows(pipeline: str, job: dict[str, Any], resources: dict[str, dict[str,
     for s in steps:
         if s.placement == HOST_PLACE:
             users.update(_types_used(s.step, resources))
-    rows = [Row(pipeline, job["name"], s.label, s.where, tuple(s.step.get("tags") or ()),
+    rows = [Row(pipeline, job["name"], s.label, s.where, s.tags,
                 tuple(_dedupe(s.evidence)), rules_of(s.evidence), s.placement) for s in steps]
     return rows, users
 
 
-def _private_artifacts(steps: list[_Step], from_get: dict[str, str],
+#: Outputs of a task that reads a private repository, which a reviewer has read
+#: and found history-free: (pipeline, job, step) -> output names. Pinned
+#: literally, as PINNED_REMOTE is; every other output of such a task counts as
+#: private (TheHub #63494, B3). `plan` writes `refresh/date` and
+#: `refresh/plan.tsv` (a list of image names and build contexts) and nothing else.
+HISTORY_FREE_OUTPUTS: dict[tuple[str, str, str], frozenset[str]] = {
+    ("thehub", "image-refresh", "task: plan"): frozenset({"refresh"}),
+}
+
+
+def _private_artifacts(pipeline: str, job: str, steps: list[_Step], from_get: dict[str, str],
                        resources: dict[str, dict[str, Any]]) -> set[str]:
     """The artifacts of a build that hold a private repository's git history.
 
-    A private git get, and the outputs of a task that reads one or holds the
-    repository's deploy key and whose script handles a `.git` it does not
-    exclude (`pick`, `smoke-inputs`). `export-tree` and `export-pr` copy with
-    `--exclude=./.git`, so their trees carry no history. A task that only
-    reads the source for data (`plan` writes plan.tsv) names no `.git`.
+    A private git get, and every output of a task that reads one or holds the
+    repository's deploy key. Fails closed: such an output is history-free only
+    when the task's script copies with `--exclude=./.git` (`export-tree`,
+    `export-pr`) or the task is named in HISTORY_FREE_OUTPUTS. A copy that
+    never names `.git` (`cp -a private/. out/`, `rsync -a`, `tar -C private .`)
+    carries the history.
     """
     private = {a for a, r in from_get.items() if private_git(resources.get(r, {}))}
     keys = {str((resources.get(r) or {}).get("source", {}).get("private_key", ""))
@@ -530,8 +598,10 @@ def _private_artifacts(steps: list[_Step], from_get: dict[str, str],
         text = "\n".join(strings(_own(s.step)))
         if not (inputs_of(s.step) & private or any(k in text for k in keys)):
             continue
-        if ".git" in text and "--exclude=./.git" not in text:
-            private |= outputs_of(s.step)
+        if "--exclude=./.git" in text:
+            continue
+        private |= outputs_of(s.step) - HISTORY_FREE_OUTPUTS.get((pipeline, job, s.label),
+                                                                  frozenset())
     return private
 
 
@@ -543,7 +613,7 @@ def _image_evidence(step: dict[str, Any], resources: dict[str, dict[str, Any]],
     image = step.get("image")
     if image and str(image) in from_get:
         found = resource_evidence(resources.get(from_get[str(image)], {}), values)
-        return [e for e in found if e[:2] in NEEDS_HOST]
+        return [e for e in found if rule_of(e) in NEEDS_HOST]
     # An image a task of this build made (`fetch-image`) is streamed, not pulled.
     return []
 
@@ -588,8 +658,11 @@ def _summary(by_pipeline: dict[str, list[Row]]) -> list[str]:
             *[f"here {r}" for r in RULES]]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for pipeline, rows in by_pipeline.items():
-        def placed(prefix: str, rows: list[Row] = rows) -> int:
-            return sum(r.placement.startswith(prefix) for r in rows)
+        def placed(place: str, rows: list[Row] = rows) -> int:
+            # `linux` exactly: the linux-3 rows start with it too (review N1).
+            if place == LINUX_PLACE:
+                return sum(r.placement == LINUX_PLACE for r in rows)
+            return sum(r.placement.startswith(place) for r in rows)
         here = Counter(r.rules[0] for r in rows if r.placement == HOST_PLACE and r.rules)
         cells = [pipeline, str(len(rows)), *[str(placed(p)) for p in places],
                  *[str(here.get(rule, 0)) for rule in RULES]]
@@ -599,13 +672,14 @@ def _summary(by_pipeline: dict[str, list[Row]]) -> list[str]:
 
 def _blockers(by_pipeline: dict[str, list[Row]]) -> list[str]:
     """For the rows that need this host: what one change would free them."""
-    lines = ["| needs (R1-R4 evidence) | rows where it is the only need | rows that name it |",
+    lines = ["| needs (R1-R4 evidence) | rows where it is the only R1-R4 need (at most what "
+             "one change frees) | rows that name it |",
              "|---|---|---|"]
     only: Counter[str] = Counter()
     named: Counter[str] = Counter()
     for rows in by_pipeline.values():
         for row in rows:
-            needs = sorted({e for e in row.evidence if e[:2] in NEEDS_HOST})
+            needs = sorted({e for e in row.evidence if rule_of(e) in NEEDS_HOST})
             for e in needs:
                 named[e] += 1
             if len(needs) == 1:
@@ -618,25 +692,34 @@ def _blockers(by_pipeline: dict[str, list[Row]]) -> list[str]:
 def render(root: Path = CONCOURSE) -> str:
     by_pipeline = {p: classify(p, root) for p in PIPELINES}
     out = [BEGIN, "", "## The rules", "",
-           "A row **needs this host** (R1-R4), is **held here** (R5-R9), runs on the web "
+           "A row **needs this host** (R1-R4), is **held here** (R5-R10), runs on the web "
            "node (`set_pipeline`, `load_var`: no worker, no tags), or runs on the `linux` "
            "workers, where its step, or for a check its resource, says `tags: [linux]`. "
-           "A resource's `tags` place its check only; every `get` and "
-           "`put` of it keeps its own step's tags (atc/builds/planner.go). No resource here "
+           "A step's tags are the ones it runs with: its own, else those of the nearest "
+           "enclosing `do:` or `in_parallel:` that has any, else its job's "
+           "(atc/builds/planner.go). A resource's `tags` place its check, and with it the "
+           "fetch of its type's image for that check; every `get` and `put` of it keeps its "
+           "own step's tags. A check also gates the start of a build (R9). No resource here "
            "sets `check_every`, so every check runs every minute (Concourse's default; the "
-           "web node sets no interval). A `version:` pin is shown beside its check; it does "
-           "not change where the check would run.", ""]
+           "web node sets no interval). A `version:` pin is shown beside its check: it does "
+           "not change where the check would run, and it exempts the resource from the "
+           "build-start gate, so no build waits for a pinned resource's check.", ""]
     out += [f"- **{rule}** {text}." for rule, text in RULES.items()]
     out += ["", "Evidence is read from what each step references after anchors and merge "
-            "keys are expanded, never from its name. A row's rule column lists every rule "
-            "with evidence; the summary counts a row under its first.", "",
+            "keys are expanded, never from its name. A row lists every R1-R4 rule with "
+            "evidence. R5-R10 are tried only where R1-R4 found nothing, and the row lists "
+            "the first that holds it; so a row that needs this host may also carry a Vault "
+            "var (R7) or another hold the table does not show. The summary counts a row "
+            "under its first rule.", "",
             "## Summary", "", "Rows are step occurrences (a hook that runs in three places "
-            "is three) and resource or resource type checks.", ""]
+            "is three) and resource or resource type checks. A row's placement columns and "
+            "its `here` columns add up to its `rows`.", ""]
     out += _summary(by_pipeline)
     out += ["", "## What each need holds here", "",
-            "Rows that need this host, by evidence. *Only need* is the count that one change "
-            "(that service reachable from the `linux` workers) would free from R1-R4; such a "
-            "row would still have to pass R5-R9 to move.", ""]
+            "Rows that need this host, by evidence. *Only need* counts the rows where it is "
+            "the only R1-R4 evidence: at most what one change (that service reachable from "
+            "the `linux` workers) would free. R5-R10 were not tried for those rows, so some "
+            "may still be held here (by a Vault var, for one) after that change.", ""]
     out += _blockers(by_pipeline)
     for pipeline, rows in by_pipeline.items():
         out += ["", f"## {pipeline}", ""]

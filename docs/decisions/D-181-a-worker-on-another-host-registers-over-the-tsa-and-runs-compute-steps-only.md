@@ -4,7 +4,7 @@
 follow-up
 **Story:** TheHub #61659 · Refs D-174, TheHub #61607 (worker tags), TheHub #60841 (loopback publishes)
 
-**Amended 2026-12-20 (TheHub #63494, operator decision 2026-12-19 "Do B").** Point 3 no longer keeps every resource check untagged on worker-1: the checks of the public image resources no job triggers on run on `linux` (a resource's `tags` place its check alone). Every step and check of the three pipelines, and the rules that keep the rest here, are in [deploy/concourse/STEP-PLACEMENT.md](../../deploy/concourse/STEP-PLACEMENT.md), written by `scripts/step_placement.py`.
+**Amended 2026-12-20 (TheHub #63494, operator decision 2026-12-19 "Do B"; corrected 2026-12-21 after review).** Point 3 no longer keeps every resource check untagged on worker-1, but a check stays there whenever a build waits for it. A resource's `tags` place its check, and with it the fetch of its type's image for that check. A check also gates build start: on Concourse 8.3.4 a build of a job that gets an unpinned resource without `passed:` starts only once that check has run, so with no `linux` worker running such a check freezes and those builds stay pending with nothing reported. Those checks move with the trigger checks once the web node runs on the remote host and has held. Today only `zap`, pinned by `version:` and so exempt from that gate, runs its check on `linux`. Every step and check of the three pipelines, and the rules that keep the rest here, are in [deploy/concourse/STEP-PLACEMENT.md](../../deploy/concourse/STEP-PLACEMENT.md), written by `scripts/step_placement.py`.
 
 **The problem.** Both Concourse workers run in the Docker VM on the Windows
 host beside production. At 3 GiB each they have SIGKILLed each other's unit
