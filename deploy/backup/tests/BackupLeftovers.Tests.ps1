@@ -248,17 +248,19 @@ Describe 'the create''s lock' {
     It 'waits out a lock held for a moment, as a drill''s look holds it, and then runs' {
         $sb = New-BackupSandbox -Name 'lock-brief'
         $calls = Join-Path $sb.Docker 'calls.log'
+        $logs = Join-Path $sb.Backups 'logs'
         $lock = Lock-BackupRoot -Sandbox $sb
         try {
             $run = Start-BackupScript -Sandbox $sb -Script $script:BackupScript -Extra @('-MinFreeGB', '0')
-            # The preflight's last docker call is the third `volume inspect`;
-            # the lock comes next.
+            # Held until the run says it found the lock held and is waiting:
+            # the hold must overlap its attempt, whatever the host's speed.
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            while (@(Get-Content -LiteralPath $calls -ErrorAction SilentlyContinue | Where-Object { $_ -like 'volume inspect *' }).Count -lt 3) {
-                if ($sw.Elapsed.TotalSeconds -gt 120) { throw 'the preflight never finished' }
-                Start-Sleep -Milliseconds 200
+            while (-not (Get-ChildItem -LiteralPath $logs -Filter 'backup-*.log' -ErrorAction SilentlyContinue | Select-String -Pattern 'waiting for it' -Quiet)) {
+                if ($run.Process.HasExited) { throw "the run exited ($($run.Process.ExitCode)) instead of waiting for the lock: $($run.Out.GetAwaiter().GetResult())" }
+                if ($sw.Elapsed.TotalSeconds -gt 180) { throw 'the run never reached the lock' }
+                Start-Sleep -Milliseconds 100
             }
-            Start-Sleep -Seconds 2
+            Start-Sleep -Seconds 1
             @(Get-CreatedSet -Sandbox $sb).Count | Should -Be 0 -Because 'nothing is written before the lock'
             @(Get-Content -LiteralPath $calls | Where-Object { $_ -like 'volume ls*' }).Count | Should -Be 0 -Because 'the sweep runs only with the lock'
         } finally {
