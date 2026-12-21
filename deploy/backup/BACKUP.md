@@ -104,9 +104,21 @@ Sets newer than the one drilled get a `newest-set` check each:
 
 | The set | `newest-set` | Why |
 |---|---|---|
-| no `manifest.json`, or one still `pending`, and younger than the create limit (6 h) | skip: "still being written" | the create run may still be going: on a slow night it is, at 04:00 |
-| the same, older than the create limit | fail: "never finished" | Task Scheduler stops any create run that old, so it was killed or crashed |
+| no `manifest.json`, or one still `pending`; the newest set; and a create run holds `<backup root>\.lock` | skip: "still being written" | that run is writing it: on a slow night it is, at 04:00 |
+| the same, but no run holds the lock, or it is not the newest set | fail: "never finished", that night, however young it is | the run that wrote it is dead: killed or crashed |
 | a finished manifest that records a failure | fail: "did not succeed" | |
+
+**How the drill knows a run is alive.** The create holds `<backup
+root>\.lock` open with no sharing from just before it makes its set until
+it exits, and Windows closes it when the process dies, however it dies. So
+the drill asks the lock, not the set's age: a create that crashed ten
+minutes in is reported the same night, not a day later. It looks only when
+an unfinished set exists, by opening the file for an instant without
+taking it, and never creates it; a create that starts in that instant
+waits up to 10 s for the lock (and logs that it is waiting) instead of
+refusing. A run writes only its own set, which it makes right after it
+takes the lock, so only the newest set can be in progress: an older
+unfinished set is dead even while a newer run holds the lock.
 
 And a set OLDER than the one drilled that never finished, while it is under
 36 h old (`-MaxAgeHours`), fails `unfinished-set`: a create killed after the
@@ -116,6 +128,13 @@ run has finished by then.
 Before TheHub #63504 the first row was a fail. That is the `newest-set FAIL`
 of 2026-12-13, 12-19 and 12-20: each drill read a set its create run was
 still writing.
+
+Residual edges, both seconds wide. A create that starts between the drill's
+look at the lock and its second read of the sets reads as never finished: a
+false fail, never a false skip. And if the newest unfinished set is a dead
+run's and a new run takes the lock in the instant before it makes its own
+set folder, the dead set reads as in progress that once; the next drill
+names it as `unfinished-set` if it is still under 36 h old.
 
 What the drill checks: each file's size and SHA-256 against the manifest; each
 decrypts with this host's key; the SQLite snapshot passes `integrity_check`,
@@ -150,20 +169,46 @@ Those kills, and earlier ones, left plaintext in three places:
 - the drill's scratch `.drill-<stamp>\operational-db.sqlite`, decrypted,
   from the drill killed the same night, and one from 2026-11-27.
 
-**What the create does now.** No plaintext file exists at any point. Each
-component leaves its container on stdout (`docker run --rm -i --log-driver
-none ... sh -s`, or `docker exec -i ... python -`) and goes straight into
-the HUBENC1 encryptor (`Protect-CommandOutput`, `Protect-BackupStream` in
-`MyKronosBackup.psm1`). The encryptor writes the header, which carries the
-plaintext's size and SHA-256, last, over a placeholder of the same length,
-and names the file `<component>.hubenc.partial` until then. A kill leaves
-that `.partial`: ciphertext, which `Unprotect-BackupFile` refuses.
+**What the create does now.** No plaintext file exists on this host or in
+a Docker volume at any point (the database snapshot in the backend's `/tmp`
+is the one exception, below). Each component leaves its container on
+stdout (`docker run --rm -i --log-driver none ... sh -s`, or `docker exec
+-i ... python -`) and goes straight into the HUBENC1 encryptor
+(`Protect-CommandOutput`, `Protect-BackupStream` in `MyKronosBackup.psm1`).
+The header, which carries the plaintext's size and SHA-256, is written
+last, over a placeholder of the same length, and the file is named
+`<component>.hubenc.partial` until the stream has been checked (below). A
+kill leaves that `.partial`: ciphertext under a placeholder header, which
+`Unprotect-BackupFile` and TheHub's reader refuse.
 `--log-driver none` matters: otherwise a container's stdout, which is the
-archive, is also written to its log file on disk. The one plaintext copy
-outside a process's memory is the database snapshot, for the seconds SQLite
-takes to write it, in the backend container's `/tmp` (mode 0600): the
-snapshot script unlinks it before it sends a byte, inside the container,
-where killing the create script cannot stop it.
+archive, is also written to its log file on disk.
+
+**A stream is checked before it is named.** A stream that ended is not yet
+a stream that ended well: a container that died part-way ends its stdout
+cleanly too. So the encryptor leaves the archive unsealed (placeholder
+header, `.partial` name) and the create seals and names it
+(`Complete-BackupStream`) only after it has checked the container's exit
+code and result lines, and the container's own byte count and SHA-256 of
+every byte it wrote to stdout (the `STREAM` line: `tee` into `sha256sum`
+and `wc` in the tar containers, `hashlib` in the database snapshot), which
+must equal what the encryptor received (`Assert-StreamDigest`). A mismatch,
+or no `STREAM` line, fails that component and removes its `.partial`. This
+check runs on every component, every night: until it existed, the tar
+streams' only end-to-end check was the drill's untar.
+
+**The database snapshot** is the one plaintext copy outside a process's
+memory, in the backend container's `/tmp` (mode 0600; the container's
+writable layer, not tmpfs). It has a name from the start of SQLite's backup
+until the integrity check and the per-table counts are done, which is
+minutes on a loaded night: the whole database stage took 184 s on
+2026-12-19 and 28 min on 12-20. Then the snapshot script unlinks it, inside
+the container, before it sends a byte. Whether that still happens if the
+create script is killed during that window depends on whether the Docker
+engine stops a `docker exec` process when its client goes: if it does not,
+the script's own unlink and `finally` run; if it does, the file stays by
+name until the next run's sweep removes it. That is unproven until
+`deploy/backup/tests/Measure-RealEngine.ps1` (item 6) has run on the real
+engine.
 
 **Leftovers.** Each create run, once it holds the lock and before it writes
 anything, removes what an earlier run that never finished left: any
@@ -175,7 +220,10 @@ manifest's `leftovers_removed`. One that cannot be removed is logged as
 and removes nothing. Each drill does the same for its own kind, if older
 than the verify limit (a younger one may be a drill still running):
 `.drill-<stamp>` directories, `mykronos-drill-<stamp>-*` volumes and
-containers.
+containers. A stale volume goes with every container that holds it, named
+or not: a drill killed during its `docker cp` leaves the copy-in's unnamed
+`docker create` container holding the volume, and docker will not remove a
+volume in use.
 
 **What is still exposed.** The drill must decrypt to restore. Its scratch
 directory holds the decrypted archives while it runs, so a drill killed
@@ -185,11 +233,12 @@ it is a change to the drill's restore steps, and a separate story.
 
 **Is a killed run visible?** Not by itself. Nothing reads Task Scheduler's
 `LastTaskResult` (267014, "terminated") or its event 329, and the create
-log just stops: no `--- complete` line. The next drill is the only reader:
-a set with no complete manifest, older than the create limit, is
-`newest-set` or `unfinished-set FAIL ... never finished`. That is the next
-night, and nothing reads the drill's verdict automatically either: its exit
-code goes to Task Scheduler too.
+log just stops: no `--- complete` line. The drill is the only reader: a
+set with no complete manifest that no live run holds the lock for is
+`newest-set` or `unfinished-set FAIL ... never finished`. A create that
+dies before 04:00 is named by that morning's drill; one killed later, by
+the next night's. Nothing reads the drill's verdict automatically either:
+its exit code goes to Task Scheduler too.
 
 ## Time limits
 
@@ -214,8 +263,9 @@ the plaintext archive and the two passes over it (hash, then encrypt).
 Verify, 4 h: 5.6 times its slowest finished run, and twice the limit a
 drill overran under 12-20's load.
 
-The drill's in-progress window is the create limit: a set younger than 6 h
-with no complete manifest is still being written.
+The drill does not use the create limit to decide whether a set is still
+being written; it asks the lock (above). The limit only bounds how long a
+hung run can hold it.
 
 **A registered task keeps the limit it was registered with.** Changing the
 numbers here reaches the tasks only when `Register-MyKronosBackupTasks.ps1`

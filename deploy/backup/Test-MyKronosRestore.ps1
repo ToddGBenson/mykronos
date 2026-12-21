@@ -36,9 +36,13 @@
     SETS NEWER THAN THE ONE DRILLED (TheHub #63504). The create task starts
     at 03:00 and this one at 04:00, so on a slow night the newest set is
     still being written when the drill looks. A set with no manifest, or a
-    manifest still `pending`, is in progress (newest-set: skip) until it is
-    older than the create task's time limit; after that it never finished
-    (newest-set: fail), because Task Scheduler stops any create run that old.
+    manifest still `pending`, is in progress (newest-set: skip) only while a
+    create run holds the backup root's lock (<root>\.lock) and it is the
+    newest set: that run is writing it. Otherwise it never finished
+    (newest-set: fail), that night, however young it is: a create that
+    crashed or was killed holds no lock (Windows releases it with the
+    process). The drill only looks at the lock, for an instant, and only
+    when an unfinished set exists; it never takes it.
     A set that finished and recorded a failure fails newest-set, as before.
     A set older than the one drilled that never finished, and is under
     -MaxAgeHours old, fails unfinished-set: a run killed after one drill
@@ -49,7 +53,9 @@
     restored. A drill killed by its time limit runs no cleanup, so each drill
     first removes any .drill-<stamp> directory, mykronos-drill-<stamp>-*
     volume and container older than the verify task's time limit (a younger
-    one may belong to a drill that is still running), and logs each one.
+    one may belong to a drill that is still running), and logs each one. A
+    stale volume goes with any container that still holds it, named or not:
+    a drill killed during its copy-in leaves that unnamed container.
 
     EXIT CODES
       0  pass
@@ -178,7 +184,18 @@ function Remove-DrillLeftover {
             $why = ''
             switch ($kind) {
                 'container' { $r = Invoke-Docker -Arguments @('rm', '-f', '-v', $f.Target); $ok = ($r.ExitCode -eq 0); $why = ($r.Lines | Select-Object -Last 1) }
-                'volume' { $r = Invoke-Docker -Arguments @('volume', 'rm', '-f', $f.Target); $ok = ($r.ExitCode -eq 0); $why = ($r.Lines | Select-Object -Last 1) }
+                'volume' {
+                    # A drill killed during its copy-in leaves the `docker
+                    # create` container, which has no name the sweep above
+                    # knows, holding the volume, and docker refuses to remove
+                    # a volume in use (review B3 of mykronos #1352). As the
+                    # create's sweep does: the containers holding it go first.
+                    $ps = Invoke-Docker -Arguments @('ps', '-a', '-q', '--filter', "volume=$($f.Target)")
+                    $ids = @($ps.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9A-Za-z]+$' })
+                    if ($ids.Count) { $null = Invoke-Docker -Arguments (@('rm', '-f', '-v') + $ids) }
+                    $r = Invoke-Docker -Arguments @('volume', 'rm', '-f', $f.Target); $ok = ($r.ExitCode -eq 0); $why = ($r.Lines | Select-Object -Last 1)
+                    if ($ok -and $ids.Count) { $f.Detail += "; and the $($ids.Count) container(s) holding it: $($ids -join ', ')" }
+                }
                 'scratch' { Remove-Item -LiteralPath $f.Target -Recurse -Force -ErrorAction SilentlyContinue; $ok = -not (Test-Path -LiteralPath $f.Target) }
             }
             if ($ok) { $removed.Add("$($f.Label) ($($f.Detail))") } else { $failed.Add("$($f.Label) ($($f.Detail))$(if ($why) { ": $why" })") }
@@ -206,27 +223,39 @@ $candidate = $null      # name of the set to drill
 $newestName = $null
 $newer = @()            # local sets newer than the candidate, each with its state
 $unfinished = @()       # older local sets that never finished, still under -MaxAgeHours
+$lockPath = Join-Path $BackupRoot '.lock'
+$lockHeld = $false
 if ($Source -eq 'Local') {
     $sets = @(Get-LocalBackupSet -Root $BackupRoot)
+    # TheHub #63504, review B1 of mykronos #1352: an unfinished set is in
+    # progress only while a create run holds the lock. Looked at only when
+    # there is an unfinished set, and the sets are read again afterwards: a
+    # run that finished between the first read and the look is finished in
+    # the second. (A run that starts in the instant between the look and the
+    # second read reads as never finished: a false fail, never a false skip.)
+    if (@($sets | Where-Object { -not $_.Finished }).Count) {
+        $lockHeld = Test-BackupLockHeld -Path $lockPath
+        $sets = @(Get-LocalBackupSet -Root $BackupRoot)
+    }
     if ($sets.Count) { $newestName = $sets[0].Name }
     $good = @($sets | Where-Object { $_.Success })
     if ($SetName) { $good = @($good | Where-Object { $_.Name -eq $SetName }) }
     if ($good.Count) { $candidate = $good[0] }
-    # TheHub #63504: a set newer than the one drilled is either still being
-    # written, or never finished, or finished and failed. Only the last two
-    # are failures.
+    # A set newer than the one drilled is either still being written, or
+    # never finished, or finished and failed. Only the last two are failures.
     $newer = @($sets | Where-Object { -not $candidate -or $_.Created -gt $candidate.Created } | ForEach-Object {
-            [pscustomobject]@{ Set = $_; State = (Get-BackupSetState -Set $_ -CreateLimit $limits.Create) }
+            [pscustomobject]@{ Set = $_; State = (Get-BackupSetState -Set $_ -LockHeld $lockHeld -Newest ($_.Name -eq $newestName)) }
         })
     # A run killed after this drill's 04:00 start is still "in progress" when
     # this drill looks, and by the next drill a newer run may have finished:
     # then the killed set is older than the one drilled and nothing above
     # would name it. So an unfinished set older than the candidate is named
     # too, while it is younger than -MaxAgeHours: the next drill reports it.
+    # It is not the newest, so no lock makes it in progress.
     $unfinished = @($sets | Where-Object {
             $candidate -and $_.Created -lt $candidate.Created -and -not $_.Finished -and ((Get-Date) - $_.Created).TotalHours -le $MaxAgeHours
         } | ForEach-Object {
-            [pscustomobject]@{ Set = $_; State = (Get-BackupSetState -Set $_ -CreateLimit $limits.Create) }
+            [pscustomobject]@{ Set = $_; State = (Get-BackupSetState -Set $_ -LockHeld $lockHeld -Newest $false) }
         } | Where-Object { $_.State -eq 'abandoned' })
 } else {
     if (-not $secrets.ReadSasUrl) {
@@ -249,12 +278,12 @@ if ($DryRun) {
     if ($Source -eq 'Azure' -and $newestName -and $candidate -and $newestName -ne $candidate.Name) { Say "note       : the newest set $newestName is not successful; the drill would use the newest one that is" }
     foreach ($n in $newer) {
         switch ($n.State) {
-            'in-progress' { Say "note       : the newest set $($n.Set.Name) is still being written (in progress, under the $($limits.Create.TotalHours) h create limit); the drill would skip it" }
-            'abandoned' { Say "note       : the set $($n.Set.Name) never finished (no complete manifest after the $($limits.Create.TotalHours) h create limit); the drill would fail newest-set" }
+            'in-progress' { Say "note       : the newest set $($n.Set.Name) is still being written (a create run holds $lockPath); the drill would skip it" }
+            'abandoned' { Say "note       : the set $($n.Set.Name) never finished (no complete manifest, and no create run is writing it); the drill would fail newest-set" }
             default { Say "note       : the newest set $($n.Set.Name) is not successful; the drill would use the newest one that is" }
         }
     }
-    foreach ($n in $unfinished) { Say "note       : the set $($n.Set.Name) never finished (no complete manifest after the $($limits.Create.TotalHours) h create limit); the drill would fail unfinished-set" }
+    foreach ($n in $unfinished) { Say "note       : the set $($n.Set.Name) never finished (no complete manifest, and no create run is writing it); the drill would fail unfinished-set" }
     foreach ($l in @(Find-DrillLeftover -HostOnly)) { Say ('leftover   : would remove {0} ({1})' -f $l.Label, $l.Detail) }
     Say "leftover   : stale mykronos-drill-* volumes and containers are checked when the drill starts"
     Say "scratch    : $scratch (decrypted plaintext; removed at the end)"
@@ -293,10 +322,10 @@ foreach ($n in $newer) {
     $age = ((Get-Date) - $n.Set.Created).TotalHours
     switch ($n.State) {
         'in-progress' {
-            Add-Check -Name 'newest-set' -Status 'skip' -Detail ('{0} is still being written ({1:N1} h old, under the {2} h create limit); {3}' -f $n.Set.Name, $age, $limits.Create.TotalHours, $drilling)
+            Add-Check -Name 'newest-set' -Status 'skip' -Detail ('{0} is still being written ({1:N1} h old; a create run holds the lock); {2}' -f $n.Set.Name, $age, $drilling)
         }
         'abandoned' {
-            Add-Check -Name 'newest-set' -Status 'fail' -Detail ('{0} never finished: no complete manifest {1:N1} h after it started (create limit {2} h), so the run that wrote it was killed or crashed; {3}' -f $n.Set.Name, $age, $limits.Create.TotalHours, $drilling)
+            Add-Check -Name 'newest-set' -Status 'fail' -Detail ('{0} never finished: no complete manifest {1:N1} h after it started, and no create run is writing it, so the run that wrote it was killed or crashed; {2}' -f $n.Set.Name, $age, $drilling)
         }
         default {
             $v = if ($n.Set.Verdict) { " (verdict $($n.Set.Verdict))" } else { '' }
@@ -306,7 +335,7 @@ foreach ($n in $newer) {
 }
 foreach ($n in $unfinished) {
     $age = ((Get-Date) - $n.Set.Created).TotalHours
-    Add-Check -Name 'unfinished-set' -Status 'fail' -Detail ('{0} never finished: no complete manifest {1:N1} h after it started (create limit {2} h), so the run that wrote it was killed or crashed' -f $n.Set.Name, $age, $limits.Create.TotalHours)
+    Add-Check -Name 'unfinished-set' -Status 'fail' -Detail ('{0} never finished: no complete manifest {1:N1} h after it started, and no create run is writing it, so the run that wrote it was killed or crashed' -f $n.Set.Name, $age)
 }
 
 $volumes = @()
@@ -418,7 +447,9 @@ print("RESULT " + json.dumps({"integrity": ok, "tables": counts}))
             $cp = Invoke-Docker -Arguments @('cp', $plain[$Component], "${cid}:/w/.drill-archive")
             if ($cp.ExitCode -ne 0) { throw "docker cp of $leaf failed: $(($cp.Lines | Select-Object -Last 1))" }
         } finally {
-            $null = Invoke-Docker -Arguments @('rm', '-f', $cid)
+            # -v: the tool image declares VOLUME /data, so `docker create`
+            # also made an empty anonymous volume, which only -v removes.
+            $null = Invoke-Docker -Arguments @('rm', '-f', '-v', $cid)
         }
         $sh = "tar -xzf /w/.drill-archive -C /w; rc=`$?; rm -f /w/.drill-archive; echo `"RC `$rc`""
         $r = Invoke-Docker -Arguments @('run', '--rm', '-i', '--network', 'none', '--user', '0:0', '-v', "${vol}:/w", $ToolImage, 'sh', '-s') -InputText $sh

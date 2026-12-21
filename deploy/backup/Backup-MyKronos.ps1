@@ -36,18 +36,36 @@
     2026-12-20 Task Scheduler's time limit killed the run (TerminateProcess,
     which runs no finally block) and 666 MB of plaintext stayed in both
     places. Now a kill leaves only a <component>.hubenc.partial, which is
-    ciphertext and does not open. The one plaintext copy outside a container's
-    memory is the database snapshot, for the seconds SQLite takes to write it,
-    in the backend's own /tmp: the snapshot script unlinks it before a byte
-    leaves, inside the container, where killing this script cannot stop it.
+    ciphertext and does not open. An archive is sealed and named only after
+    this script has checked its stream: the container's exit code, its
+    result lines, and its own byte count and SHA-256 of what it wrote, which
+    must equal what the encryptor received.
 
-    LEFTOVERS. After it takes the lock and before it writes anything, a run
-    removes what an earlier run that never finished left: any <set>\.staging
-    and any mykronos-backup-stage-* volume (the old shape), with the stopped
-    containers that pin such a volume, and any /tmp/mykronos-backup-* in the
-    backend. Each removal is logged and listed in the manifest
-    (`leftovers_removed`); one it cannot remove fails the run. The dry run
-    lists them and removes nothing.
+    The one plaintext copy outside a container's memory is the database
+    snapshot, in the backend's own /tmp (mode 0600, the container's writable
+    layer, not tmpfs). It has a name from the start of SQLite's backup until
+    the integrity check and the row counts are done -- minutes on a loaded
+    night: the whole database stage took 184 s on 2026-12-19 and 28 min on
+    12-20 -- and the snapshot script unlinks it, inside the container, before
+    its first byte leaves. Whether that unlink still happens when this
+    script is killed mid-snapshot depends on whether the Docker engine stops
+    a `docker exec` process whose client has gone; that is unproven until
+    deploy/backup/tests/Measure-RealEngine.ps1 (item 6) has run. If the
+    engine does stop it, the file stays by name until the next run's sweep.
+
+    LEFTOVERS. Once it holds the lock, a run makes its set's folder (so the
+    newest set is always the lock holder's) and, before it writes anything
+    into it, removes what an earlier run that never finished left: any
+    <set>\.staging and any mykronos-backup-stage-* volume (the old shape),
+    with the stopped containers that pin such a volume, and any
+    /tmp/mykronos-backup-* in the backend. Each removal is logged and listed
+    in the manifest (`leftovers_removed`); one it cannot remove fails the
+    run. The dry run lists them and removes nothing.
+
+    THE LOCK. <root>\.lock, held open with no sharing for the whole run. The
+    drill reads it to tell a set still being written from one whose run died
+    (Test-BackupLockHeld); a run that starts while the drill is looking waits
+    up to 10 s for it (Enter-BackupLock) instead of refusing.
 
     WHAT IS NOT, and why, is written into every manifest (registry: 83 GB of
     images rebuilt from source; Concourse's database and worker caches:
@@ -300,25 +318,35 @@ if ($refusals.Count) {
 }
 
 $lockPath = Join-Path $BackupRoot '.lock'
-try {
-    $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-} catch {
+# Waits a few seconds for a drill that is looking at the lock (TheHub #63504).
+$lock = Enter-BackupLock -Path $lockPath -WaitSeconds 0
+if (-not $lock) {
+    Say 'the lock is held: waiting for it a few seconds, in case a restore drill is only looking at it'
+    $lock = Enter-BackupLock -Path $lockPath
+}
+if (-not $lock) {
     Say 'REFUSING TO RUN - another backup run holds the lock'
     exit 1
 }
+
+# The set's folder first, right after the lock: while this run holds the
+# lock, the newest set is the one it is writing, which is how the drill tells
+# it from an earlier run's set that never finished (Get-BackupSetState). The
+# sweep below never touches it: it has no .staging, and its database
+# snapshot does not exist yet.
+$createdLocal = Get-Date
+$setName = Get-SetName -At $createdLocal
+$setDir = Join-Path $BackupRoot $setName
+New-Item -ItemType Directory -Force -Path $setDir | Out-Null
 
 # Before anything is written: what an earlier run that never finished left.
 $swept = Remove-BackupLeftover -Found @(Find-BackupLeftover)
 foreach ($s in $swept.Removed) { Say "leftover removed: $s" }
 foreach ($s in $swept.Failed) { Say "leftover NOT removed: $s" }
-foreach ($old in @(Get-LocalBackupSet -Root $BackupRoot | Where-Object { -not $_.Finished })) {
+foreach ($old in @(Get-LocalBackupSet -Root $BackupRoot | Where-Object { -not $_.Finished -and $_.Name -ne $setName })) {
     Say "set $($old.Name) never finished (no complete manifest): the run that wrote it was killed or crashed"
 }
 
-$createdLocal = Get-Date
-$setName = Get-SetName -At $createdLocal
-$setDir = Join-Path $BackupRoot $setName
-New-Item -ItemType Directory -Force -Path $setDir | Out-Null
 $key = $secrets.EncryptionKey
 
 $manifest = [ordered]@{
@@ -373,13 +401,20 @@ function Get-NewComponentRecord {
 # Runs inside the backend. Its stdout carries the snapshot's bytes and nothing
 # else, so the first thing it does is keep a handle on stdout and point fd 1
 # at stderr: nothing imported or logged can write into the archive. RESULT
-# goes to stderr. The snapshot is written 0600 and unlinked before its first
-# byte is sent; from then it has no name, and the kernel frees it when this
-# process ends, however it ends. The process runs in the container, so a kill
-# of the script that started it (Task Scheduler's time limit) does not stop
-# it, and its `finally` still runs.
+# goes to stderr. The snapshot is written 0600 and has a name through the
+# backup, the integrity check and the row counts (minutes on a loaded night),
+# then is unlinked before its first byte is sent; from then it has no name,
+# and the kernel frees it when this process ends, however it ends. After the
+# last byte it reports its own count and SHA-256 of what it sent (STREAM),
+# which the host holds against what its encryptor received.
+#
+# Whether a kill of the script that started it (Task Scheduler's time limit)
+# leaves this process running, so that its unlink and its `finally` still
+# run, is up to the Docker engine and is unproven until
+# deploy/backup/tests/Measure-RealEngine.ps1 item 6 has run. If the engine
+# stops it, the file stays by name until the next run's sweep removes it.
 $sqliteSnapshot = @'
-import json, os, sqlite3, sys
+import hashlib, json, os, sqlite3, sys
 data = os.fdopen(os.dup(1), "wb")
 os.dup2(2, 1)
 sys.stdout = sys.stderr
@@ -407,6 +442,8 @@ try:
     result({"source": src_path, "integrity": ok, "tables": counts, "bytes": os.path.getsize(snap)})
     if ok != "ok":
         sys.exit(4)
+    sent = hashlib.sha256()
+    n = 0
     with open(snap, "rb") as f:
         os.unlink(snap)
         while True:
@@ -414,7 +451,11 @@ try:
             if not block:
                 break
             data.write(block)
+            sent.update(block)
+            n += len(block)
     data.flush()
+    sys.stderr.write("STREAM %d %s\n" % (n, sent.hexdigest()))
+    sys.stderr.flush()
 finally:
     try:
         os.unlink(snap)
@@ -439,9 +480,12 @@ function Backup-OperationalDb {
         if ($res.PSObject.Properties['bytes'] -and [long]$res.bytes -ne $r.Encrypted.PlaintextBytes) {
             throw "the snapshot is $($res.bytes) bytes in the container but $($r.Encrypted.PlaintextBytes) arrived"
         }
+        Assert-StreamDigest -ErrorLines $r.ErrorLines -Encrypted $r.Encrypted
+        # Checked: only now is the archive sealed and named (review S1).
+        $enc = Complete-BackupStream -Encrypted $r.Encrypted -Key $key
         $rec.source = "${BackendContainer}:$($res.source)"
         $rec.detail = [ordered]@{ integrity = $res.integrity; tables = $res.tables }
-        Set-EncryptedRecord -Record $rec -Path $dest -Encrypted $r.Encrypted
+        Set-EncryptedRecord -Record $rec -Path $enc.Path -Encrypted $enc
         $rec.status = 'ok'
     } catch {
         $rec.error = "$($_.Exception.Message)"
@@ -471,25 +515,10 @@ function Backup-Volume {
     $rec = Get-NewComponentRecord -Name $Name -Source ("volume $Volume" + $(if ($SubPath) { ":/$SubPath" } else { '' }))
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $dest = Join-Path $setDir ("$Name.tar.gz" + (Get-EncryptedSuffix))
-    $excl = ($Exclude | ForEach-Object { "--exclude='$_'" }) -join ' '
-    $countCmd = if ($CountPattern) { "grep -cE '$CountPattern' /tmp/list || true" } else { 'echo 0' }
-    # stdout carries the archive and nothing else; every other line goes to
-    # stderr. -v lists each member into /tmp/list (--index-file), so the
-    # archive is never re-read to count it. /tmp/list and /tmp/err hold file
-    # names, not data, and go with the container (--rm).
-    $sh = @"
-cd '$src' 2>/dev/null || { echo 'RESULT missing-source' >&2; exit 3; }
-set --
-if [ -n '$First' ] && [ -e '$First' ]; then set -- '$First'; fi
-for f in `$(ls -A); do [ "`$f" = '$First' ] || set -- "`$@" "`$f"; done
-[ `$# -gt 0 ] || { echo 'RESULT empty-source' >&2; exit 4; }
-tar -czv --index-file=/tmp/list -f - $excl "`$@" 2>/tmp/err
-rc=`$?
-head -n 10 /tmp/err | sed 's/^/TARMSG /' >&2
-echo "TAR_RC `$rc" >&2
-echo "ENTRIES `$(wc -l < /tmp/list)" >&2
-echo "COUNT `$($countCmd)" >&2
-"@
+    # stdout carries the archive and nothing else; the summary, and the
+    # container's own count and SHA-256 of what it wrote, go to stderr
+    # (Get-TarStreamScript in MyKronosBackup.psm1).
+    $sh = Get-TarStreamScript -Src $src -First $First -Exclude $Exclude -CountPattern $CountPattern
     # The archive leaves over the Docker API's attach stream, never through
     # a Windows bind mount: on 2026-10-22/23, with the host short of memory,
     # tar through a bind mount failed ("gzip: stdout: Cannot allocate
@@ -501,7 +530,7 @@ echo "COUNT `$($countCmd)" >&2
         $r = Protect-CommandOutput -FilePath (Get-DockerExe) -ArgumentList @('run', '--rm', '-i', '--log-driver', 'none', '--network', 'none', '--user', '0:0', '-v', "${Volume}:/src:ro", $ToolImage, 'sh', '-s') -InputText $sh -Destination $dest -Key $key
         $lines = @($r.ErrorLines)
         $result = $lines | Where-Object { $_.StartsWith('RESULT ') } | Select-Object -Last 1
-        if ($result) { throw "source $($result.Substring(7)) ($src in $Volume)" }
+        if ($result) { throw "the tar container stopped before tar ran: $($result.Substring(7)) ($src in $Volume)" }
         $rcLine = $lines | Where-Object { $_.StartsWith('TAR_RC ') } | Select-Object -Last 1
         if (-not $rcLine) { throw "tar container produced no result (exit $($r.ExitCode)): $(($lines | Select-Object -Last 3) -join ' | ')" }
         $rc = [int]$rcLine.Substring(7)
@@ -512,8 +541,13 @@ echo "COUNT `$($countCmd)" >&2
         $count = [long](($lines | Where-Object { $_.StartsWith('COUNT ') } | Select-Object -Last 1).Substring(6).Trim())
         if ($entries -le 0) { throw 'the archive lists no entries' }
         if ($r.Encrypted.PlaintextBytes -le 0) { throw 'the archive streamed no bytes' }
+        if ($r.ExitCode -ne 0) { throw "the tar container exited $($r.ExitCode): $(($lines | Select-Object -Last 2) -join ' | ')" }
+        # The end-to-end check (review S2): what tar wrote is what arrived.
+        Assert-StreamDigest -ErrorLines $lines -Encrypted $r.Encrypted
+        # Checked: only now is the archive sealed and named (review S1).
+        $enc = Complete-BackupStream -Encrypted $r.Encrypted -Key $key
         $rec.detail = [ordered]@{ entries = $entries; $CountLabel = $count }
-        Set-EncryptedRecord -Record $rec -Path $dest -Encrypted $r.Encrypted
+        Set-EncryptedRecord -Record $rec -Path $enc.Path -Encrypted $enc
         $rec.status = 'ok'
     } catch {
         $rec.error = "$($_.Exception.Message)"
