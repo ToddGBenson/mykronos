@@ -33,6 +33,21 @@
     a scratch directory under the backup root) and removed at the end. It
     never touches a live container or volume.
 
+    SETS NEWER THAN THE ONE DRILLED (TheHub #63504). The create task starts
+    at 03:00 and this one at 04:00, so on a slow night the newest set is
+    still being written when the drill looks. A set with no manifest, or a
+    manifest still `pending`, is in progress (newest-set: skip) until it is
+    older than the create task's time limit; after that it never finished
+    (newest-set: fail), because Task Scheduler stops any create run that old.
+    A set that finished and recorded a failure fails newest-set, as before.
+
+    ITS OWN LEFTOVERS (TheHub #63504). The scratch directory holds the
+    decrypted archives while the drill runs, and the drill volumes hold them
+    restored. A drill killed by its time limit runs no cleanup, so each drill
+    first removes any .drill-<stamp> directory, mykronos-drill-<stamp>-*
+    volume and container older than the verify task's time limit (a younger
+    one may belong to a drill that is still running), and logs each one.
+
     EXIT CODES
       0  pass
       1  fail -- a real defect in the backup, or no usable backup at all
@@ -69,6 +84,7 @@ Import-Module (Join-Path $PSScriptRoot 'MyKronosBackup.psm1') -Force
 if (-not $SecretPath) { $SecretPath = Get-DefaultSecretPath }
 $script:LogPath = $null
 $checks = New-Object System.Collections.Generic.List[object]
+$limits = Get-BackupTaskLimit
 
 function Say {
     param([string] $Message)
@@ -110,6 +126,64 @@ function Get-Component {
     return @($Manifest.components) | Where-Object { $_.name -eq $Name } | Select-Object -First 1
 }
 
+function Find-DrillLeftover {
+    <#
+        What drills killed before their cleanup left, read-only (TheHub
+        #63504): .drill-<stamp> scratch directories (decrypted archives),
+        and, unless -HostOnly, mykronos-drill-<stamp>-* containers and
+        volumes (restored data). Only those older than the verify task's
+        time limit: a younger one may be a drill that is still running.
+    #>
+    param([switch] $HostOnly)
+    $found = New-Object System.Collections.Generic.List[object]
+    if (Test-Path -LiteralPath $BackupRoot) {
+        $dirs = @(Get-ChildItem -LiteralPath $BackupRoot -Directory -Force -Filter '.drill-*' | Where-Object { $_.Name -match '^\.drill-\d{8}_\d{6}$' })
+        $stale = @(Select-StaleArtifact -Name @($dirs | ForEach-Object { $_.Name }) -OlderThan $limits.Verify)
+        foreach ($d in @($dirs | Where-Object { $stale -contains $_.Name })) {
+            $files = @(Get-ChildItem -LiteralPath $d.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)
+            $bytes = [long]($files | Measure-Object -Property Length -Sum).Sum
+            $found.Add([pscustomobject]@{ Kind = 'scratch'; Target = $d.FullName; Label = $d.FullName; Detail = ('{0} file(s), {1:N0} bytes, decrypted' -f $files.Count, $bytes) })
+        }
+    }
+    if ($HostOnly) { return $found.ToArray() }
+    $pattern = '^mykronos-drill-\d{8}_\d{6}-[a-z]+$'
+    $ps = Invoke-Docker -Arguments @('ps', '-a', '--filter', 'name=mykronos-drill-', '--format', '{{.Names}}')
+    if ($ps.ExitCode -eq 0) {
+        $names = @($ps.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -match $pattern })
+        foreach ($n in @(Select-StaleArtifact -Name $names -OlderThan $limits.Verify)) {
+            $found.Add([pscustomobject]@{ Kind = 'container'; Target = $n; Label = "container $n"; Detail = 'a drill Vault on restored storage' })
+        }
+    }
+    $vl = Invoke-Docker -Arguments @('volume', 'ls', '-q')
+    if ($vl.ExitCode -eq 0) {
+        $names = @($vl.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -match $pattern })
+        foreach ($n in @(Select-StaleArtifact -Name $names -OlderThan $limits.Verify)) {
+            $found.Add([pscustomobject]@{ Kind = 'volume'; Target = $n; Label = "volume $n"; Detail = 'restored backup data' })
+        }
+    }
+    return $found.ToArray()
+}
+
+function Remove-DrillLeftover {
+    <# Remove what Find-DrillLeftover found: containers first, so their volumes are free. Returns Removed and Failed. #>
+    param([AllowEmptyCollection()] [object[]] $Found = @())
+    $removed = New-Object System.Collections.Generic.List[string]
+    $failed = New-Object System.Collections.Generic.List[string]
+    foreach ($kind in 'container', 'volume', 'scratch') {
+        foreach ($f in @($Found | Where-Object { $_.Kind -eq $kind })) {
+            $ok = $true
+            $why = ''
+            switch ($kind) {
+                'container' { $r = Invoke-Docker -Arguments @('rm', '-f', '-v', $f.Target); $ok = ($r.ExitCode -eq 0); $why = ($r.Lines | Select-Object -Last 1) }
+                'volume' { $r = Invoke-Docker -Arguments @('volume', 'rm', '-f', $f.Target); $ok = ($r.ExitCode -eq 0); $why = ($r.Lines | Select-Object -Last 1) }
+                'scratch' { Remove-Item -LiteralPath $f.Target -Recurse -Force -ErrorAction SilentlyContinue; $ok = -not (Test-Path -LiteralPath $f.Target) }
+            }
+            if ($ok) { $removed.Add("$($f.Label) ($($f.Detail))") } else { $failed.Add("$($f.Label) ($($f.Detail))$(if ($why) { ": $why" })") }
+        }
+    }
+    return [pscustomobject]@{ Removed = $removed.ToArray(); Failed = $failed.ToArray() }
+}
+
 $secrets = Get-BackupSecret -SecretPath $SecretPath
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $prefix = "mykronos-drill-$stamp"
@@ -127,12 +201,19 @@ foreach ($pair in @(@{ Var = 'ToolImage'; Container = $BackendContainer }, @{ Va
 
 $candidate = $null      # name of the set to drill
 $newestName = $null
+$newer = @()            # local sets newer than the candidate, each with its state
 if ($Source -eq 'Local') {
     $sets = @(Get-LocalBackupSet -Root $BackupRoot)
     if ($sets.Count) { $newestName = $sets[0].Name }
     $good = @($sets | Where-Object { $_.Success })
     if ($SetName) { $good = @($good | Where-Object { $_.Name -eq $SetName }) }
     if ($good.Count) { $candidate = $good[0] }
+    # TheHub #63504: a set newer than the one drilled is either still being
+    # written, or never finished, or finished and failed. Only the last two
+    # are failures.
+    $newer = @($sets | Where-Object { -not $candidate -or $_.Created -gt $candidate.Created } | ForEach-Object {
+            [pscustomobject]@{ Set = $_; State = (Get-BackupSetState -Set $_ -CreateLimit $limits.Create) }
+        })
 } else {
     if (-not $secrets.ReadSasUrl) {
         Say 'REFUSING TO RUN - -Source Azure needs a read SAS (MYKRONOS_BACKUP_READ_SAS_URL, or Register-MyKronosBackupTasks.ps1 -SetSecrets)'
@@ -151,7 +232,16 @@ if ($DryRun) {
     Say '--- DRY RUN: nothing will be written, created or downloaded ---'
     Say "source     : $Source $(if ($Source -eq 'Azure') { Get-SafeContainerUrl -SasUrl $secrets.ReadSasUrl } else { $BackupRoot })"
     Say "set        : $(if ($candidate) { $candidate.Name } else { 'NONE - the drill would fail: no successful backup set found' })"
-    if ($newestName -and $candidate -and $newestName -ne $candidate.Name) { Say "note       : the newest set $newestName is not successful; the drill would use the newest one that is" }
+    if ($Source -eq 'Azure' -and $newestName -and $candidate -and $newestName -ne $candidate.Name) { Say "note       : the newest set $newestName is not successful; the drill would use the newest one that is" }
+    foreach ($n in $newer) {
+        switch ($n.State) {
+            'in-progress' { Say "note       : the newest set $($n.Set.Name) is still being written (in progress, under the $($limits.Create.TotalHours) h create limit); the drill would skip it" }
+            'abandoned' { Say "note       : the set $($n.Set.Name) never finished (no complete manifest after the $($limits.Create.TotalHours) h create limit); the drill would fail newest-set" }
+            default { Say "note       : the newest set $($n.Set.Name) is not successful; the drill would use the newest one that is" }
+        }
+    }
+    foreach ($l in @(Find-DrillLeftover -HostOnly)) { Say ('leftover   : would remove {0} ({1})' -f $l.Label, $l.Detail) }
+    Say "leftover   : stale mykronos-drill-* volumes and containers are checked when the drill starts"
     Say "scratch    : $scratch (decrypted plaintext; removed at the end)"
     Say "volumes    : $prefix-lake, $prefix-minio, $prefix-vault (removed at the end)"
     Say "container  : $prefix-vault from $VaultImage, --network none, never unsealed"
@@ -166,14 +256,37 @@ New-Item -ItemType Directory -Force -Path (Join-Path $BackupRoot 'logs') | Out-N
 $script:LogPath = Join-Path $BackupRoot ('logs\drill-{0}.log' -f (Get-Date -Format 'yyyy-MM-dd'))
 Say "--- mykronos restore drill start ($Source) ---"
 
+# What earlier drills, killed before their cleanup, left behind.
+$swept = Remove-DrillLeftover -Found @(Find-DrillLeftover)
+foreach ($s in $swept.Removed) { Say "leftover removed: $s" }
+foreach ($s in $swept.Failed) { Say "leftover NOT removed: $s" }
+if ($swept.Failed.Count) {
+    Add-Check -Name 'leftovers' -Status 'fail' -Detail "decrypted or restored backup data from an earlier drill could not be removed: $($swept.Failed -join '; ')"
+} elseif ($swept.Removed.Count) {
+    Add-Check -Name 'leftovers' -Status 'pass' -Detail "removed $($swept.Removed.Count) leftover(s) of an earlier drill that never finished"
+}
+
 if (-not $candidate) {
     Add-Check -Name 'select-set' -Status 'fail' -Detail "no successful backup set found ($Source)"
 } else {
     $age = ((Get-Date) - $candidate.Created).TotalHours
     if ($age -le $MaxAgeHours) { Add-Check -Name 'freshness' -Status 'pass' -Detail ('{0} is {1:N1} h old' -f $candidate.Name, $age) }
     else { Add-Check -Name 'freshness' -Status 'fail' -Detail ('newest successful set {0} is {1:N1} h old (limit {2})' -f $candidate.Name, $age, $MaxAgeHours) }
-    if ($newestName -and $newestName -ne $candidate.Name) {
-        Add-Check -Name 'newest-set' -Status 'fail' -Detail "the newest set $newestName did not succeed; drilling $($candidate.Name) instead"
+}
+$drilling = if ($candidate) { "drilling $($candidate.Name) instead" } else { 'and no set succeeded' }
+foreach ($n in $newer) {
+    $age = ((Get-Date) - $n.Set.Created).TotalHours
+    switch ($n.State) {
+        'in-progress' {
+            Add-Check -Name 'newest-set' -Status 'skip' -Detail ('{0} is still being written ({1:N1} h old, under the {2} h create limit); {3}' -f $n.Set.Name, $age, $limits.Create.TotalHours, $drilling)
+        }
+        'abandoned' {
+            Add-Check -Name 'newest-set' -Status 'fail' -Detail ('{0} never finished: no complete manifest {1:N1} h after it started (create limit {2} h), so the run that wrote it was killed or crashed; {3}' -f $n.Set.Name, $age, $limits.Create.TotalHours, $drilling)
+        }
+        default {
+            $v = if ($n.Set.Verdict) { " (verdict $($n.Set.Verdict))" } else { '' }
+            Add-Check -Name 'newest-set' -Status 'fail' -Detail "the newest set $($n.Set.Name) did not succeed$v; $drilling"
+        }
     }
 }
 

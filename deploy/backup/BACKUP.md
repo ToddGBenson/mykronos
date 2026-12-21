@@ -13,8 +13,8 @@ backup by restoring it, not by looking at it.
 
 | Stage | What | When |
 |---|---|---|
-| Create | `deploy/backup/Backup-MyKronos.ps1`, task "Mykronos Backup (create)" | 03:00 daily |
-| Verify | `deploy/backup/Test-MyKronosRestore.ps1`, task "Mykronos Backup (verify)" | 04:00 daily |
+| Create | `deploy/backup/Backup-MyKronos.ps1`, task "Mykronos Backup (create)" | 03:00 daily, stopped after 6 h |
+| Verify | `deploy/backup/Test-MyKronosRestore.ps1`, task "Mykronos Backup (verify)" | 04:00 daily, stopped after 4 h |
 | Offsite | same run as create; block blobs under `mykronos-backups/<set>/` | per backup |
 | Local prune | same run as create, only after a fully good run | per backup |
 | Offsite expiry | an Azure lifecycle rule on the container (the SAS cannot delete) | Azure |
@@ -88,7 +88,7 @@ Create (`Backup-MyKronos.ps1`), last log line `--- complete, verdict <v> ---`:
 | Exit | Verdict | Meaning |
 |---|---|---|
 | 0 | ok | all four components captured, encrypted, hashed; offsite copy landed; old sets pruned |
-| 1 | failed | a component or the upload failed, or the run refused to start. Read the log. Nothing is pruned. |
+| 1 | failed | a component or the upload failed, the run refused to start, or plaintext an earlier killed run left could not be removed (`leftover NOT removed:`). Read the log. Nothing is pruned. |
 | 2 | degraded | the local set is complete but no upload SAS is configured: one copy, in the same room as its source |
 
 Verify (`Test-MyKronosRestore.ps1`), last line `--- drill complete, verdict <v> ---`;
@@ -97,8 +97,20 @@ the per-check results are also written as `drill-<stamp>.json` in the set:
 | Exit | Verdict | Meaning |
 |---|---|---|
 | 0 | pass | the newest good set is under 36 h old and every component restored and checked out |
-| 1 | fail | a real defect: a hash mismatch, a file that will not decrypt, a key table empty, a Parquet file DuckDB cannot read, Vault reading the storage as uninitialised, a file missing from Azure -- or no usable backup at all |
+| 1 | fail | a real defect: a hash mismatch, a file that will not decrypt, a key table empty, a Parquet file DuckDB cannot read, Vault reading the storage as uninitialised, a file missing from Azure, a newer set that failed or never finished -- or no usable backup at all |
 | 2 | inconclusive | the drill could not run (Docker not reachable, an image missing). Says nothing about the backup. |
+
+Sets newer than the one drilled get a `newest-set` check each:
+
+| The set | `newest-set` | Why |
+|---|---|---|
+| no `manifest.json`, or one still `pending`, and younger than the create limit (6 h) | skip: "still being written" | the create run may still be going: on a slow night it is, at 04:00 |
+| the same, older than the create limit | fail: "never finished" | Task Scheduler stops any create run that old, so it was killed or crashed |
+| a finished manifest that records a failure | fail: "did not succeed" | |
+
+Before TheHub #63504 the first row was a fail. That is the `newest-set FAIL`
+of 2026-12-13, 12-19 and 12-20: each drill read a set its create run was
+still writing.
 
 What the drill checks: each file's size and SHA-256 against the manifest; each
 decrypts with this host's key; the SQLite snapshot passes `integrity_check`,
@@ -110,6 +122,101 @@ count matches; a throwaway Vault (`--network none`) started on the restored
 storage reports `initialized: true, sealed: true` -- it is never unsealed;
 and, when a read SAS is configured, every file of the set is in Azure at the
 same size. Everything it creates is named `mykronos-drill-*` and removed.
+
+## A run that is killed
+
+Added for TheHub #63504. On 2026-12-20 both tasks ran past their limits
+(then 3 h and 2 h) on a loaded host, and Task Scheduler stopped them. It
+stops a task with TerminateProcess (event 329 in
+`Microsoft-Windows-TaskScheduler/Operational`, action return code
+2147943691, 0x8007042B): the script gets no warning and runs no `finally`
+block, so cleanup that lives in the script cannot be what keeps plaintext
+off the disk. `deploy/backup/tests/BackupLeftovers.Tests.ps1` shows it: a
+pwsh process killed that way never runs its `finally`.
+
+Those kills, and earlier ones, left plaintext in three places:
+
+- the create's `<set>\.staging\datalake.tar.gz`, 666 MB;
+- the scratch volume `mykronos-backup-stage-datalake`, which held the same
+  archive. The copy-out's `docker create` leaves a stopped container that
+  holds the volume, so a killed run's container kept every later run's
+  `volume rm` from working: the volume had held the newest archive, in the
+  clear, since an earlier killed run on 2026-11-27;
+- the drill's scratch `.drill-<stamp>\operational-db.sqlite`, decrypted,
+  from the drill killed the same night, and one from 2026-11-27.
+
+**What the create does now.** No plaintext file exists at any point. Each
+component leaves its container on stdout (`docker run --rm -i --log-driver
+none ... sh -s`, or `docker exec -i ... python -`) and goes straight into
+the HUBENC1 encryptor (`Protect-CommandOutput`, `Protect-BackupStream` in
+`MyKronosBackup.psm1`). The encryptor writes the header, which carries the
+plaintext's size and SHA-256, last, over a placeholder of the same length,
+and names the file `<component>.hubenc.partial` until then. A kill leaves
+that `.partial`: ciphertext, which `Unprotect-BackupFile` refuses.
+`--log-driver none` matters: otherwise a container's stdout, which is the
+archive, is also written to its log file on disk. The one plaintext copy
+outside a process's memory is the database snapshot, for the seconds SQLite
+takes to write it, in the backend container's `/tmp` (mode 0600): the
+snapshot script unlinks it before it sends a byte, inside the container,
+where killing the create script cannot stop it.
+
+**Leftovers.** Each create run, once it holds the lock and before it writes
+anything, removes what an earlier run that never finished left: any
+`<set>\.staging`, any `mykronos-backup-stage-*` volume with the stopped
+containers that hold it, and any `/tmp/mykronos-backup-*` in the backend.
+Each removal is a `leftover removed:` log line and an entry in the new
+manifest's `leftovers_removed`. One that cannot be removed is logged as
+`leftover NOT removed:` and fails the run (exit 1). The dry run lists them
+and removes nothing. Each drill does the same for its own kind, if older
+than the verify limit (a younger one may be a drill still running):
+`.drill-<stamp>` directories, `mykronos-drill-<stamp>-*` volumes and
+containers.
+
+**What is still exposed.** The drill must decrypt to restore. Its scratch
+directory holds the decrypted archives while it runs, so a drill killed
+mid-run leaves them on disk until the next drill removes them, about a day
+later. Streaming the drill's decrypt into its containers would close that;
+it is a change to the drill's restore steps, and a separate story.
+
+**Is a killed run visible?** Not by itself. Nothing reads Task Scheduler's
+`LastTaskResult` (267014, "terminated") or its event 329, and the create
+log just stops: no `--- complete` line. The next drill is the only reader:
+a set with no complete manifest, older than the create limit, is
+`newest-set FAIL ... never finished`. That is the next night, and nothing
+reads the drill's verdict automatically either: its exit code goes to Task
+Scheduler too.
+
+## Time limits
+
+Set in `Get-BackupTaskLimit` (`MyKronosBackup.psm1`), which
+`Register-MyKronosBackupTasks.ps1` and the drill both read. Measured for
+TheHub #63504 from the logs in `<backup root>\logs` and the task history,
+in minutes from the task's start (03:00 for create, 04:00 for verify):
+
+| | Create | Verify |
+|---|---|---|
+| 2026-12-01 to 12-10, before the host was loaded | 15 to 19 (27 once) | 1 to 8 |
+| last 7 finished runs before the kill | 12-13 to 12-19: 76.7, 50.0, 46.5, 45.2, 50.5, 48.4, **96.5** | 12-13 to 12-19: 14.2, 17.8, 14.7, 41.5, 27.2, 16.4, **42.5** |
+| 2026-12-20 | killed at 180. Startup and preflight alone took 38 (the set is named 03:38); the database 28; the datalake gzip 67; it was still copying the archive out and encrypting it 47 min later | killed at 120. It started work 18 min late, decrypting the database took 22 (about 10 s on 12-15), and the database check never answered |
+| new limit | **6 h** | **4 h** |
+
+Create, 6 h: 3.7 times the slowest finished run of those 7 nights, and
+above what 12-20 would have needed on the old pipeline: 180 min had passed
+with the datalake unfinished, and minio (12.5) and the upload (19) took 31
+more on 12-19 alone, so at least 3.5 h, and 4 h or more at 12-20's pace.
+The new pipeline also drops the step 12-20 was stuck in: the copy-out of
+the plaintext archive and the two passes over it (hash, then encrypt).
+Verify, 4 h: 5.6 times its slowest finished run, and twice the limit a
+drill overran under 12-20's load.
+
+The drill's in-progress window is the create limit: a set younger than 6 h
+with no complete manifest is still being written.
+
+**A registered task keeps the limit it was registered with.** Changing the
+numbers here reaches the tasks only when `Register-MyKronosBackupTasks.ps1`
+is run again (it asks for the Windows password). And the tasks run the
+scripts from the checkout they were registered from: a merged change is
+live once that checkout is updated.
 
 ## Operator setup, once
 
@@ -158,7 +265,8 @@ same size. Everything it creates is named `mykronos-drill-*` and removed.
    that has passed once, the offsite copy is a hypothesis.
 
 7. **Register the two tasks** (prompts for your Windows password: the tasks
-   run with LogonType Password, because an S4U task cannot read DPAPI secrets):
+   run with LogonType Password, because an S4U task cannot read DPAPI secrets).
+   Run this again whenever the time limits change (above):
 
        pwsh -File deploy\backup\Register-MyKronosBackupTasks.ps1 -WhatIf
        pwsh -File deploy\backup\Register-MyKronosBackupTasks.ps1

@@ -28,6 +28,27 @@
     READ-ONLY (`docker run --rm --network none -v vol:/src:ro`). Nothing in
     this script writes to a live volume or restarts a live container.
 
+    NO PLAINTEXT ON DISK (TheHub #63504). Each component leaves its container
+    on stdout and goes straight into the HUBENC1 encryptor
+    (Protect-CommandOutput): no plaintext file is made on this host, and none
+    in a scratch volume. Until #63504 each archive was written in the clear
+    to a scratch volume and to <set>\.staging, and removed at the end; on
+    2026-12-20 Task Scheduler's time limit killed the run (TerminateProcess,
+    which runs no finally block) and 666 MB of plaintext stayed in both
+    places. Now a kill leaves only a <component>.hubenc.partial, which is
+    ciphertext and does not open. The one plaintext copy outside a container's
+    memory is the database snapshot, for the seconds SQLite takes to write it,
+    in the backend's own /tmp: the snapshot script unlinks it before a byte
+    leaves, inside the container, where killing this script cannot stop it.
+
+    LEFTOVERS. After it takes the lock and before it writes anything, a run
+    removes what an earlier run that never finished left: any <set>\.staging
+    and any mykronos-backup-stage-* volume (the old shape), with the stopped
+    containers that pin such a volume, and any /tmp/mykronos-backup-* in the
+    backend. Each removal is logged and listed in the manifest
+    (`leftovers_removed`); one it cannot remove fails the run. The dry run
+    lists them and removes nothing.
+
     WHAT IS NOT, and why, is written into every manifest (registry: 83 GB of
     images rebuilt from source; Concourse's database and worker caches:
     regenerated from the repo).
@@ -103,6 +124,90 @@ function Invoke-Docker {
     return [pscustomobject]@{ Lines = @($out | ForEach-Object { "$_" }); ExitCode = $code }
 }
 
+$script:DockerExe = $null
+function Get-DockerExe {
+    <# The docker CLI as a file path, for Protect-CommandOutput, which starts it as a process. #>
+    if (-not $script:DockerExe) {
+        $c = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $c) { throw 'the docker CLI is not on PATH' }
+        $script:DockerExe = $c.Source
+    }
+    return $script:DockerExe
+}
+
+function Find-BackupLeftover {
+    <#
+        What earlier runs that never finished left on this host, read-only
+        (TheHub #63504). This script writes neither a .staging folder nor a
+        scratch volume, so either one is a leftover from a killed run of the
+        old shape. The backend's /tmp is checked only by Remove-BackupLeftover:
+        looking in it means running a command in a container.
+    #>
+    $found = New-Object System.Collections.Generic.List[object]
+    if (Test-Path -LiteralPath $BackupRoot) {
+        foreach ($d in Get-ChildItem -LiteralPath $BackupRoot -Directory -Force | Where-Object { $_.Name -match '^mykronos_\d{8}_\d{6}$' }) {
+            $st = Join-Path $d.FullName '.staging'
+            if (-not (Test-Path -LiteralPath $st)) { continue }
+            $files = @(Get-ChildItem -LiteralPath $st -Recurse -File -Force -ErrorAction SilentlyContinue)
+            $bytes = [long]($files | Measure-Object -Property Length -Sum).Sum
+            $found.Add([pscustomobject]@{ Kind = 'staging'; Target = $st; Label = $st; Detail = ('{0} file(s), {1:N0} bytes, plaintext' -f $files.Count, $bytes) })
+        }
+    }
+    $vl = Invoke-Docker -Arguments @('volume', 'ls', '-q')
+    if ($vl.ExitCode -eq 0) {
+        foreach ($v in @($vl.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^mykronos-backup-stage-[A-Za-z0-9_.-]+$' })) {
+            $found.Add([pscustomobject]@{ Kind = 'stage-volume'; Target = $v; Label = "volume $v"; Detail = 'a scratch volume an archive was written into in plaintext' })
+        }
+    }
+    return $found.ToArray()
+}
+
+function Remove-BackupLeftover {
+    <#
+        Remove what Find-BackupLeftover found, and any database snapshot left
+        in the backend's /tmp. Returns Removed and Failed, one line each.
+        Called only with the lock held, so no other run's files are touched.
+    #>
+    param([AllowEmptyCollection()] [object[]] $Found = @())
+    $removed = New-Object System.Collections.Generic.List[string]
+    $failed = New-Object System.Collections.Generic.List[string]
+    foreach ($f in $Found) {
+        if ($f.Kind -eq 'staging') {
+            Remove-Item -LiteralPath $f.Target -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $f.Target) { $failed.Add("$($f.Label) ($($f.Detail))") } else { $removed.Add("$($f.Label) ($($f.Detail))") }
+            continue
+        }
+        if ($f.Kind -eq 'stage-volume') {
+            # A killed run's `docker create` left a stopped container holding
+            # the volume, and docker refuses to remove a volume in use. On the
+            # host that kept one archive in the clear from 2026-11-27 on.
+            $ps = Invoke-Docker -Arguments @('ps', '-a', '-q', '--filter', "volume=$($f.Target)")
+            $ids = @($ps.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9A-Za-z]+$' })
+            if ($ids.Count) { $null = Invoke-Docker -Arguments (@('rm', '-f') + $ids) }
+            $rm = Invoke-Docker -Arguments @('volume', 'rm', '-f', $f.Target)
+            $pinned = if ($ids.Count) { "; and the $($ids.Count) stopped container(s) holding it: $($ids -join ', ')" } else { '' }
+            if ($rm.ExitCode -eq 0) { $removed.Add("$($f.Label) ($($f.Detail)$pinned)") }
+            else { $failed.Add("$($f.Label): $(($rm.Lines | Select-Object -Last 1))") }
+        }
+    }
+    # The snapshot script unlinks its own file, inside the container; this
+    # catches one from a run of the old shape, or from a backend that died
+    # mid-snapshot.
+    $sweep = @'
+for f in /tmp/mykronos-backup-*; do
+  [ -e "$f" ] || continue
+  if rm -f "$f"; then echo "REMOVED $f"; else echo "FAILED $f"; fi
+done
+'@
+    $r = Invoke-Docker -Arguments @('exec', '-i', $BackendContainer, 'sh', '-s') -InputText $sweep
+    foreach ($l in $r.Lines) {
+        if ($l.StartsWith('REMOVED ')) { $removed.Add("${BackendContainer}:$($l.Substring(8)) (a database snapshot, plaintext)") }
+        elseif ($l.StartsWith('FAILED ')) { $failed.Add("${BackendContainer}:$($l.Substring(7)) (a database snapshot, plaintext)") }
+    }
+    if ($r.ExitCode -ne 0) { $failed.Add("${BackendContainer}:/tmp could not be checked (exit $($r.ExitCode)): $(($r.Lines | Select-Object -Last 1))") }
+    return [pscustomobject]@{ Removed = $removed.ToArray(); Failed = $failed.ToArray() }
+}
+
 # ---------------------------------------------------------------------------
 # The plan
 # ---------------------------------------------------------------------------
@@ -116,9 +221,9 @@ if (-not $ToolImage) {
     if ($r.ExitCode -eq 0 -and $r.Lines.Count -gt 0) { $ToolImage = $r.Lines[0].Trim() }
 }
 
-$tarRun = 'docker run --rm --network none --user 0:0 -v <volume>:/src:ro -v <set>\.staging:/out ' + $ToolImage + ' sh -s'
+$tarRun = 'docker run --rm -i --log-driver none --network none --user 0:0 -v <volume>:/src:ro ' + $ToolImage + ' sh -s  (tar.gz on stdout -> encryptor; no file)'
 $components = @(
-    [ordered]@{ name = 'operational-db'; file = 'operational-db.sqlite'; source = "${BackendContainer}:/data/mykronos.db (sqlite online backup, in the running container)"; how = "docker exec -i $BackendContainer python - /tmp/<snapshot>.db ; docker cp ; docker exec rm" }
+    [ordered]@{ name = 'operational-db'; file = 'operational-db.sqlite'; source = "${BackendContainer}:/data/mykronos.db (sqlite online backup, in the running container)"; how = "docker exec -i $BackendContainer python - /tmp/<snapshot>.db  (unlinked in the container, then streamed on stdout -> encryptor)" }
     [ordered]@{ name = 'datalake'; file = 'datalake.tar.gz'; source = "volume $DataVolume, /datalake (read-only)"; how = $tarRun.Replace('<volume>', $DataVolume) + '  (_buffer first, *.tmp excluded)' }
     [ordered]@{ name = 'minio'; file = 'minio.tar.gz'; source = "volume $MinioVolume (read-only)"; how = $tarRun.Replace('<volume>', $MinioVolume) }
     [ordered]@{ name = 'vault-storage'; file = 'vault-storage.tar.gz'; source = "volume $VaultVolume (read-only; Vault's encrypted file storage only)"; how = $tarRun.Replace('<volume>', $VaultVolume) }
@@ -162,6 +267,10 @@ if ($DryRun) {
     if ($offsiteTarget) { Say "offsite    : $offsiteTarget/<set>/ (block blobs; the SAS signature is never printed)" }
     else { Say 'offsite    : NOT CONFIGURED - the run would exit 2 (local copy only)' }
     Say ("retention  : keep {0} day(s), never fewer than {1} successful set(s); would prune after an ok run: {2}" -f $RetainDays, $MinKeep, $(if ($wouldPrune.Count) { $wouldPrune -join ', ' } else { 'nothing' }))
+    $leftovers = @(Find-BackupLeftover)
+    foreach ($l in $leftovers) { Say ('leftover   : would remove {0} ({1})' -f $l.Label, $l.Detail) }
+    if (-not $leftovers.Count) { Say 'leftover   : none on this host from a run that never finished' }
+    Say "leftover   : ${BackendContainer}:/tmp/mykronos-backup-* is checked when the run starts (a dry run runs nothing in a container)"
     if ($refusals.Count) {
         foreach ($m in $refusals) { Say "WOULD REFUSE: $m" }
         Say '--- dry run complete: a real run would refuse ---'
@@ -198,11 +307,18 @@ try {
     exit 1
 }
 
+# Before anything is written: what an earlier run that never finished left.
+$swept = Remove-BackupLeftover -Found @(Find-BackupLeftover)
+foreach ($s in $swept.Removed) { Say "leftover removed: $s" }
+foreach ($s in $swept.Failed) { Say "leftover NOT removed: $s" }
+foreach ($old in @(Get-LocalBackupSet -Root $BackupRoot | Where-Object { -not $_.Finished })) {
+    Say "set $($old.Name) never finished (no complete manifest): the run that wrote it was killed or crashed"
+}
+
 $createdLocal = Get-Date
 $setName = Get-SetName -At $createdLocal
 $setDir = Join-Path $BackupRoot $setName
-$staging = Join-Path $setDir '.staging'
-New-Item -ItemType Directory -Force -Path $staging | Out-Null
+New-Item -ItemType Directory -Force -Path $setDir | Out-Null
 $key = $secrets.EncryptionKey
 
 $manifest = [ordered]@{
@@ -217,9 +333,12 @@ $manifest = [ordered]@{
     excluded        = @(Get-BackupExclusion)
     offsite         = [ordered]@{ status = $(if ($secrets.WriteSasUrl) { 'pending' } else { 'not-configured' }); container_url = $offsiteTarget; prefix = $setName; uploaded = @(); failed = @(); sas_expires_utc = $null }
     retention       = [ordered]@{ retain_days = $RetainDays; min_keep = $MinKeep; pruned = @() }
+    # TheHub #63504: plaintext an earlier, killed run left, removed before
+    # this run wrote anything. One that could not be removed is an error.
+    leftovers_removed = @($swept.Removed)
     success         = $false
     verdict         = 'pending'
-    errors          = @()
+    errors          = @($swept.Failed | ForEach-Object { "leftover plaintext could not be removed: $_" })
     warnings        = @()
 }
 if ($secrets.WriteSasUrl) {
@@ -227,20 +346,20 @@ if ($secrets.WriteSasUrl) {
     if ($exp) { $manifest.offsite.sas_expires_utc = $exp.ToString('o') }
 }
 
-function Add-EncryptedComponent {
-    <# Encrypt a staged plaintext into the set and fill in the record. #>
-    param($Record, [string] $PlainPath, [string] $FileName)
-    $dest = Join-Path $setDir ($FileName + (Get-EncryptedSuffix))
-    try {
-        $enc = Protect-BackupFile -Path $PlainPath -Destination $dest -Key $key
-    } finally {
-        Remove-Item -LiteralPath $PlainPath -Force -ErrorAction SilentlyContinue
-    }
-    $Record.file = Split-Path -Leaf $dest
-    $Record.bytes = (Get-Item -LiteralPath $dest).Length
-    $Record.sha256 = Get-FileSha256 -Path $dest
-    $Record.plaintext_bytes = $enc.PlaintextBytes
-    $Record.plaintext_sha256 = $enc.PlaintextSha256
+function Set-EncryptedRecord {
+    <# Fill a component's record from its finished archive and what the encryptor saw. #>
+    param($Record, [string] $Path, $Encrypted)
+    $Record.file = Split-Path -Leaf $Path
+    $Record.bytes = (Get-Item -LiteralPath $Path).Length
+    $Record.sha256 = Get-FileSha256 -Path $Path
+    $Record.plaintext_bytes = $Encrypted.PlaintextBytes
+    $Record.plaintext_sha256 = $Encrypted.PlaintextSha256
+}
+
+function Remove-ComponentArchive {
+    <# A component that failed keeps no archive, finished or partial: it must not pass for one that worked. #>
+    param([string] $Path)
+    foreach ($p in @($Path, "$Path.partial")) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 }
 
 function Get-NewComponentRecord {
@@ -251,48 +370,85 @@ function Get-NewComponentRecord {
     }
 }
 
+# Runs inside the backend. Its stdout carries the snapshot's bytes and nothing
+# else, so the first thing it does is keep a handle on stdout and point fd 1
+# at stderr: nothing imported or logged can write into the archive. RESULT
+# goes to stderr. The snapshot is written 0600 and unlinked before its first
+# byte is sent; from then it has no name, and the kernel frees it when this
+# process ends, however it ends. The process runs in the container, so a kill
+# of the script that started it (Task Scheduler's time limit) does not stop
+# it, and its `finally` still runs.
 $sqliteSnapshot = @'
-import json, sqlite3, sys
-from mykronos.config import get_settings
-url = get_settings().database_url
-if not url.startswith("sqlite:///"):
-    print("RESULT " + json.dumps({"error": "database_url is not sqlite (scheme %s); this chain snapshots sqlite only" % url.split(":", 1)[0]}))
-    sys.exit(3)
-src_path = url[len("sqlite:///"):]
-src = sqlite3.connect("file:%s?mode=ro" % src_path, uri=True)
-dst = sqlite3.connect(sys.argv[1])
-src.backup(dst)
-src.close()
-dst.execute("PRAGMA journal_mode=DELETE")
-ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
-names = [r[0] for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-counts = {n: dst.execute('SELECT count(*) FROM "%s"' % n.replace('"', '""')).fetchone()[0] for n in names}
-dst.close()
-print("RESULT " + json.dumps({"source": src_path, "integrity": ok, "tables": counts}))
+import json, os, sqlite3, sys
+data = os.fdopen(os.dup(1), "wb")
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+os.umask(0o077)
+snap = sys.argv[1]
+def result(d):
+    sys.stderr.write("RESULT " + json.dumps(d) + "\n")
+    sys.stderr.flush()
+try:
+    from mykronos.config import get_settings
+    url = get_settings().database_url
+    if not url.startswith("sqlite:///"):
+        result({"error": "database_url is not sqlite (scheme %s); this chain snapshots sqlite only" % url.split(":", 1)[0]})
+        sys.exit(3)
+    src_path = url[len("sqlite:///"):]
+    src = sqlite3.connect("file:%s?mode=ro" % src_path, uri=True)
+    dst = sqlite3.connect(snap)
+    src.backup(dst)
+    src.close()
+    dst.execute("PRAGMA journal_mode=DELETE")
+    ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
+    names = [r[0] for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+    counts = {n: dst.execute('SELECT count(*) FROM "%s"' % n.replace('"', '""')).fetchone()[0] for n in names}
+    dst.close()
+    result({"source": src_path, "integrity": ok, "tables": counts, "bytes": os.path.getsize(snap)})
+    if ok != "ok":
+        sys.exit(4)
+    with open(snap, "rb") as f:
+        os.unlink(snap)
+        while True:
+            block = f.read(1 << 20)
+            if not block:
+                break
+            data.write(block)
+    data.flush()
+finally:
+    try:
+        os.unlink(snap)
+    except FileNotFoundError:
+        pass
 '@
 
 function Backup-OperationalDb {
     $rec = Get-NewComponentRecord -Name 'operational-db' -Source "${BackendContainer}:/data/mykronos.db"
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $inContainer = "/tmp/mykronos-backup-$setName.db"
+    $dest = Join-Path $setDir ('operational-db.sqlite' + (Get-EncryptedSuffix))
     try {
-        $r = Invoke-Docker -Arguments @('exec', '-i', $BackendContainer, 'python', '-', $inContainer) -InputText $sqliteSnapshot
-        $line = $r.Lines | Where-Object { $_.StartsWith('RESULT ') } | Select-Object -Last 1
-        if (-not $line) { throw "snapshot produced no result (exit $($r.ExitCode)): $(($r.Lines | Select-Object -Last 3) -join ' | ')" }
+        $r = Protect-CommandOutput -FilePath (Get-DockerExe) -ArgumentList @('exec', '-i', $BackendContainer, 'python', '-', $inContainer) -InputText $sqliteSnapshot -Destination $dest -Key $key
+        $line = $r.ErrorLines | Where-Object { $_.StartsWith('RESULT ') } | Select-Object -Last 1
+        if (-not $line) { throw "snapshot produced no result (exit $($r.ExitCode)): $(($r.ErrorLines | Select-Object -Last 3) -join ' | ')" }
         $res = $line.Substring(7) | ConvertFrom-Json
         if ($res.PSObject.Properties['error']) { throw $res.error }
-        if ($r.ExitCode -ne 0) { throw "snapshot exited $($r.ExitCode)" }
+        if ($r.ExitCode -ne 0) { throw "snapshot exited $($r.ExitCode): $(($r.ErrorLines | Select-Object -Last 2) -join ' | ')" }
         if ($res.integrity -ne 'ok') { throw "integrity_check on the snapshot returned '$($res.integrity)'" }
+        if ($r.Encrypted.PlaintextBytes -le 0) { throw 'the snapshot streamed no bytes' }
+        if ($res.PSObject.Properties['bytes'] -and [long]$res.bytes -ne $r.Encrypted.PlaintextBytes) {
+            throw "the snapshot is $($res.bytes) bytes in the container but $($r.Encrypted.PlaintextBytes) arrived"
+        }
         $rec.source = "${BackendContainer}:$($res.source)"
         $rec.detail = [ordered]@{ integrity = $res.integrity; tables = $res.tables }
-        $plain = Join-Path $staging 'operational-db.sqlite'
-        $cp = Invoke-Docker -Arguments @('cp', "${BackendContainer}:$inContainer", $plain)
-        if ($cp.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $plain)) { throw "docker cp of the snapshot failed (exit $($cp.ExitCode))" }
-        Add-EncryptedComponent -Record $rec -PlainPath $plain -FileName 'operational-db.sqlite'
+        Set-EncryptedRecord -Record $rec -Path $dest -Encrypted $r.Encrypted
         $rec.status = 'ok'
     } catch {
         $rec.error = "$($_.Exception.Message)"
+        Remove-ComponentArchive -Path $dest
     } finally {
+        # The snapshot script has already unlinked its file; this is the
+        # second lock on that door, for a script that died before it could.
         $null = Invoke-Docker -Arguments @('exec', $BackendContainer, 'rm', '-f', $inContainer)
         $rec.seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
     }
@@ -302,7 +458,8 @@ function Backup-OperationalDb {
 function Backup-Volume {
     <#
         tar.gz one volume (or a subdirectory of it) through a throwaway,
-        network-less container with the volume mounted read-only.
+        network-less container with the volume mounted read-only, and encrypt
+        the archive as it comes out on stdout (TheHub #63504).
         GNU tar exit 1 means "a file changed while being read": recorded as a
         warning, not a failure. 2 or more is a failure.
     #>
@@ -313,58 +470,55 @@ function Backup-Volume {
     $src = if ($SubPath) { "/src/$SubPath" } else { '/src' }
     $rec = Get-NewComponentRecord -Name $Name -Source ("volume $Volume" + $(if ($SubPath) { ":/$SubPath" } else { '' }))
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $archive = "$Name.tar.gz"
+    $dest = Join-Path $setDir ("$Name.tar.gz" + (Get-EncryptedSuffix))
     $excl = ($Exclude | ForEach-Object { "--exclude='$_'" }) -join ' '
     $countCmd = if ($CountPattern) { "grep -cE '$CountPattern' /tmp/list || true" } else { 'echo 0' }
+    # stdout carries the archive and nothing else; every other line goes to
+    # stderr. -v lists each member into /tmp/list (--index-file), so the
+    # archive is never re-read to count it. /tmp/list and /tmp/err hold file
+    # names, not data, and go with the container (--rm).
     $sh = @"
-cd '$src' 2>/dev/null || { echo 'RESULT missing-source'; exit 3; }
+cd '$src' 2>/dev/null || { echo 'RESULT missing-source' >&2; exit 3; }
 set --
 if [ -n '$First' ] && [ -e '$First' ]; then set -- '$First'; fi
 for f in `$(ls -A); do [ "`$f" = '$First' ] || set -- "`$@" "`$f"; done
-[ `$# -gt 0 ] || { echo 'RESULT empty-source'; exit 4; }
-# -v lists each member as it is written, so the archive is never re-read.
-tar -czvf '/out/$archive' $excl "`$@" >/tmp/list 2>/tmp/err
+[ `$# -gt 0 ] || { echo 'RESULT empty-source' >&2; exit 4; }
+tar -czv --index-file=/tmp/list -f - $excl "`$@" 2>/tmp/err
 rc=`$?
-head -n 10 /tmp/err | sed 's/^/TARMSG /'
-echo "TAR_RC `$rc"
-echo "ENTRIES `$(wc -l < /tmp/list)"
-echo "COUNT `$($countCmd)"
+head -n 10 /tmp/err | sed 's/^/TARMSG /' >&2
+echo "TAR_RC `$rc" >&2
+echo "ENTRIES `$(wc -l < /tmp/list)" >&2
+echo "COUNT `$($countCmd)" >&2
 "@
-    # The archive is written into a scratch volume and brought out with docker cp,
-    # never through the Windows bind mount: on 2026-10-22/23, with the host short
-    # of memory, tar through ${staging}:/out failed ("gzip: stdout: Cannot allocate
-    # memory") and tar -tzf off it was silently cut short (6,917 of 20,174
-    # entries). docker cp streams over the Docker API, as operational-db does.
-    $stageVol = "mykronos-backup-stage-$Name"
-    $cid = $null
+    # The archive leaves over the Docker API's attach stream, never through
+    # a Windows bind mount: on 2026-10-22/23, with the host short of memory,
+    # tar through a bind mount failed ("gzip: stdout: Cannot allocate
+    # memory"). Until #63504 it went into a scratch volume and out with
+    # `docker cp`; both copies were plaintext on disk, and a kill left both.
+    # --log-driver none: a container's stdout is otherwise also written to
+    # its log file, which would be the archive, in the clear, on disk.
     try {
-        $null = Invoke-Docker -Arguments @('volume', 'create', $stageVol)
-        $r = Invoke-Docker -Arguments @('run', '--rm', '-i', '--network', 'none', '--user', '0:0', '-v', "${Volume}:/src:ro", '-v', "${stageVol}:/out", $ToolImage, 'sh', '-s') -InputText $sh
-        $result = $r.Lines | Where-Object { $_.StartsWith('RESULT ') } | Select-Object -Last 1
+        $r = Protect-CommandOutput -FilePath (Get-DockerExe) -ArgumentList @('run', '--rm', '-i', '--log-driver', 'none', '--network', 'none', '--user', '0:0', '-v', "${Volume}:/src:ro", $ToolImage, 'sh', '-s') -InputText $sh -Destination $dest -Key $key
+        $lines = @($r.ErrorLines)
+        $result = $lines | Where-Object { $_.StartsWith('RESULT ') } | Select-Object -Last 1
         if ($result) { throw "source $($result.Substring(7)) ($src in $Volume)" }
-        $rcLine = $r.Lines | Where-Object { $_.StartsWith('TAR_RC ') } | Select-Object -Last 1
-        if (-not $rcLine) { throw "tar container produced no result (exit $($r.ExitCode)): $(($r.Lines | Select-Object -Last 3) -join ' | ')" }
+        $rcLine = $lines | Where-Object { $_.StartsWith('TAR_RC ') } | Select-Object -Last 1
+        if (-not $rcLine) { throw "tar container produced no result (exit $($r.ExitCode)): $(($lines | Select-Object -Last 3) -join ' | ')" }
         $rc = [int]$rcLine.Substring(7)
-        $msgs = @($r.Lines | Where-Object { $_.StartsWith('TARMSG ') } | ForEach-Object { $_.Substring(7) })
+        $msgs = @($lines | Where-Object { $_.StartsWith('TARMSG ') } | ForEach-Object { $_.Substring(7) })
         if ($rc -ge 2) { throw "tar exited ${rc}: $($msgs -join ' | ')" }
         if ($rc -eq 1) { $rec.warnings = @("tar: files changed while being read (taken live): $(($msgs | Select-Object -First 3) -join ' | ')") }
-        $entries = [long](($r.Lines | Where-Object { $_.StartsWith('ENTRIES ') } | Select-Object -Last 1).Substring(8).Trim())
-        $count = [long](($r.Lines | Where-Object { $_.StartsWith('COUNT ') } | Select-Object -Last 1).Substring(6).Trim())
+        $entries = [long](($lines | Where-Object { $_.StartsWith('ENTRIES ') } | Select-Object -Last 1).Substring(8).Trim())
+        $count = [long](($lines | Where-Object { $_.StartsWith('COUNT ') } | Select-Object -Last 1).Substring(6).Trim())
         if ($entries -le 0) { throw 'the archive lists no entries' }
+        if ($r.Encrypted.PlaintextBytes -le 0) { throw 'the archive streamed no bytes' }
         $rec.detail = [ordered]@{ entries = $entries; $CountLabel = $count }
-        $plain = Join-Path $staging $archive
-        $c = Invoke-Docker -Arguments @('create', '-v', "${stageVol}:/out", $ToolImage)
-        if ($c.ExitCode -ne 0) { throw "docker create for the copy-out failed: $(($c.Lines | Select-Object -Last 1))" }
-        $cid = ($c.Lines | Select-Object -Last 1).Trim()
-        $cp = Invoke-Docker -Arguments @('cp', "${cid}:/out/$archive", $plain)
-        if ($cp.ExitCode -ne 0) { throw "docker cp of $archive failed: $(($cp.Lines | Select-Object -Last 1))" }
-        Add-EncryptedComponent -Record $rec -PlainPath $plain -FileName $archive
+        Set-EncryptedRecord -Record $rec -Path $dest -Encrypted $r.Encrypted
         $rec.status = 'ok'
     } catch {
         $rec.error = "$($_.Exception.Message)"
+        Remove-ComponentArchive -Path $dest
     } finally {
-        if ($cid) { $null = Invoke-Docker -Arguments @('rm', '-f', $cid) }
-        $null = Invoke-Docker -Arguments @('volume', 'rm', '-f', $stageVol)
         $rec.seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
     }
     return $rec
@@ -382,11 +536,11 @@ foreach ($rec in $recs) {
     foreach ($w in $rec.warnings) { Say ('warning {0,-15} {1}' -f $rec.name, $w) }
 }
 $manifest.components = $recs
-Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
 
 # Written now, before the upload, so a crash mid-transfer leaves a readable
 # record -- whose offsite status says `pending`, which the verdict treats as a
-# failure rather than as "predates offsite tracking".
+# failure rather than as "predates offsite tracking", and which the drill reads
+# as a set still in progress until it is older than the create time limit.
 $manifestPath = Join-Path $setDir 'manifest.json'
 Write-ManifestFile -Manifest $manifest -Path $manifestPath
 

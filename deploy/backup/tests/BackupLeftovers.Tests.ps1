@@ -203,7 +203,8 @@ Describe 'the streamed encryptor (Protect-BackupStream)' {
     }
 
     It 'never names a stream that broke off as the archive, and leaves no plaintext' {
-        $src = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes(("$($script:MarkerText)broken " * 200000)))
+        # 9 MB on offer, and the pipe breaks after 5: past the first 4 MB frame.
+        $src = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes(("$($script:MarkerText)broken " * 400000)))
         $broken = [BrokenStream]::new($src, 5MB)
         $dest = Join-Path $TestDrive 'broken.hubenc'
         { Protect-BackupStream -Stream $broken -Destination $dest -Key $script:TestKey } | Should -Throw -ExpectedMessage '*the pipe broke*'

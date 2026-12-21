@@ -22,6 +22,14 @@
                     no network credentials. Docker Desktop must be running for
                     this user when the tasks fire.
 
+                    Task Scheduler stops create after 6 h and verify after 4 h
+                    (Get-BackupTaskLimit in MyKronosBackup.psm1; TheHub
+                    #63504 measured them, see BACKUP.md "Time limits"). They
+                    were 3 h and 2 h, and on 2026-12-20 both tasks were
+                    killed at those limits. A registered task keeps the limit
+                    it was registered with: a change here reaches the live
+                    tasks only when this script is run again.
+
     Supports -WhatIf.
 
 .EXAMPLE
@@ -76,9 +84,10 @@ if ($SetSecrets) {
 }
 
 $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+$limits = Get-BackupTaskLimit
 $tasks = @(
-    @{ Name = $CreateTaskName; At = $CreateAt; Script = (Join-Path $PSScriptRoot 'Backup-MyKronos.ps1'); Limit = (New-TimeSpan -Hours 3) }
-    @{ Name = $VerifyTaskName; At = $VerifyAt; Script = (Join-Path $PSScriptRoot 'Test-MyKronosRestore.ps1'); Limit = (New-TimeSpan -Hours 2) }
+    @{ Name = $CreateTaskName; At = $CreateAt; Script = (Join-Path $PSScriptRoot 'Backup-MyKronos.ps1'); Limit = $limits.Create }
+    @{ Name = $VerifyTaskName; At = $VerifyAt; Script = (Join-Path $PSScriptRoot 'Test-MyKronosRestore.ps1'); Limit = $limits.Verify }
 )
 
 if (-not (Test-Path -LiteralPath (Get-DefaultSecretPath))) {
@@ -93,9 +102,9 @@ foreach ($t in $tasks) {
     $action = New-ScheduledTaskAction -Execute $pwsh -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -BackupRoot "{1}"' -f $t.Script, $BackupRoot)
     $trigger = New-ScheduledTaskTrigger -Daily -At $t.At
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit $t.Limit
-    if ($PSCmdlet.ShouldProcess($t.Name, "register daily at $($t.At): $($t.Script)")) {
+    if ($PSCmdlet.ShouldProcess($t.Name, "register daily at $($t.At), stopped after $($t.Limit.TotalHours) h: $($t.Script)")) {
         $null = Register-ScheduledTask -TaskName $t.Name -Action $action -Trigger $trigger -Settings $settings `
             -User $Credential.UserName -Password $Credential.GetNetworkCredential().Password -RunLevel Limited -Force
-        [Console]::Out.WriteLine("registered: '$($t.Name)' daily at $($t.At)")
+        [Console]::Out.WriteLine("registered: '$($t.Name)' daily at $($t.At), time limit $($t.Limit.TotalHours) h")
     }
 }
