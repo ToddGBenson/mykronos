@@ -18,6 +18,12 @@
     $env:FAKE_DOCKER_HANG = 'datalake' makes the datalake step hang part-way,
     the way the 2026-12-20 run sat in its copy-out until Task Scheduler killed
     it: after the bytes it has written, it creates <root>\hanging and sleeps.
+
+    A container that streams a component reports, on stderr, its own count
+    and SHA-256 of what it wrote (`STREAM <bytes> <sha256>`), as the real
+    tar and snapshot scripts do. $env:FAKE_DOCKER_CORRUPT = 'minio' (a comma
+    list) makes it report the digest of other bytes for that component: what
+    the host would see if the stream lost or changed bytes on the way.
 #>
 $ErrorActionPreference = 'Stop'
 $root = $env:FAKE_DOCKER_ROOT
@@ -28,17 +34,23 @@ foreach ($d in 'volumes', 'containers', 'backend-tmp') { $null = New-Item -ItemT
 
 $stdout = [Console]::OpenStandardOutput()
 function Write-Payload {
+    <# Write the component's marker bytes; return the STREAM line its container would print. #>
     param([string] $Component, [long] $Bytes, [IO.Stream] $To)
     $unit = [Text.Encoding]::ASCII.GetBytes("PLAINTEXT-63504-$Component ")
     $block = New-Object byte[] (64 * 1024)
     for ($i = 0; $i -lt $block.Length; $i++) { $block[$i] = $unit[$i % $unit.Length] }
+    $hash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
     $left = $Bytes
     while ($left -gt 0) {
         $n = [int][math]::Min($left, $block.Length)
         $To.Write($block, 0, $n)
+        $hash.AppendData($block, 0, $n)
         $left -= $n
     }
     $To.Flush()
+    if (@("$env:FAKE_DOCKER_CORRUPT" -split ',') -contains $Component) { $hash.AppendData([byte[]](1, 2, 3)) }
+    $sha = [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
+    return "STREAM $Bytes $sha"
 }
 function Get-PayloadSize {
     param([string] $Component)
@@ -138,7 +150,7 @@ switch ($a[0]) {
         }
         if ($src -match '^[^:]+:/tmp/(.+)$') {
             $fs = [IO.File]::Create($dst)
-            try { Write-Payload -Component 'operational-db' -Bytes (Get-PayloadSize 'operational-db') -To $fs } finally { $fs.Dispose() }
+            try { $null = Write-Payload -Component 'operational-db' -Bytes (Get-PayloadSize 'operational-db') -To $fs } finally { $fs.Dispose() }
             exit 0
         }
         [Console]::Error.WriteLine("fake docker: cp $src not modelled"); exit 1
@@ -149,9 +161,10 @@ switch ($a[0]) {
             # The database snapshot: its RESULT goes to stderr (both the old
             # and the new script are read with stderr merged or collected),
             # and the snapshot's bytes to stdout.
-            [Console]::Error.WriteLine('RESULT {"source": "/data/mykronos.db", "integrity": "ok", "tables": {"audit_log": 3}}')
-            Write-Payload -Component 'operational-db' -Bytes (Get-PayloadSize 'operational-db') -To $stdout
+            [Console]::Error.WriteLine('RESULT {"source": "/data/mykronos.db", "integrity": "ok", "tables": {"audit_log": 3}, "bytes": ' + (Get-PayloadSize 'operational-db') + '}')
+            $stream = Write-Payload -Component 'operational-db' -Bytes (Get-PayloadSize 'operational-db') -To $stdout
             Invoke-Hang -Component 'operational-db'
+            [Console]::Error.WriteLine($stream)
             exit 0
         }
         if ($script -match 'mykronos-backup-') {
@@ -177,15 +190,15 @@ switch ($a[0]) {
             # The pre-#63504 shape: tar writes the archive into a scratch volume.
             $null = New-Item -ItemType Directory -Force -Path (Get-VolumeDir $stage)
             $fs = [IO.File]::Create((Join-Path (Get-VolumeDir $stage) $Matches[1]))
-            try { Write-Payload -Component $component -Bytes (Get-PayloadSize $component) -To $fs } finally { $fs.Dispose() }
+            try { $null = Write-Payload -Component $component -Bytes (Get-PayloadSize $component) -To $fs } finally { $fs.Dispose() }
             'TAR_RC 0'; 'ENTRIES 3'; 'COUNT 1'
             exit 0
         }
         if ($script -match '-f -') {
             # The archive on stdout, its summary on stderr.
-            Write-Payload -Component $component -Bytes (Get-PayloadSize $component) -To $stdout
+            $stream = Write-Payload -Component $component -Bytes (Get-PayloadSize $component) -To $stdout
             Invoke-Hang -Component $component
-            foreach ($l in 'TAR_RC 0', 'ENTRIES 3', 'COUNT 1') { [Console]::Error.WriteLine($l) }
+            foreach ($l in 'TAR_RC 0', 'ENTRIES 3', 'COUNT 1', $stream) { [Console]::Error.WriteLine($l) }
             exit 0
         }
         [Console]::Error.WriteLine('fake docker: run not modelled'); exit 1

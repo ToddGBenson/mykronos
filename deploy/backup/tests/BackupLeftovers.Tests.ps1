@@ -163,6 +163,160 @@ Describe 'the next create run, after a killed one' {
         @($m.leftovers_removed).Count | Should -Be 3
         $m.verdict | Should -Be 'degraded'
     }
+
+    It 'runs every container with --log-driver none, so no archive reaches a container log' {
+        # A container's stdout is the archive; any other log driver writes it,
+        # in the clear, to a log file on the Docker host (review S3a).
+        $runs = @(Get-Content -LiteralPath (Join-Path $script:After.Docker 'calls.log') | Where-Object { $_ -match '^run ' })
+        $runs.Count | Should -Be 3
+        @($runs | Where-Object { $_ -notmatch '(^| )--log-driver none( |$)' }) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'a leftover the next create run cannot remove' {
+    # Review S3b: plaintext an earlier run left that this run cannot remove
+    # fails this run, even though its own set is complete.
+    BeforeAll {
+        $script:Stuck = New-BackupSandbox -Name 'stuck-leftover'
+        $script:StuckOld = New-FakeSet -Sandbox $script:Stuck -Created (Get-Date).AddDays(-1)
+        $file = Join-Path $script:StuckOld '.staging\datalake.tar.gz'
+        New-PlaintextFile -Path $file -Component 'datalake'
+        # Held open with no sharing, so Remove-Item cannot delete it.
+        $hold = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try { $script:StuckRun = Invoke-BackupScript -Sandbox $script:Stuck -Script $script:BackupScript -Extra @('-MinFreeGB', '0') } finally { $hold.Dispose() }
+        $set = Get-CreatedSet -Sandbox $script:Stuck -Except $script:StuckOld | Select-Object -First 1
+        $script:StuckManifest = Get-Content -Raw -LiteralPath (Join-Path $set.FullName 'manifest.json') | ConvertFrom-Json
+    }
+
+    It 'exits 1' {
+        $script:StuckRun.ExitCode | Should -Be 1 -Because $script:StuckRun.Output
+    }
+
+    It 'says so in the log and the manifest, and still writes its own four components' {
+        $script:StuckRun.Output | Should -Match 'leftover NOT removed: .*\.staging'
+        $script:StuckManifest.verdict | Should -Be 'failed'
+        @($script:StuckManifest.errors | Where-Object { $_ -like 'leftover plaintext could not be removed:*' }).Count | Should -Be 1
+        @($script:StuckManifest.components | Where-Object { $_.status -eq 'ok' }).Count | Should -Be 4
+    }
+}
+
+Describe 'a create run killed in the database stage' {
+    # Review S3c: the first stage, the one whose plaintext lived in the
+    # backend's /tmp and, before #63504, in <set>\.staging.
+    BeforeAll {
+        $script:DbKilled = New-BackupSandbox -Name 'killed-db'
+        $run = Start-BackupScript -Sandbox $script:DbKilled -Script $script:BackupScript -Extra @('-MinFreeGB', '0') -Hang 'operational-db'
+        try {
+            Wait-ForPath -Path (Join-Path $script:DbKilled.Docker 'hanging') -TimeoutSeconds 180 -Run $run
+            Start-Sleep -Seconds 3
+            $run.Process.Kill()
+            $null = $run.Process.WaitForExit(30000)
+        } finally {
+            Stop-FakeDocker
+        }
+        $script:DbKilledSet = @(Get-CreatedSet -Sandbox $script:DbKilled)
+    }
+
+    It 'leaves one thing in its set: the database archive as a .partial' {
+        $script:DbKilledSet.Count | Should -Be 1
+        $names = @(Get-ChildItem -LiteralPath $script:DbKilledSet[0].FullName -Force | ForEach-Object { $_.Name })
+        $names.Count | Should -Be 1 -Because ($names -join ', ')
+        $names[0] | Should -Be 'operational-db.sqlite.hubenc.partial'
+    }
+
+    It 'leaves a .partial that does not open' {
+        Import-Module $script:ModulePath -Force
+        $out = Join-Path $TestDrive 'killed-db.out'
+        { Unprotect-BackupFile -Path (Join-Path $script:DbKilledSet[0].FullName 'operational-db.sqlite.hubenc.partial') -Destination $out -Key $script:TestKey } | Should -Throw
+        Test-Path -LiteralPath $out | Should -BeFalse
+    }
+
+    It 'leaves no plaintext: backup root, volumes, the backend''s /tmp' {
+        Find-Plaintext -Path $script:DbKilled.Backups, (Join-Path $script:DbKilled.Docker 'volumes'), (Join-Path $script:DbKilled.Docker 'backend-tmp') |
+            Should -BeNullOrEmpty
+    }
+
+    It 'leaves the lock free for the next run' {
+        Test-LockFree -Sandbox $script:DbKilled | Should -BeTrue
+    }
+}
+
+Describe 'the create''s lock' {
+    # Review B1: the drill now looks at the lock to tell a running create from
+    # a dead one, and looking means opening the file for an instant. A create
+    # that starts in that instant must wait it out, not refuse.
+    It 'waits out a lock held for a moment, as a drill''s look holds it, and then runs' {
+        $sb = New-BackupSandbox -Name 'lock-brief'
+        $calls = Join-Path $sb.Docker 'calls.log'
+        $lock = Lock-BackupRoot -Sandbox $sb
+        try {
+            $run = Start-BackupScript -Sandbox $sb -Script $script:BackupScript -Extra @('-MinFreeGB', '0')
+            # The preflight's last docker call is the third `volume inspect`;
+            # the lock comes next.
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while (@(Get-Content -LiteralPath $calls -ErrorAction SilentlyContinue | Where-Object { $_ -like 'volume inspect *' }).Count -lt 3) {
+                if ($sw.Elapsed.TotalSeconds -gt 120) { throw 'the preflight never finished' }
+                Start-Sleep -Milliseconds 200
+            }
+            Start-Sleep -Seconds 2
+            @(Get-CreatedSet -Sandbox $sb).Count | Should -Be 0 -Because 'nothing is written before the lock'
+            @(Get-Content -LiteralPath $calls | Where-Object { $_ -like 'volume ls*' }).Count | Should -Be 0 -Because 'the sweep runs only with the lock'
+        } finally {
+            $lock.Dispose()
+        }
+        try { $r = Wait-BackupScript -Run $run } finally { Stop-FakeDocker }
+        $r.ExitCode | Should -Be 2 -Because $r.Output
+        $r.Output | Should -Not -Match 'REFUSING TO RUN'
+        @(Get-CreatedSet -Sandbox $sb).Count | Should -Be 1
+    }
+
+    It 'still refuses while another run holds the lock throughout' {
+        $sb = New-BackupSandbox -Name 'lock-held'
+        $lock = Lock-BackupRoot -Sandbox $sb
+        try { $r = Invoke-BackupScript -Sandbox $sb -Script $script:BackupScript -Extra @('-MinFreeGB', '0') } finally { $lock.Dispose() }
+        $r.ExitCode | Should -Be 1 -Because $r.Output
+        $r.Output | Should -Match 'REFUSING TO RUN - another backup run holds the lock'
+        @(Get-CreatedSet -Sandbox $sb).Count | Should -Be 0
+    }
+}
+
+Describe 'the end-to-end check on each stream' {
+    # Review S2: each container reports its own byte count and SHA-256 of what
+    # it wrote to stdout, and the host compares them with what the encryptor
+    # received. The fake reports another digest for two components.
+    BeforeAll {
+        $script:Corrupt = New-BackupSandbox -Name 'corrupt-stream'
+        $script:CorruptRun = Invoke-BackupScript -Sandbox $script:Corrupt -Script $script:BackupScript -Extra @('-MinFreeGB', '0') -Environment @{ FAKE_DOCKER_CORRUPT = 'minio,operational-db' }
+        $script:CorruptSet = Get-CreatedSet -Sandbox $script:Corrupt | Select-Object -First 1
+        $script:CorruptManifest = Get-Content -Raw -LiteralPath (Join-Path $script:CorruptSet.FullName 'manifest.json') | ConvertFrom-Json
+    }
+
+    It 'fails the run' {
+        $script:CorruptRun.ExitCode | Should -Be 1 -Because $script:CorruptRun.Output
+        $script:CorruptManifest.verdict | Should -Be 'failed'
+    }
+
+    It 'fails each component whose container wrote other bytes than the encryptor received' {
+        foreach ($name in 'minio', 'operational-db') {
+            $c = @($script:CorruptManifest.components | Where-Object { $_.name -eq $name })[0]
+            $c.status | Should -Be 'failed' -Because $name
+            $c.error | Should -Match 'SHA-256' -Because $name
+        }
+    }
+
+    It 'keeps no archive of them, finished or partial' {
+        foreach ($f in 'minio.tar.gz.hubenc', 'operational-db.sqlite.hubenc') {
+            Test-Path -LiteralPath (Join-Path $script:CorruptSet.FullName $f) | Should -BeFalse -Because $f
+            Test-Path -LiteralPath (Join-Path $script:CorruptSet.FullName "$f.partial") | Should -BeFalse -Because "$f.partial"
+        }
+    }
+
+    It 'passes the components whose bytes match' {
+        foreach ($name in 'datalake', 'vault-storage') {
+            $c = @($script:CorruptManifest.components | Where-Object { $_.name -eq $name })[0]
+            $c.status | Should -Be 'ok' -Because $name
+        }
+    }
 }
 
 Describe 'the dry run, after a killed one' {
@@ -211,6 +365,45 @@ Describe 'the streamed encryptor (Protect-BackupStream)' {
         Test-Path -LiteralPath $dest | Should -BeFalse
         Test-Path -LiteralPath "$dest.partial" | Should -BeFalse
         Find-Plaintext -Path $TestDrive | Should -BeNullOrEmpty
+    }
+
+    It 'never names the stream of a producer that died (exit 7 after 3 MB) as the archive: it stays a .partial that does not open' {
+        # Review S1 (probe E): the stream ended early but cleanly, so the
+        # encryptor finished it. Until the caller has read the exit code, a
+        # kill must not find a valid-looking short archive under its final
+        # name.
+        $dir = Join-Path $TestDrive 'died'
+        $null = New-Item -ItemType Directory -Force -Path $dir
+        $producer = '$o = [Console]::OpenStandardOutput(); $b = [Text.Encoding]::ASCII.GetBytes(("PLAINTEXT-63504-died " * 160000).Substring(0, 3MB)); $o.Write($b, 0, $b.Length); $o.Flush(); exit 7'
+        $dest = Join-Path $dir 'died.tar.gz.hubenc'
+        $r = Protect-CommandOutput -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $producer) -Destination $dest -Key $script:TestKey
+        $r.ExitCode | Should -Be 7
+        $r.Encrypted.PlaintextBytes | Should -Be 3MB
+        Test-Path -LiteralPath $dest | Should -BeFalse -Because 'only the caller, once it has accepted the exit code, names the archive'
+        Test-Path -LiteralPath "$dest.partial" | Should -BeTrue
+        $out = Join-Path $dir 'died.out'
+        { Unprotect-BackupFile -Path "$dest.partial" -Destination $out -Key $script:TestKey } | Should -Throw
+        Test-Path -LiteralPath $out | Should -BeFalse
+        Find-Plaintext -Path $dir | Should -BeNullOrEmpty
+    }
+
+    It 'names the archive only when the caller completes it, and it then opens with the digest the producer streamed' {
+        $dir = Join-Path $TestDrive 'completed'
+        $null = New-Item -ItemType Directory -Force -Path $dir
+        $producer = '$o = [Console]::OpenStandardOutput(); $b = [byte[]]::new(3MB + 17); [Random]::new(63504).NextBytes($b); $o.Write($b, 0, $b.Length); $o.Flush(); exit 0'
+        $dest = Join-Path $dir 'done.tar.gz.hubenc'
+        $r = Protect-CommandOutput -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $producer) -Destination $dest -Key $script:TestKey
+        $r.ExitCode | Should -Be 0
+        Test-Path -LiteralPath $dest | Should -BeFalse
+        $done = Complete-BackupStream -Encrypted $r.Encrypted -Key $script:TestKey
+        $done.Path | Should -Be $dest
+        Test-Path -LiteralPath $dest | Should -BeTrue
+        Test-Path -LiteralPath "$dest.partial" | Should -BeFalse
+        $out = Join-Path $dir 'done.out'
+        $u = Unprotect-BackupFile -Path $dest -Destination $out -Key $script:TestKey
+        $u.PlaintextBytes | Should -Be (3MB + 17)
+        $u.PlaintextSha256 | Should -Be $r.Encrypted.PlaintextSha256
+        Remove-Item -LiteralPath $out -Force
     }
 }
 

@@ -39,7 +39,9 @@ function Start-BackupScript {
         [Parameter(Mandatory)] $Sandbox,
         [Parameter(Mandatory)] [string] $Script,
         [string[]] $Extra = @(),
-        [string] $Hang = ''
+        [string] $Hang = '',
+        # More FAKE_DOCKER_* settings for the fake, e.g. FAKE_DOCKER_CORRUPT.
+        [hashtable] $Environment = @{}
     )
     $psi = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     $argv = @('-NoProfile', '-NonInteractive', '-File', $Script, '-BackupRoot', $Sandbox.Backups, '-SecretPath', $Sandbox.Secrets) + $Extra
@@ -52,6 +54,7 @@ function Start-BackupScript {
     $psi.Environment['PATH'] = $script:FakeBin + [IO.Path]::PathSeparator + $env:PATH
     $psi.Environment['FAKE_DOCKER_ROOT'] = $Sandbox.Docker
     $psi.Environment['FAKE_DOCKER_HANG'] = $Hang
+    foreach ($k in $Environment.Keys) { $psi.Environment[$k] = [string]$Environment[$k] }
     $psi.Environment['MYKRONOS_BACKUP_ENCRYPTION_KEY'] = $script:TestKey
     $p = [Diagnostics.Process]::Start($psi)
     return [pscustomobject]@{
@@ -76,9 +79,27 @@ function Wait-BackupScript {
 }
 
 function Invoke-BackupScript {
-    param([Parameter(Mandatory)] $Sandbox, [Parameter(Mandatory)] [string] $Script, [string[]] $Extra = @(), [int] $TimeoutSeconds = 240)
-    $run = Start-BackupScript -Sandbox $Sandbox -Script $Script -Extra $Extra
+    param([Parameter(Mandatory)] $Sandbox, [Parameter(Mandatory)] [string] $Script, [string[]] $Extra = @(), [int] $TimeoutSeconds = 240, [hashtable] $Environment = @{})
+    $run = Start-BackupScript -Sandbox $Sandbox -Script $Script -Extra $Extra -Environment $Environment
     try { return Wait-BackupScript -Run $run -TimeoutSeconds $TimeoutSeconds } finally { Stop-FakeDocker }
+}
+
+function Lock-BackupRoot {
+    <#
+        Hold <backup root>\.lock the way a running create holds it (TheHub
+        #63504): opened with FileShare.None for as long as the run lives.
+        Dispose the result to let go.
+    #>
+    param([Parameter(Mandatory)] $Sandbox)
+    return [IO.File]::Open((Join-Path $Sandbox.Backups '.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+}
+
+function Test-LockFree {
+    <# True when nothing holds <backup root>\.lock (or there is none). #>
+    param([Parameter(Mandatory)] $Sandbox)
+    $p = Join-Path $Sandbox.Backups '.lock'
+    if (-not (Test-Path -LiteralPath $p)) { return $true }
+    try { $h = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $h.Dispose(); return $true } catch { return $false }
 }
 
 function Wait-ForPath {
@@ -125,6 +146,12 @@ function New-FakeContainer {
     param([Parameter(Mandatory)] $Sandbox, [Parameter(Mandatory)] [string] $Id, [string] $Name = '', [string] $Volume = '')
     [pscustomobject]@{ id = $Id; name = $(if ($Name) { $Name } else { "auto_$Id" }); volume = $Volume } |
         ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Join-Path $Sandbox.Docker 'containers') "$Id.json")
+}
+
+function Get-CreatedSet {
+    <# The set directories under a sandbox's backup root, except the ones named. #>
+    param([Parameter(Mandatory)] $Sandbox, [string[]] $Except = @())
+    return @(Get-ChildItem -LiteralPath $Sandbox.Backups -Directory -Filter 'mykronos_*' | Where-Object { $Except -notcontains $_.FullName })
 }
 
 function Get-SetNameAt {
