@@ -574,7 +574,7 @@ $manifest.components = $recs
 # Written now, before the upload, so a crash mid-transfer leaves a readable
 # record -- whose offsite status says `pending`, which the verdict treats as a
 # failure rather than as "predates offsite tracking", and which the drill reads
-# as a set still in progress until it is older than the create time limit.
+# as a set still in progress only while this run holds the lock.
 $manifestPath = Join-Path $setDir 'manifest.json'
 Write-ManifestFile -Manifest $manifest -Path $manifestPath
 
