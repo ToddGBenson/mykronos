@@ -108,6 +108,11 @@ Sets newer than the one drilled get a `newest-set` check each:
 | the same, older than the create limit | fail: "never finished" | Task Scheduler stops any create run that old, so it was killed or crashed |
 | a finished manifest that records a failure | fail: "did not succeed" | |
 
+And a set OLDER than the one drilled that never finished, while it is under
+36 h old (`-MaxAgeHours`), fails `unfinished-set`: a create killed after the
+04:00 drill looked is named by the next night's drill, even if that night's
+run has finished by then.
+
 Before TheHub #63504 the first row was a fail. That is the `newest-set FAIL`
 of 2026-12-13, 12-19 and 12-20: each drill read a set its create run was
 still writing.
@@ -182,9 +187,9 @@ it is a change to the drill's restore steps, and a separate story.
 `LastTaskResult` (267014, "terminated") or its event 329, and the create
 log just stops: no `--- complete` line. The next drill is the only reader:
 a set with no complete manifest, older than the create limit, is
-`newest-set FAIL ... never finished`. That is the next night, and nothing
-reads the drill's verdict automatically either: its exit code goes to Task
-Scheduler too.
+`newest-set` or `unfinished-set FAIL ... never finished`. That is the next
+night, and nothing reads the drill's verdict automatically either: its exit
+code goes to Task Scheduler too.
 
 ## Time limits
 

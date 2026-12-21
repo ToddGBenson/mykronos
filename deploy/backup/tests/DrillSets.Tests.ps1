@@ -75,6 +75,20 @@ Describe 'the newest set, when the drill finds it unfinished' {
         $d.Checks[0].detail | Should -Match 'never finished'
     }
 
+    It 'names a killed set the next night, even when a newer run has finished since' {
+        # 03:00 create killed after the 04:00 drill saw it in progress; the
+        # next night's run finished before the next drill. The killed set is
+        # now older than the one drilled.
+        $sb = New-BackupSandbox -Name 'race-killed-then-good'
+        $null = New-GoodSet -Sandbox $sb -Created (Get-Date).AddHours(-49)
+        $null = New-FakeSet -Sandbox $sb -Created (Get-Date).AddHours(-25)
+        $null = New-GoodSet -Sandbox $sb -Created (Get-Date).AddHours(-1)
+        $d = Invoke-Drill -Sandbox $sb -Name 'unfinished-set'
+        $d.Checks.Count | Should -Be 1 -Because $d.Output
+        $d.Checks[0].status | Should -Be 'fail'
+        $d.Checks[0].detail | Should -Match 'never finished'
+    }
+
     It 'still fails when the run finished and recorded a failure' {
         $sb = New-BackupSandbox -Name 'race-failed'
         $null = New-GoodSet -Sandbox $sb

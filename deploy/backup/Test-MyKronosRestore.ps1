@@ -40,6 +40,9 @@
     older than the create task's time limit; after that it never finished
     (newest-set: fail), because Task Scheduler stops any create run that old.
     A set that finished and recorded a failure fails newest-set, as before.
+    A set older than the one drilled that never finished, and is under
+    -MaxAgeHours old, fails unfinished-set: a run killed after one drill
+    looked is named by the next, even when a newer run has since finished.
 
     ITS OWN LEFTOVERS (TheHub #63504). The scratch directory holds the
     decrypted archives while the drill runs, and the drill volumes hold them
@@ -202,6 +205,7 @@ foreach ($pair in @(@{ Var = 'ToolImage'; Container = $BackendContainer }, @{ Va
 $candidate = $null      # name of the set to drill
 $newestName = $null
 $newer = @()            # local sets newer than the candidate, each with its state
+$unfinished = @()       # older local sets that never finished, still under -MaxAgeHours
 if ($Source -eq 'Local') {
     $sets = @(Get-LocalBackupSet -Root $BackupRoot)
     if ($sets.Count) { $newestName = $sets[0].Name }
@@ -214,6 +218,16 @@ if ($Source -eq 'Local') {
     $newer = @($sets | Where-Object { -not $candidate -or $_.Created -gt $candidate.Created } | ForEach-Object {
             [pscustomobject]@{ Set = $_; State = (Get-BackupSetState -Set $_ -CreateLimit $limits.Create) }
         })
+    # A run killed after this drill's 04:00 start is still "in progress" when
+    # this drill looks, and by the next drill a newer run may have finished:
+    # then the killed set is older than the one drilled and nothing above
+    # would name it. So an unfinished set older than the candidate is named
+    # too, while it is younger than -MaxAgeHours: the next drill reports it.
+    $unfinished = @($sets | Where-Object {
+            $candidate -and $_.Created -lt $candidate.Created -and -not $_.Finished -and ((Get-Date) - $_.Created).TotalHours -le $MaxAgeHours
+        } | ForEach-Object {
+            [pscustomobject]@{ Set = $_; State = (Get-BackupSetState -Set $_ -CreateLimit $limits.Create) }
+        } | Where-Object { $_.State -eq 'abandoned' })
 } else {
     if (-not $secrets.ReadSasUrl) {
         Say 'REFUSING TO RUN - -Source Azure needs a read SAS (MYKRONOS_BACKUP_READ_SAS_URL, or Register-MyKronosBackupTasks.ps1 -SetSecrets)'
@@ -240,6 +254,7 @@ if ($DryRun) {
             default { Say "note       : the newest set $($n.Set.Name) is not successful; the drill would use the newest one that is" }
         }
     }
+    foreach ($n in $unfinished) { Say "note       : the set $($n.Set.Name) never finished (no complete manifest after the $($limits.Create.TotalHours) h create limit); the drill would fail unfinished-set" }
     foreach ($l in @(Find-DrillLeftover -HostOnly)) { Say ('leftover   : would remove {0} ({1})' -f $l.Label, $l.Detail) }
     Say "leftover   : stale mykronos-drill-* volumes and containers are checked when the drill starts"
     Say "scratch    : $scratch (decrypted plaintext; removed at the end)"
@@ -288,6 +303,10 @@ foreach ($n in $newer) {
             Add-Check -Name 'newest-set' -Status 'fail' -Detail "the newest set $($n.Set.Name) did not succeed$v; $drilling"
         }
     }
+}
+foreach ($n in $unfinished) {
+    $age = ((Get-Date) - $n.Set.Created).TotalHours
+    Add-Check -Name 'unfinished-set' -Status 'fail' -Detail ('{0} never finished: no complete manifest {1:N1} h after it started (create limit {2} h), so the run that wrote it was killed or crashed' -f $n.Set.Name, $age, $limits.Create.TotalHours)
 }
 
 $volumes = @()
