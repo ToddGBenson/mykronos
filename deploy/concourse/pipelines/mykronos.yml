@@ -49,6 +49,22 @@ groups:
   - name: pipeline
     jobs: [set-pipeline]
 
+# [TheHub #63494] `tags: [linux]` on a resource places its CHECK on the remote
+# `linux` workers, and with it the fetch of its type's image for that check
+# (the type below is custom). Every get and put of it keeps its own step's
+# tags (atc/builds/planner.go). A check also gates build start (Concourse
+# 8.3.4): a build of a job that gets an unpinned resource without `passed:`
+# starts only once that resource's check has run since the build was created.
+# A check on a remote worker that is off freezes, and those builds stay
+# pending with nothing reported. So every such check stays here (R9) until the
+# web node runs on the remote host and has held.
+# No resource here is tagged: every image check gates a build.
+# deploy/concourse/STEP-PLACEMENT.md classifies every step and check of this
+# pipeline, and scripts/step_placement.py writes it;
+# backend/tests/test_step_placement.py fails when a tag here contradicts it.
+# The resource TYPE below stays untagged: a type's tags come before a step's
+# for the fetch of its image (atc FetchImagePlan), so tagging it would send
+# that fetch, for every registry-image step and check here, to a remote worker.
 resource_types:
   - name: registry-image
     type: registry-image
