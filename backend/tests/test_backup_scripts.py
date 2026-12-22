@@ -146,6 +146,26 @@ class TestCodec:
         assert out.read_bytes() == plain
         assert result["PlaintextBytes"] == len(plain)
 
+    def test_a_streamed_archive_opens_with_python_fernet(self, tmp_path: Path) -> None:
+        # TheHub #63504: the create run encrypts each component as it streams
+        # out of its container, so no plaintext file ever exists, and writes
+        # the header (size and SHA-256) last, over a same-length placeholder.
+        # TheHub's reader must still open the result, frame for frame.
+        pytest.importorskip("cryptography")
+        plain = os.urandom(10_000) + b"tail"
+        src, dst = tmp_path / "p.bin", tmp_path / "p.hubenc"
+        src.write_bytes(plain)
+        result = call_json(
+            f"& {{ $fs = [IO.File]::OpenRead('{src}'); "
+            f"try {{ Protect-BackupStream -Stream $fs -Destination '{dst}' -Key '{KEY}' "
+            "-ChunkBytes 3000 } finally { $fs.Dispose() } }"
+        )
+        assert result["Frames"] == 4
+        assert result["PlaintextBytes"] == len(plain)
+        assert result["PlaintextSha256"] == hashlib.sha256(plain).hexdigest()
+        assert python_decrypt(dst, KEY) == plain
+        assert not (tmp_path / "p.hubenc.partial").exists()
+
     def test_empty_file_round_trips(self, tmp_path: Path) -> None:
         src, dst, out = tmp_path / "e", tmp_path / "e.hubenc", tmp_path / "e.out"
         src.write_bytes(b"")
