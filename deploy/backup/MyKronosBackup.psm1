@@ -613,6 +613,11 @@ function Get-TarStreamScript {
         and, through two fifos, to sha256sum and wc. Everything under /tmp
         holds names and counts, never data, and goes with the container
         (--rm). A missing tar exit code reads as 255, never as 0.
+
+        Review N1: without tee, sha256sum or wc the fifo readers would wait
+        for ever to open their fifos and the container would hang at `wait`
+        until the task's limit. Each is looked up first; a missing one stops
+        the script with RESULT missing-tool <name> and exit 6, before tar.
     #>
     param(
         [Parameter(Mandatory)] [string] $Src,
@@ -628,6 +633,7 @@ set --
 if [ -n '$First' ] && [ -e '$First' ]; then set -- '$First'; fi
 for f in `$(ls -A); do [ "`$f" = '$First' ] || set -- "`$@" "`$f"; done
 [ `$# -gt 0 ] || { echo 'RESULT empty-source' >&2; exit 4; }
+for t in mkfifo tee sha256sum wc; do command -v "`$t" >/dev/null 2>&1 || { echo "RESULT missing-tool `$t" >&2; exit 6; }; done
 mkfifo /tmp/sha.fifo /tmp/len.fifo || { echo 'RESULT no-fifo' >&2; exit 5; }
 sha256sum < /tmp/sha.fifo > /tmp/sha &
 wc -c < /tmp/len.fifo > /tmp/len &
