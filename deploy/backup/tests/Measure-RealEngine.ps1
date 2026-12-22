@@ -23,7 +23,8 @@
       4 tar         the real tar script (Get-TarStreamScript) in the real
                     image on a synthetic lake: GNU tar, --index-file accepted,
                     TAR_RC 0, ENTRIES n, COUNT m, STREAM equal to what
-                    arrived; the archive is completed, decrypts, and lists
+                    arrived; the archive is completed, decrypts, and
+                    Windows' own tar (System32\tar.exe, exit 0) lists
                     exactly n members, _buffer first, no *.tmp
       5 at rest     while item 4 streams, its container's log driver is
                     `none` and its LogPath empty; `docker volume ls` is the
@@ -41,10 +42,26 @@
       8 cleanup     everything it made is gone at the end: containers,
                     volumes, the work folder, and the docker CLIs it started
 
+    The docker CLIs a killed child started are kept as process objects with
+    their handles open, and only ever stopped through those handles: never by
+    a bare process id, which Windows may have given to another process by
+    the time the check stops it (review M1). It gives the same result started
+    from a plain PowerShell window or from Git Bash: the archive is listed
+    with Windows' tar by full path, never the first tar on PATH (review M2).
+
     It refuses to start (exit 2, before it makes anything) unless the caller
     holds the shared docker-test lock as -LockOwner, Windows has -MinFreeGB
     free, the backend container is running, and the work folder's drive has
-    room. Every container it starts is capped (--cpus 2 --memory 2g),
+    room. The estate's memory floor is 4 GB available inside the Docker VM;
+    that cannot be read without starting a container, so this reads Windows'
+    free memory only, prints a warning saying so, and relies on the shared
+    lock, which reads the VM before it grants a slot (review N5).
+
+    It ends with a summary of item, pass or miss and nothing else, no paths
+    and no details, for pasting into the public pull request (review N7);
+    -Summary prints only that summary on the console.
+
+    Every container it starts is capped (--cpus 2 --memory 2g),
     labelled docker-test-lock.owner=<LockOwner> and named mkmeasure-<stamp>-*,
     and one runs at a time. It never touches a live volume or container (it
     only inspects the backend), never reads the backup root, and never uses
@@ -68,10 +85,11 @@ param(
     [int] $SmallMB = 50,
     [int] $LargeMB = 700,
     [int] $LakeFiles = 400,
-    [int] $MinFreeGB = 4,
+    [double] $MinFreeGB = 4,
     [string] $WorkRoot = [IO.Path]::GetTempPath(),
     [string] $LockDir = (Join-Path $env:LOCALAPPDATA 'Temp\docker-test.lock'),
-    [string] $ResultPath = ''
+    [string] $ResultPath = '',
+    [switch] $Summary
 )
 
 $ErrorActionPreference = 'Stop'
@@ -89,7 +107,13 @@ $startedUtc = (Get-Date).ToUniversalTime()
 function Add-Result {
     param([string] $Item, [ValidateSet('pass', 'miss', 'info')] [string] $Status, [string] $Detail)
     $results.Add([pscustomobject]@{ item = $Item; status = $Status; detail = $Detail })
-    Write-Host ('{0,-4} {1,-26} {2}' -f $Status.ToUpperInvariant(), $Item, $Detail)
+    if (-not $Summary) { Write-Host ('{0,-4} {1,-26} {2}' -f $Status.ToUpperInvariant(), $Item, $Detail) }
+}
+
+function Write-Detail {
+    <# A console line that may carry a path: left out under -Summary (review N7). #>
+    param([string] $Text)
+    if (-not $Summary) { Write-Host $Text }
 }
 
 function Invoke-Docker {
@@ -124,6 +148,7 @@ function Get-RandomStreamScript {
     <# sh: write Bytes of /dev/urandom to stdout and report the container's own count and SHA-256 (as the tar script does). #>
     param([long] $Bytes, [string] $Tag)
     $sh = @'
+for t in mkfifo tee sha256sum wc; do command -v "$t" >/dev/null 2>&1 || { echo "RESULT missing-tool $t" >&2; exit 6; }; done
 mkfifo /tmp/TAG.sha.fifo /tmp/TAG.len.fifo || { echo 'RESULT no-fifo' >&2; exit 5; }
 sha256sum < /tmp/TAG.sha.fifo > /tmp/TAG.sha &
 wc -c < /tmp/TAG.len.fifo > /tmp/TAG.len &
@@ -224,9 +249,42 @@ function Wait-ContainerGone {
 }
 
 function Get-ChildDocker {
-    <# The docker CLI processes a child pwsh started. #>
-    param([int] $ParentId)
-    return @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $ParentId" -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'docker*' } | ForEach-Object { $_.ProcessId })
+    <#
+    The docker CLI processes a child pwsh started, as Process objects with
+    their handles held open (review M1). While a handle is open Windows does
+    not reuse the process id, so HasExited and Kill() on these objects act
+    on that docker CLI and never on a later process that got its id. An id
+    reused between the query and the open is dropped: what is kept must
+    still be a docker CLI that started after its parent.
+    #>
+    param([Parameter(Mandatory)] [Diagnostics.Process] $Parent)
+    try { $parentStart = $Parent.StartTime } catch { return }
+    $held = New-Object System.Collections.Generic.List[object]
+    foreach ($w in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($Parent.Id)" -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'docker*' })) {
+        $p = $null
+        try {
+            $p = [Diagnostics.Process]::GetProcessById([int]$w.ProcessId)
+            $null = $p.SafeHandle
+            if (-not $p.HasExited -and $p.ProcessName -like 'docker*' -and $p.StartTime -ge $parentStart) { $held.Add($p); $p = $null }
+        } catch { }
+        if ($p) { $p.Dispose() }
+    }
+    return $held.ToArray()
+}
+
+function Test-HeldRunning {
+    <# True while a held process has not exited (through its own handle). #>
+    param($Process)
+    if ($null -eq $Process) { return $false }
+    try { return -not $Process.HasExited } catch { return $false }
+}
+
+function Stop-HeldProcess {
+    <# Stop each held process that is still running, through its own handle, never by id (review M1). #>
+    param([object[]] $Held)
+    foreach ($p in @($Held)) {
+        if (Test-HeldRunning $p) { try { $p.Kill(); $null = $p.WaitForExit(5000) } catch { } }
+    }
 }
 
 function Test-KilledHost {
@@ -256,6 +314,10 @@ $docker = Get-Command docker -CommandType Application -ErrorAction SilentlyConti
 if (-not $docker) { Stop-Refused 'the docker CLI is not on PATH' }
 $script:DockerExe = $docker.Source
 if (-not (Test-LockOwner)) { Stop-Refused "the shared docker-test lock ($LockDir) is not held by '$LockOwner'; take it first" }
+# Review N5: the estate's floor is 4 GB available inside the Docker VM, and
+# 1.5 GB free on Windows. The VM's available memory can only be read from
+# inside it (a container's /proc/meminfo); `docker info` gives its total, not
+# what is available. So this reads Windows, and says that the VM was not read.
 $freeGB = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
 if ($freeGB -lt $MinFreeGB) { Stop-Refused ('Windows has {0:N1} GB free, under -MinFreeGB {1}' -f $freeGB, $MinFreeGB) }
 $running = Invoke-Docker -Arguments @('inspect', '--format', '{{.State.Running}}', $BackendContainer)
@@ -270,10 +332,13 @@ $refId = (Invoke-Docker -Arguments @('image', 'inspect', '--format', '{{.Id}}', 
 $caps = @('--cpus', '2', '--memory', '2g', '--label', "docker-test-lock.owner=$LockOwner", '--label', "mkmeasure=$stamp")
 $script:Key = ConvertTo-Base64Url -Bytes ([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 $volumesBefore = @((Invoke-Docker -Arguments @('volume', 'ls', '-q')).Lines | Where-Object { $_ } | Sort-Object)
-$made = @{ Volumes = New-Object System.Collections.Generic.List[string]; Dockers = New-Object System.Collections.Generic.List[int] }
+$made = @{ Volumes = New-Object System.Collections.Generic.List[string]; Dockers = New-Object System.Collections.Generic.List[object] }
+$vmTotal = (Invoke-Docker -Arguments @('info', '--format', '{{.MemTotal}}')).Text
+$vmTotalGB = if ($vmTotal -match '^\d+$') { '{0:N1} GB' -f ([double]$vmTotal / 1GB) } else { 'unknown' }
 
-Write-Host "mkmeasure ${stamp}: $prefix-*, work folder $work, lock owner $LockOwner"
-Write-Host ('windows free {0:N1} GB at start' -f $freeGB)
+Write-Detail "mkmeasure ${stamp}: $prefix-*, work folder $work, lock owner $LockOwner"
+Write-Host ('windows free {0:N1} GB at start (floor -MinFreeGB {1}); Docker VM total {2}' -f $freeGB, $MinFreeGB, $vmTotalGB)
+Write-Host 'WARNING: the Docker VM''s available memory was not read (that takes a container). The estate''s 4 GB floor in the VM is the shared lock''s check, made when it granted the slot; do not run this on a slot that was granted without a memory reading.'
 
 try {
     $null = New-Item -ItemType Directory -Force -Path $work
@@ -345,17 +410,25 @@ try {
                 $done = Complete-BackupStream -Encrypted $enc -Key $script:Key
                 $tgz = Join-Path $work 'tar\lake.tar.gz'
                 $u = Unprotect-BackupFile -Path $done.Path -Destination $tgz -Key $script:Key
-                $hostTar = Get-Command tar -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-                if (-not $hostTar) { Add-Result '4 tar: lists' 'miss' 'no tar on this host to list the archive' }
+                # Review M2: Windows' own tar by full path, never the first tar
+                # on PATH. Started from Git Bash that is GNU tar, which reads
+                # the C: of a Windows path as a remote host and lists nothing.
+                $hostTar = Join-Path $env:SystemRoot 'System32\tar.exe'
+                if (-not (Test-Path -LiteralPath $hostTar -PathType Leaf)) { Add-Result '4 tar: lists' 'miss' 'no System32\tar.exe on this host to list the archive' }
                 else {
-                    $members = @(& $hostTar.Source -tzf $tgz 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ })
+                    $global:LASTEXITCODE = 0
+                    $listed = @(& $hostTar -tzf $tgz 2>&1)
+                    $listRc = $LASTEXITCODE
+                    $listErr = @($listed | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+                    $members = @($listed | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" } | Where-Object { $_ })
                     $firstOk = $members.Count -and $members[0] -like '_buffer*'
                     $tmp = @($members | Where-Object { $_ -like '*.tmp' })
-                    if ($u.PlaintextSha256 -ne $enc.PlaintextSha256) { Add-Result '4 tar: lists' 'miss' 'the completed archive decrypts to another SHA-256' }
+                    if ($listRc -ne 0 -or $listErr.Count) { Add-Result '4 tar: lists' 'miss' "System32\tar.exe -tzf exited $listRc$(if ($listErr.Count) { ': ' + (($listErr | Select-Object -First 2) -join ' | ') })" }
+                    elseif ($u.PlaintextSha256 -ne $enc.PlaintextSha256) { Add-Result '4 tar: lists' 'miss' 'the completed archive decrypts to another SHA-256' }
                     elseif ($members.Count -ne $entries) { Add-Result '4 tar: lists' 'miss' "tar -tzf lists $($members.Count) members, the container's ENTRIES says $entries" }
                     elseif (-not $firstOk) { Add-Result '4 tar: lists' 'miss' "the first member is $($members[0]), not _buffer" }
                     elseif ($tmp.Count) { Add-Result '4 tar: lists' 'miss' "*.tmp archived: $($tmp -join ', ')" }
-                    else { Add-Result '4 tar: lists' 'pass' "completed, decrypts to the streamed SHA-256, and tar -tzf lists exactly $entries members, $($members[0]) first, no *.tmp" }
+                    else { Add-Result '4 tar: lists' 'pass' "completed, decrypts to the streamed SHA-256, and System32\tar.exe -tzf (exit 0) lists exactly $entries members, $($members[0]) first, no *.tmp" }
                 }
                 Remove-HostFile $tgz, $done.Path
             } catch { Add-Result '4 tar: lists' 'miss' "$($_.Exception.Message)" }
@@ -406,20 +479,20 @@ echo "TAR_RC $?"
         $sw = [Diagnostics.Stopwatch]::StartNew()
         while ((Get-ContainerState -Name $name) -notlike 'true|*' -and $sw.Elapsed.TotalSeconds -lt 90 -and -not $child.Process.HasExited) { Start-Sleep -Milliseconds 500 }
         Start-Sleep -Seconds 12
-        $clis = Get-ChildDocker -ParentId $child.Process.Id
-        foreach ($c in $clis) { $made.Dockers.Add($c) }
         if ($child.Process.HasExited) { Add-Result $item 'miss' "the stream ended before the kill: $($child.Err.GetAwaiter().GetResult())"; continue }
+        $clis = @(Get-ChildDocker -Parent $child.Process)
+        foreach ($c in $clis) { $made.Dockers.Add($c) }
         if ($mode -eq 'alone') { $child.Process.Kill() } else { $child.Process.Kill($true) }
         $null = $child.Process.WaitForExit(30000)
         Start-Sleep -Seconds 3
         $after = Get-ContainerState -Name $name
-        $cliAlive = @($clis | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+        $cliAlive = @($clis | Where-Object { Test-HeldRunning $_ })
         Add-Result "$item engine" 'info' ("3 s after TerminateProcess of the pwsh{0}: the container is {1}; the docker CLI it started is {2}" -f $(if ($mode -eq 'tree') { ' and its tree' } else { ' alone' }), $(if ($after -like 'true|*') { 'still running' } elseif ($after) { "stopped ($after)" } else { 'gone' }), $(if ($cliAlive.Count) { 'still alive' } else { 'gone' }))
         Test-KilledHost -Child $child -Item $item
         $gone = Wait-ContainerGone -Name $name -TimeoutSeconds 120
         if ($gone -lt 0) { Add-Result "$item --rm" 'miss' "$name is still there 120 s after the kill; removed by this check"; $null = Invoke-Docker -Arguments @('rm', '-f', '-v', $name) }
         else { Add-Result "$item --rm" 'pass' ('{0} was removed by --rm, {1:N0} s after the check began waiting (its producer runs about 60 s)' -f $name, $gone) }
-        foreach ($c in $cliAlive) { Stop-Process -Id $c -Force -ErrorAction SilentlyContinue }
+        Stop-HeldProcess $cliAlive
     }
 
     # -- 3 and 6: docker exec, into a throwaway container ------------------
@@ -470,9 +543,9 @@ finally:
                 Start-Sleep -Milliseconds 500
             }
             Start-Sleep -Seconds 3
-            $clis = Get-ChildDocker -ParentId $child.Process.Id
-            foreach ($c in $clis) { $made.Dockers.Add($c) }
             if ($child.Process.HasExited) { Add-Result $item 'miss' "the snapshot stand-in ended before the kill: $($child.Err.GetAwaiter().GetResult())"; continue }
+            $clis = @(Get-ChildDocker -Parent $child.Process)
+            foreach ($c in $clis) { $made.Dockers.Add($c) }
             $named = (Invoke-Docker -Arguments @('exec', $execName, 'test', '-e', $snap)).ExitCode -eq 0
             if ($mode -eq 'alone') { $child.Process.Kill() } else { $child.Process.Kill($true) }
             $null = $child.Process.WaitForExit(30000)
@@ -504,12 +577,17 @@ print(n)
                 if ((Invoke-Docker -Arguments @('exec', $execName, 'test', '-e', $snap)).ExitCode -ne 0) { $stillNamed = $false; break }
                 Start-Sleep -Seconds 2
             }
+            $unlinkedAfter = $sw.Elapsed.TotalSeconds
+            # Review N6: right after the unlink the stand-in is still writing
+            # its 32 MB, so a probe then says "still running" whether or not
+            # the engine discards the output. Give it 10 s to finish or block.
+            Start-Sleep -Seconds 10
             $aliveEnd = (Invoke-Docker -Arguments @('exec', '-i', $execName, 'python', '-') -InputText $probe).Text
             if (-not $named) { Add-Result "$item unlink" 'miss' 'the kill did not land while the file was named, so this proves nothing about the unlink' }
-            elseif ($stillNamed) { Add-Result "$item unlink" 'miss' "$snap is still there 75 s after the kill: the engine stopped the process before its unlink, so a kill leaves the snapshot by name until the next run's sweep (process alive: $aliveEnd)" }
-            else { Add-Result "$item unlink" 'pass' ('the process in the container unlinked {0} by itself, {1:N0} s after the check began waiting; at the end it is {2}' -f $snap, $sw.Elapsed.TotalSeconds, $(if ($aliveEnd -eq '0') { 'gone' } else { "still running ($aliveEnd), with no reader for its stdout" })) }
+            elseif ($stillNamed) { Add-Result "$item unlink" 'miss' "$snap is still there 75 s after the kill: the engine stopped the process before its unlink, so a kill leaves the snapshot by name until the next run's sweep (process alive 10 s later: $aliveEnd)" }
+            else { Add-Result "$item unlink" 'pass' ('the process in the container unlinked {0} by itself, {1:N0} s after the check began waiting; 10 s after that it is {2}' -f $snap, $unlinkedAfter, $(if ($aliveEnd -eq '0') { 'gone' } else { "still running ($aliveEnd), with no reader for its stdout" })) }
             $null = Invoke-Docker -Arguments @('exec', '-u', '0', $execName, 'rm', '-f', $snap)
-            foreach ($c in @($clis | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })) { Stop-Process -Id $c -Force -ErrorAction SilentlyContinue }
+            Stop-HeldProcess $clis
         }
     }
     $null = Invoke-Docker -Arguments @('rm', '-f', '-v', $execName)
@@ -517,8 +595,8 @@ print(n)
     Add-Result 'the check itself' 'miss' "it stopped: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
 } finally {
     # -- 8 cleanup ---------------------------------------------------------
-    foreach ($c in @($made.Dockers | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })) { Stop-Process -Id $c -Force -ErrorAction SilentlyContinue }
-    $left = @((Invoke-Docker -Arguments @('ps', '-a', '-q', '--filter', "label=mkmeasure=$stamp")).Lines | Where-Object { $_ })
+    Stop-HeldProcess $made.Dockers.ToArray()
+    $left =@((Invoke-Docker -Arguments @('ps', '-a', '-q', '--filter', "label=mkmeasure=$stamp")).Lines | Where-Object { $_ })
     if ($left.Count) { $null = Invoke-Docker -Arguments (@('rm', '-f', '-v') + $left) }
     foreach ($v in $made.Volumes) { $null = Invoke-Docker -Arguments @('volume', 'rm', '-f', $v) }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
@@ -526,7 +604,8 @@ print(n)
 
 $leftC = @((Invoke-Docker -Arguments @('ps', '-a', '--filter', "label=mkmeasure=$stamp", '--format', '{{.Names}}')).Lines | Where-Object { $_ })
 $leftV = @((Invoke-Docker -Arguments @('volume', 'ls', '-q', '--filter', "label=mkmeasure=$stamp")).Lines | Where-Object { $_ })
-$leftD = @($made.Dockers | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+$leftD = @($made.Dockers | Where-Object { Test-HeldRunning $_ } | ForEach-Object { $_.Id })
+foreach ($p in $made.Dockers) { $p.Dispose() }
 if ($leftC.Count -or $leftV.Count -or $leftD.Count -or (Test-Path -LiteralPath $work)) {
     Add-Result '8 cleanup' 'miss' "left: containers [$($leftC -join ', ')], volumes [$($leftV -join ', ')], docker CLIs [$($leftD -join ', ')], work folder $(Test-Path -LiteralPath $work)"
 } else {
@@ -546,6 +625,14 @@ $report = [ordered]@{
     results = $results.ToArray()
 }
 $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $ResultPath -Encoding utf8
-Write-Host "result file: $ResultPath"
-Write-Host "--- $($results.Count) result(s), $($misses.Count) miss(es): exit $(if ($misses.Count) { 1 } else { 0 }) ---"
+Write-Detail "result file: $ResultPath"
+Write-Detail "--- $($results.Count) result(s), $($misses.Count) miss(es): exit $(if ($misses.Count) { 1 } else { 0 }) ---"
+
+# Review N7: the item list only, for the public pull request. Item names are
+# fixed text and sizes; no detail, path, image name or id is printed here.
+Write-Host ''
+Write-Host '--- summary for the pull request (item list only) ---'
+Write-Host ('Measure-RealEngine at {0}' -f $(if ($head -match '^[0-9a-f]{40}$') { $head } else { 'an unknown head' }))
+foreach ($r in $results) { Write-Host ('- {0}: {1}' -f $r.item, $r.status) }
+Write-Host ('{0} item(s): {1} pass, {2} miss, {3} info; exit {4}' -f $results.Count, @($results | Where-Object { $_.status -eq 'pass' }).Count, $misses.Count, @($results | Where-Object { $_.status -eq 'info' }).Count, $(if ($misses.Count) { 1 } else { 0 }))
 exit $(if ($misses.Count) { 1 } else { 0 })
