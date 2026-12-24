@@ -1921,6 +1921,21 @@ anchors:
                     fh.write(claim + "\n")
             PICK
 
+            # [TheHub #63296] The list pr-gates' judging steps run `across`:
+            # one entry when this run took a head, none when it took none, so
+            # a tick with nothing to judge starts no container after this one.
+            # In .git, which `export-pr` never copies; a .git holding only this
+            # file is no checkout (every reader asks for .git/HEAD). Not in the
+            # not-judged mode, which has no `pr` and hands nothing on.
+            if [ -z "${NOT_JUDGED:-}" ]; then
+              mkdir -p pr/.git
+              if [ -s /tmp/pick ]; then
+                echo '["judge"]' > pr/.git/judge.json
+              else
+                echo '[]' > pr/.git/judge.json
+              fi
+            fi
+
             # [TheHub #63033] Never in the not-judged mode, whatever /tmp/pick holds.
             if [ -z "${NOT_JUDGED:-}" ] && [ -s /tmp/pick ]; then
               read -r NUM SHA < /tmp/pick
@@ -3780,60 +3795,6 @@ jobs:
     # one build per worker needs per-worker tags (TheHub #62434/#62442); this
     # pipeline cannot pin a build of one job to a worker.
     max_in_flight: 2
-    # [TheHub #62655, AC6] Every Hub report here is in a `try:`, as
-    # post-merge's are (#61938, #62349). Build 3193 on #863: `gates` passed
-    # and the check was posted success, then report-to-hub timed out twice,
-    # failed the BUILD and turned the check red; `pick` then skipped the head
-    # as already judged, so a passing PR stayed red. The Hub report is
-    # telemetry; the check, posted from the plan and first in the failure
-    # hooks, is the verdict. A report that does not land is still red in its
-    # own step's log. `test_ci_tools_image.py`.
-    on_success:
-      do:
-        - try:
-            <<: *hub_report
-            input_mapping: { source: pr }
-            params: { <<: *hub_params, STAGE: pr_gates, STATUS: success, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
-    # The check run FIRST in each failure hook, then the Hub report. The check
-    # is what gates the merge; the Hub report is telemetry. `report-to-hub`
-    # runs untagged, on the busiest worker, and when it timed out (or found
-    # no worker) the `do:` stopped before the check was posted, leaving it
-    # `in_progress` (builds 1333-1341, 2026-11-15). This job is not upstream
-    # of `oracle-gate`, so the "check last" order the gate's lanes keep (see
-    # `check_params`) does not apply here: nothing else in these hooks can be
-    # stopped by a refused check except the Hub report, and `try:` keeps even
-    # that from happening: a refused or unreachable post is still red in this
-    # step's log, and the Hub still hears `failed` / `errored`.
-    on_failure:
-      do:
-        - try:
-            <<: *check_run
-            input_mapping: { source: pr }
-            params: { <<: *check_params, JOB: pr-gates, PHASE: end, CONCLUSION: failure }
-        - try:
-            <<: *hub_report
-            input_mapping: { source: pr }
-            params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: failed, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
-    # A Concourse ERROR (a lost worker, a failed image check, no worker
-    # satisfying a step) is never a verdict on the pull request's code, so
-    # the check says `cancelled` ("could not run, nothing was judged"), not
-    # `failure`. `pick` asks a cancelled head again once and then parks it,
-    # so a recurring outage cannot hold the serial groups every tick.
-    #
-    # `cancelled` is passed directly, so the anchor's "fall back to failure on
-    # a 422" path (which runs only for a rewritten `failure`) does not apply:
-    # a MyKronos that refused `cancelled` would leave the check in progress.
-    # Every MyKronos since #61007 accepts it.
-    on_error:
-      do:
-        - try:
-            <<: *check_run
-            input_mapping: { source: pr }
-            params: { <<: *check_params, JOB: pr-gates, PHASE: end, CONCLUSION: cancelled }
-        - try:
-            <<: *hub_report
-            input_mapping: { source: pr }
-            params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: errored, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
     # [TheHub #62730] An aborted build (a deploy's CI pause aborts this job's
     # builds) gives its claim back first, so its head waits for the next tick
     # rather than the claim's lease. The check stays in progress, as before,
@@ -3849,717 +3810,803 @@ jobs:
             input_mapping: { source: pr }
             params: { <<: *hub_params, STAGE: pr_gates, STATUS: aborted, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
     plan:
-      - get: pr-tick
-        trigger: true
-        attempts: *retry_fetch
-      # The definition set-pipeline applies, for the live shape tests. Not
-      # named `pipelines`: hub_report reads an input of that name as "this job
-      # applied a pipeline" and files a self-contained run for it.
-      - get: live-pipeline
-        resource: pipelines
-        attempts: *retry_fetch
-      - get: python313
-        attempts: *retry_fetch
-      # [TheHub #62988] develop's newest built commit, for its image only:
-      # the API inventory check runs the merged tree in it. Never a trigger,
-      # never judged (test_release_gates' guard allows exactly this get).
-      - get: built
-        resource: source
-        passed: [build]
-        attempts: *retry_fetch
-      - get: image-fetcher
-        attempts: *retry_fetch
-      - <<: *preflight
-        tags: [thehub]
-      # Before `pick`, so a tick with no remote worker fails in 5m and posts
-      # no `start` on any pull request (see `linux_probe`).
+      # [TheHub #63296] Two parts, each with its own failure hooks: choosing
+      # (the gets, the probe, pick) and judging (everything after pick). The
+      # judging part runs `across` the list pick leaves, so a tick with
+      # nothing to judge (most of them) ends at pick: no export, no gates, no
+      # check, no container after pick. Before this every step still started
+      # a container to say "no head", ~1 min a tick when streaming was fast
+      # and ~6.5 min when it was slow (builds 5500 and 5876).
       #
-      # [TheHub #63033] And says so on the pull requests. With no linux worker
-      # nothing chose a head, so the job's on_error (or, on the 5m timeout,
-      # on_failure) found no checkout and posted nothing: every open head sat
-      # on a required check that never came. Now each hook runs pick in its
-      # not-judged mode after `linux_absent`: the open heads are listed as the
-      # plan's pick lists them (by number: no commit times are fetched), and
-      # each that shows no result gets FAILURE, "not judged: no Linux
-      # worker", naming this build by the `pr-tick` tick that triggered
-      # it (Concourse gives a task no build number). FAILURE, not neutral or
-      # skipped: GitHub counts those as passing a required check. It selects
-      # and reports only: no head or commit object is fetched, and it has no
-      # output a later step could read. The hooks do not change how
-      # the build ends: ERRORED when the probe found no worker, FAILED when
-      # its wrapper timed out (Concourse's own outcome, not a verdict).
+      # Why the hooks are here and not on the job: each `across` value runs
+      # in its own artifact scope, so what a judging step makes (`infra`,
+      # `hub_log`, `ran`) is invisible outside it. A job-level on_failure
+      # would no longer see infra/reason, and an outage on a judged head
+      # (a lost worker, an image this host could not fetch) would post
+      # FAILURE instead of cancelled. The hooks on the inner `do:` run inside
+      # that scope and see them, as the job's did. A hook beside `across:`
+      # would not: Concourse wraps a step's hooks around its `across`.
+      # on_abort stays on the job: it reads only `pr`, pick's output, which
+      # every scope sees.
       - do:
-          - <<: *linux_probe
-            image: python313
-        timeout: 5m
-        on_failure:
-          do:
-            - <<: *linux_absent
-              input_mapping: { ran: probed }
-              params: { LINUX_STEP: the linux-worker probe }
-            - &pr_gates_not_judged
-              <<: *pr_gates_pick
-              params: { <<: *pr_gates_pick_params, NOT_JUDGED: "1" }
-              config:
-                <<: *pr_gates_pick_config
-                # The tick, to name the build. No `pr`: nothing it makes
-                # reaches a later step.
-                inputs: [{ name: pr-tick, optional: true }]
-                outputs: []
-        on_error:
-          do:
-            - <<: *linux_absent
-              input_mapping: { ran: probed }
-              params: { LINUX_STEP: the linux-worker probe }
-            - *pr_gates_not_judged
-      # The head to judge, its `start`, and the gates' inputs, made on this
-      # host (`pr_gates_pick`, among the anchors). It runs no pull-request code.
-      - <<: *pr_gates_pick
-      # [review of mykronos #1177] The pull request without its history: the
-      # head's tree and the gate inputs `pick` wrote, made on this host.
-      - &export_pr_step
-        <<: *export_pr
-        image: python313
-      # [operator decision 2026-11-16] On the remote `linux` workers, in a
-      # timed wrapper (see `linux_absent`). The anchor is the wrapper, so
-      # `gate-smoke` runs the same step, timeout and hooks included. `gates`
-      # is compute only already: no params, no cache, no host address (its
-      # inputs are data `pick` made on this host, `pr-tree` above).
-      - &pr_gates_task
-        do:
-          # [TheHub #62807] node for the node suites at the end of `gates`.
-          # TheHub's frontend behaviour is pinned by node suites
-          # (backend/tests/unit/*.test.mjs and inline scripts) that pytest
-          # wrappers run through `node`. `unit` has had node since #358, but
-          # only after the merge: a pull request's verdict ran none of them,
-          # so a green `Concourse / thehub` on TheHub #890 sat over a red
-          # Studio suite. The node binary is Node.js's own release tarball
-          # (MIT), pinned by version and by the sha256 in the release's
-          # SHASUMS256.txt (GPG-signed by a Node.js releaser), and checked with
-          # sha256sum -c before anything is unpacked. 24.x is the maintained
-          # LTS line; v24.22.3 is its 2026-11-10 security release. Only
-          # bin/node leaves this task (~120 MB; Concourse compresses it if it
-          # streams to the other worker).
+          - get: pr-tick
+            trigger: true
+            attempts: *retry_fetch
+          # The definition set-pipeline applies, for the live shape tests. Not
+          # named `pipelines`: hub_report reads an input of that name as "this job
+          # applied a pipeline" and files a self-contained run for it.
+          - get: live-pipeline
+            resource: pipelines
+            attempts: *retry_fetch
+          - get: python313
+            attempts: *retry_fetch
+          # [TheHub #62988] develop's newest built commit, for its image only:
+          # the API inventory check runs the merged tree in it. Never a trigger,
+          # never judged (test_release_gates' guard allows exactly this get).
+          - get: built
+            resource: source
+            passed: [build]
+            attempts: *retry_fetch
+          - get: image-fetcher
+            attempts: *retry_fetch
+          - <<: *preflight
+            tags: [thehub]
+          # Before `pick`, so a tick with no remote worker fails in 5m and posts
+          # no `start` on any pull request (see `linux_probe`).
           #
-          # Its own task, ahead of `gates`, so a download that fails (nodejs.org
-          # down, a worker offline) stops the `do:` before `gates` writes
-          # ran/rc: `linux_absent` then names it infrastructure, the check
-          # says cancelled and `pick` asks again, never a red verdict on the
-          # pull request. No params and no credential, and it runs none of
-          # the branch's code: it reads only whether `pr` holds a head (a tick
-          # with nothing to judge downloads nothing). Its cache holds only the
-          # tarball, which is checked against the pin on every run, so a
-          # tampered or truncated cache is a refetch, never a run.
-          - task: fetch-node
-            tags: [linux]
-            container_limits: {cpu: 512}
-            image: python313
-            input_mapping: { pr: pr-tree }
-            config:
-              platform: linux
-              inputs: [{ name: pr }]
-              outputs: [{ name: node }]
-              caches: [{ path: node-dist }]
-              run:
-                path: bash
-                args:
-                  - -ec
-                  - |
-                    set -euo pipefail
-                    if [ ! -f pr/.git/HEAD ]; then
-                      echo "No pull request head on this run; no node to fetch."
-                      exit 0
-                    fi
-                    NODE_VERSION=24.22.3
-                    case "$(dpkg --print-architecture)" in
-                      amd64) NODE_ARCH=x64;   NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb ;;
-                      arm64) NODE_ARCH=arm64; NODE_SHA256=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c ;;
-                      *) echo "::error::no pinned node ${NODE_VERSION} for $(dpkg --print-architecture)"; exit 1 ;;
-                    esac
-                    NODE_NAME="node-v${NODE_VERSION}-linux-${NODE_ARCH}"
-                    mkdir -p node-dist
-                    NODE_TXZ="$PWD/node-dist/${NODE_NAME}.tar.xz"
-                    if ! echo "${NODE_SHA256}  ${NODE_TXZ}" | sha256sum -c --status - 2>/dev/null; then
-                      rm -f "$NODE_TXZ"
-                      python3 -c 'import sys, time, urllib.request
-                    for attempt in (1, 2, 3):
-                        try:
-                            with urllib.request.urlopen(sys.argv[1], timeout=120) as r, open(sys.argv[2], "wb") as f:
-                                while chunk := r.read(1 << 20):
-                                    f.write(chunk)
-                            sys.exit(0)
-                        except OSError as e:
-                            print("node download attempt %d failed: %s" % (attempt, e), file=sys.stderr)
-                            time.sleep(10 * attempt)
-                    sys.exit(1)' "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_NAME}.tar.xz" "$NODE_TXZ"
-                    fi
-                    echo "${NODE_SHA256}  ${NODE_TXZ}" | sha256sum -c -
-                    mkdir -p node/bin
-                    python3 -c 'import shutil, sys, tarfile
-                    with tarfile.open(sys.argv[1], "r:xz") as t:
-                        m = t.getmember(sys.argv[2] + "/bin/node")
-                        if not m.isfile():
-                            sys.exit("bin/node in the tarball is not a regular file")
-                        with t.extractfile(m) as src, open(sys.argv[3], "wb") as dst:
-                            shutil.copyfileobj(src, dst)' "$NODE_TXZ" "$NODE_NAME" node/bin/node
-                    chmod 755 node/bin/node
-                    NODE_GOT="$(node/bin/node --version)"
-                    if [ "$NODE_GOT" != "v${NODE_VERSION}" ]; then
-                      echo "::error::node reports ${NODE_GOT:-nothing}, not v${NODE_VERSION}"
-                      exit 1
-                    fi
-                    echo "node ${NODE_GOT}, checked against its pinned sha256, for the gates"
-          - task: gates
-            tags: [linux]
-            container_limits: {cpu: 512}
-            image: python313
-            input_mapping: { pr: pr-tree }
-            # pip-audit resolves the whole requirements set into a scratch venv:
-            # deploy.sh measured ~100s cold and ~30s warm in the same image. The
-            # shape tests are seconds. 20m is a ceiling for a cold cache on a busy
-            # worker, not a budget.
-            #
-            # [TheHub #61113] No cache and no params. A /pipcache that outlived
-            # the run was writable by the branch's code, so one pull request could
-            # plant a download that a later run installed. Every run is cold now
-            # (the tools are hash-pinned; ~35s in this image), and pip-audit, the
-            # one step that executes branch-supplied code (sdist builds while it
-            # resolves the requirements), runs as uid 65534 against a judge tree
-            # only root can write. The 20m cap is on the wrapper below.
-            config:
-              platform: linux
-              # [TheHub #62807] `node`: fetch-node's checked binary, or nothing
-              # on a tick with no head.
-              inputs: [{ name: pr }, { name: live-pipeline }, { name: node }]
-              # `ran`: rc and the commit judged, from the EXIT trap, for
-              # `linux_absent` and `linux-verdict`.
-              outputs: [{ name: hub_log }, { name: ran }]
-              run:
-                path: bash
-                args:
-                  - -ec
-                  - |
-                    set -euo pipefail
-                    # [#336] This task's output and exit status, for the failure hook.
-                    exec > >(tee hub_log/output.log) 2>&1
-                    TEE_PID=$!
-                    # [TheHub #61116] An absolute path: the trap runs wherever the script
-                    # ends, and a task that cds into source/ made a relative write fail.
-                    HUB_LOG_DIR="$PWD/hub_log"
-                    RAN_DIR="$PWD/ran"
-                    mkdir -p "$RAN_DIR"
-                    : > "$RAN_DIR/commit"
-                    if [ -f pr/.git/HEAD ]; then head -c 64 pr/.git/HEAD > "$RAN_DIR/commit"; fi
-                    # [TheHub #62588] A signal is not an exit, as in `unit`
-                    # (review of mykronos #1213). The wrapper's timeout
-                    # SIGTERMs this task and Concourse keeps its outputs; the
-                    # EXIT trap alone wrote ran/rc 0 (build 2968), and
-                    # linux_absent let the timeout stand as a red verdict.
-                    # With no ran/rc it reads as infrastructure: the check
-                    # says cancelled, and `pick` asks once more.
-                    # [TheHub #62719, #62735] PIPE too: this shell's stderr is the
-                    # tee above. A group signal ends the tee, the shell's
-                    # "Terminated" line meets the dead pipe, and bash 5.3 runs the
-                    # EXIT trap on that SIGPIPE ($? 143) before the TERM trap.
-                    # Trapped, not ignored: `trap '' PIPE` is inherited by children.
-                    trap 'trap - EXIT; exit 143' TERM INT HUP PIPE
-                    trap 'rc=$?; echo "$rc" > "$HUB_LOG_DIR/exit_code"; echo "$rc" > "$RAN_DIR/rc"; exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true; exit "$rc"' EXIT
-
-                    if [ ! -f pr/.git/HEAD ]; then
-                      echo "No pull request head needs judging on this run."
-                      exit 0
-                    fi
-                    echo "Pull request #$(cat pr/.git/pr-number) at $(cat pr/.git/HEAD)"
-
-                    # [TheHub #61159] deploy.sh's process gates, DEV-B (#4944) and
-                    # DEV-D (#4946), on the pull request's range. #531 merged green
-                    # with two new backend/services modules tested in one combined
-                    # file, and the first place DEV-D saw it was prod deploy 6710.
+          # [TheHub #63033] And says so on the pull requests. With no linux worker
+          # nothing chose a head, so the job's on_error (or, on the 5m timeout,
+          # on_failure) found no checkout and posted nothing: every open head sat
+          # on a required check that never came. Now each hook runs pick in its
+          # not-judged mode after `linux_absent`: the open heads are listed as the
+          # plan's pick lists them (by number: no commit times are fetched), and
+          # each that shows no result gets FAILURE, "not judged: no Linux
+          # worker", naming this build by the `pr-tick` tick that triggered
+          # it (Concourse gives a task no build number). FAILURE, not neutral or
+          # skipped: GitHub counts those as passing a required check. It selects
+          # and reports only: no head or commit object is fetched, and it has no
+          # output a later step could read. The hooks do not change how
+          # the build ends: ERRORED when the probe found no worker, FAILED when
+          # its wrapper timed out (Concourse's own outcome, not a verdict).
+          - do:
+              - <<: *linux_probe
+                image: python313
+            timeout: 5m
+            on_failure:
+              do:
+                - <<: *linux_absent
+                  input_mapping: { ran: probed }
+                  params: { LINUX_STEP: the linux-worker probe }
+                - &pr_gates_not_judged
+                  <<: *pr_gates_pick
+                  params: { <<: *pr_gates_pick_params, NOT_JUDGED: "1" }
+                  config:
+                    <<: *pr_gates_pick_config
+                    # The tick, to name the build. No `pr`: nothing it makes
+                    # reaches a later step.
+                    inputs: [{ name: pr-tick, optional: true }]
+                    outputs: []
+            on_error:
+              do:
+                - <<: *linux_absent
+                  input_mapping: { ran: probed }
+                  params: { LINUX_STEP: the linux-worker probe }
+                - *pr_gates_not_judged
+          # The head to judge, its `start`, and the gates' inputs, made on this
+          # host (`pr_gates_pick`, among the anchors). It runs no pull-request code.
+          - <<: *pr_gates_pick
+          # [TheHub #63296] What pick took: one entry when it handed a head to
+          # the gates, none when it took none (`pr_gates_pick` writes it). Read
+          # by the ATC from pick's output, so it starts no container.
+          - load_var: judge
+            file: pr/.git/judge.json
+            format: json
+        # The check run FIRST in each failure hook, then the Hub report. The check
+        # is what gates the merge; the Hub report is telemetry. `report-to-hub`
+        # runs untagged, on the busiest worker, and when it timed out (or found
+        # no worker) the `do:` stopped before the check was posted, leaving it
+        # `in_progress` (builds 1333-1341, 2026-11-15). This job is not upstream
+        # of `oracle-gate`, so the "check last" order the gate's lanes keep (see
+        # `check_params`) does not apply here: nothing else in these hooks can be
+        # stopped by a refused check except the Hub report, and `try:` keeps even
+        # that from happening: a refused or unreachable post is still red in this
+        # step's log, and the Hub still hears `failed` / `errored`.
+        on_failure: &pr_gates_on_failure
+          do:
+            - try:
+                <<: *check_run
+                input_mapping: { source: pr }
+                params: { <<: *check_params, JOB: pr-gates, PHASE: end, CONCLUSION: failure }
+            - try:
+                <<: *hub_report
+                input_mapping: { source: pr }
+                params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: failed, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
+        # A Concourse ERROR (a lost worker, a failed image check, no worker
+        # satisfying a step) is never a verdict on the pull request's code, so
+        # the check says `cancelled` ("could not run, nothing was judged"), not
+        # `failure`. `pick` asks a cancelled head again once and then parks it,
+        # so a recurring outage cannot hold the serial groups every tick.
+        #
+        # `cancelled` is passed directly, so the anchor's "fall back to failure on
+        # a 422" path (which runs only for a rewritten `failure`) does not apply:
+        # a MyKronos that refused `cancelled` would leave the check in progress.
+        # Every MyKronos since #61007 accepts it.
+        on_error: &pr_gates_on_error
+          do:
+            - try:
+                <<: *check_run
+                input_mapping: { source: pr }
+                params: { <<: *check_params, JOB: pr-gates, PHASE: end, CONCLUSION: cancelled }
+            - try:
+                <<: *hub_report
+                input_mapping: { source: pr }
+                params: { <<: *hub_params, JOB: pr-gates, STAGE: pr_gates, STATUS: errored, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
+      - across:
+          - var: head
+            values: ((.:judge))
+        do:
+          - do:
+              # [review of mykronos #1177] The pull request without its history: the
+              # head's tree and the gate inputs `pick` wrote, made on this host.
+              - &export_pr_step
+                <<: *export_pr
+                image: python313
+              # [operator decision 2026-11-16] On the remote `linux` workers, in a
+              # timed wrapper (see `linux_absent`). The anchor is the wrapper, so
+              # `gate-smoke` runs the same step, timeout and hooks included. `gates`
+              # is compute only already: no params, no cache, no host address (its
+              # inputs are data `pick` made on this host, `pr-tree` above).
+              - &pr_gates_task
+                do:
+                  # [TheHub #62807] node for the node suites at the end of `gates`.
+                  # TheHub's frontend behaviour is pinned by node suites
+                  # (backend/tests/unit/*.test.mjs and inline scripts) that pytest
+                  # wrappers run through `node`. `unit` has had node since #358, but
+                  # only after the merge: a pull request's verdict ran none of them,
+                  # so a green `Concourse / thehub` on TheHub #890 sat over a red
+                  # Studio suite. The node binary is Node.js's own release tarball
+                  # (MIT), pinned by version and by the sha256 in the release's
+                  # SHASUMS256.txt (GPG-signed by a Node.js releaser), and checked with
+                  # sha256sum -c before anything is unpacked. 24.x is the maintained
+                  # LTS line; v24.22.3 is its 2026-11-10 security release. Only
+                  # bin/node leaves this task (~120 MB; Concourse compresses it if it
+                  # streams to the other worker).
+                  #
+                  # Its own task, ahead of `gates`, so a download that fails (nodejs.org
+                  # down, a worker offline) stops the `do:` before `gates` writes
+                  # ran/rc: `linux_absent` then names it infrastructure, the check
+                  # says cancelled and `pick` asks again, never a red verdict on the
+                  # pull request. No params and no credential, and it runs none of
+                  # the branch's code: it reads only whether `pr` holds a head (a tick
+                  # with nothing to judge downloads nothing). Its cache holds only the
+                  # tarball, which is checked against the pin on every run, so a
+                  # tampered or truncated cache is a refetch, never a run.
+                  - task: fetch-node
+                    tags: [linux]
+                    container_limits: {cpu: 512}
+                    image: python313
+                    input_mapping: { pr: pr-tree }
+                    config:
+                      platform: linux
+                      inputs: [{ name: pr }]
+                      outputs: [{ name: node }]
+                      caches: [{ path: node-dist }]
+                      run:
+                        path: bash
+                        args:
+                          - -ec
+                          - |
+                            set -euo pipefail
+                            if [ ! -f pr/.git/HEAD ]; then
+                              echo "No pull request head on this run; no node to fetch."
+                              exit 0
+                            fi
+                            NODE_VERSION=24.22.3
+                            case "$(dpkg --print-architecture)" in
+                              amd64) NODE_ARCH=x64;   NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb ;;
+                              arm64) NODE_ARCH=arm64; NODE_SHA256=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c ;;
+                              *) echo "::error::no pinned node ${NODE_VERSION} for $(dpkg --print-architecture)"; exit 1 ;;
+                            esac
+                            NODE_NAME="node-v${NODE_VERSION}-linux-${NODE_ARCH}"
+                            mkdir -p node-dist
+                            NODE_TXZ="$PWD/node-dist/${NODE_NAME}.tar.xz"
+                            if ! echo "${NODE_SHA256}  ${NODE_TXZ}" | sha256sum -c --status - 2>/dev/null; then
+                              rm -f "$NODE_TXZ"
+                              python3 -c 'import sys, time, urllib.request
+                            for attempt in (1, 2, 3):
+                                try:
+                                    with urllib.request.urlopen(sys.argv[1], timeout=120) as r, open(sys.argv[2], "wb") as f:
+                                        while chunk := r.read(1 << 20):
+                                            f.write(chunk)
+                                    sys.exit(0)
+                                except OSError as e:
+                                    print("node download attempt %d failed: %s" % (attempt, e), file=sys.stderr)
+                                    time.sleep(10 * attempt)
+                            sys.exit(1)' "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_NAME}.tar.xz" "$NODE_TXZ"
+                            fi
+                            echo "${NODE_SHA256}  ${NODE_TXZ}" | sha256sum -c -
+                            mkdir -p node/bin
+                            python3 -c 'import shutil, sys, tarfile
+                            with tarfile.open(sys.argv[1], "r:xz") as t:
+                                m = t.getmember(sys.argv[2] + "/bin/node")
+                                if not m.isfile():
+                                    sys.exit("bin/node in the tarball is not a regular file")
+                                with t.extractfile(m) as src, open(sys.argv[3], "wb") as dst:
+                                    shutil.copyfileobj(src, dst)' "$NODE_TXZ" "$NODE_NAME" node/bin/node
+                            chmod 755 node/bin/node
+                            NODE_GOT="$(node/bin/node --version)"
+                            if [ "$NODE_GOT" != "v${NODE_VERSION}" ]; then
+                              echo "::error::node reports ${NODE_GOT:-nothing}, not v${NODE_VERSION}"
+                              exit 1
+                            fi
+                            echo "node ${NODE_GOT}, checked against its pinned sha256, for the gates"
+                  - task: gates
+                    tags: [linux]
+                    container_limits: {cpu: 512}
+                    image: python313
+                    input_mapping: { pr: pr-tree }
+                    # pip-audit resolves the whole requirements set into a scratch venv:
+                    # deploy.sh measured ~100s cold and ~30s warm in the same image. The
+                    # shape tests are seconds. 20m is a ceiling for a cold cache on a busy
+                    # worker, not a budget.
                     #
-                    # Graded the way a squash merge lands, because that is the
-                    # commit deploy.sh grades: the combined diff merge-base..head,
-                    # against the bodies of every branch commit (TheHub squashes
-                    # with COMMIT_MESSAGES, so each body is in the squash body, and
-                    # a trailer on any branch commit is a trailer on the deploy's).
-                    #
-                    # None of the logic is the branch's. DEV-B is develop's
-                    # scripts/lib/devb_gate.py, which deploy.sh's Step 2.5 also
-                    # calls, read from the base commit by `pick`. DEV-D is inline in
-                    # deploy.sh, so it is ported here, and develop's deploy.sh is
-                    # checked for every line the port follows: a change there turns
-                    # this red rather than letting the two disagree in silence.
-                    # deploy.sh's own stages are untouched and still run at deploy.
-                    #
-                    # Every gate runs, and the verdict counts only after the deploy
-                    # gates below have run too, so one red check names every reason.
-                    PROCESS_RC=0
-                    python3 -I - <<'PROCESS' || PROCESS_RC=$?
-                    import os, re, subprocess, sys, tempfile
+                    # [TheHub #61113] No cache and no params. A /pipcache that outlived
+                    # the run was writable by the branch's code, so one pull request could
+                    # plant a download that a later run installed. Every run is cold now
+                    # (the tools are hash-pinned; ~35s in this image), and pip-audit, the
+                    # one step that executes branch-supplied code (sdist builds while it
+                    # resolves the requirements), runs as uid 65534 against a judge tree
+                    # only root can write. The 20m cap is on the wrapper below.
+                    config:
+                      platform: linux
+                      # [TheHub #62807] `node`: fetch-node's checked binary, or nothing
+                      # on a tick with no head.
+                      inputs: [{ name: pr }, { name: live-pipeline }, { name: node }]
+                      # `ran`: rc and the commit judged, from the EXIT trap, for
+                      # `linux_absent` and `linux-verdict`.
+                      outputs: [{ name: hub_log }, { name: ran }]
+                      run:
+                        path: bash
+                        args:
+                          - -ec
+                          - |
+                            set -euo pipefail
+                            # [#336] This task's output and exit status, for the failure hook.
+                            exec > >(tee hub_log/output.log) 2>&1
+                            TEE_PID=$!
+                            # [TheHub #61116] An absolute path: the trap runs wherever the script
+                            # ends, and a task that cds into source/ made a relative write fail.
+                            HUB_LOG_DIR="$PWD/hub_log"
+                            RAN_DIR="$PWD/ran"
+                            mkdir -p "$RAN_DIR"
+                            : > "$RAN_DIR/commit"
+                            if [ -f pr/.git/HEAD ]; then head -c 64 pr/.git/HEAD > "$RAN_DIR/commit"; fi
+                            # [TheHub #62588] A signal is not an exit, as in `unit`
+                            # (review of mykronos #1213). The wrapper's timeout
+                            # SIGTERMs this task and Concourse keeps its outputs; the
+                            # EXIT trap alone wrote ran/rc 0 (build 2968), and
+                            # linux_absent let the timeout stand as a red verdict.
+                            # With no ran/rc it reads as infrastructure: the check
+                            # says cancelled, and `pick` asks once more.
+                            # [TheHub #62719, #62735] PIPE too: this shell's stderr is the
+                            # tee above. A group signal ends the tee, the shell's
+                            # "Terminated" line meets the dead pipe, and bash 5.3 runs the
+                            # EXIT trap on that SIGPIPE ($? 143) before the TERM trap.
+                            # Trapped, not ignored: `trap '' PIPE` is inherited by children.
+                            trap 'trap - EXIT; exit 143' TERM INT HUP PIPE
+                            trap 'rc=$?; echo "$rc" > "$HUB_LOG_DIR/exit_code"; echo "$rc" > "$RAN_DIR/rc"; exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true; exit "$rc"' EXIT
 
-                    pg = os.path.join("pr", ".git", "process-gates")
+                            if [ ! -f pr/.git/HEAD ]; then
+                              echo "No pull request head needs judging on this run."
+                              exit 0
+                            fi
+                            echo "Pull request #$(cat pr/.git/pr-number) at $(cat pr/.git/HEAD)"
 
+                            # [TheHub #61159] deploy.sh's process gates, DEV-B (#4944) and
+                            # DEV-D (#4946), on the pull request's range. #531 merged green
+                            # with two new backend/services modules tested in one combined
+                            # file, and the first place DEV-D saw it was prod deploy 6710.
+                            #
+                            # Graded the way a squash merge lands, because that is the
+                            # commit deploy.sh grades: the combined diff merge-base..head,
+                            # against the bodies of every branch commit (TheHub squashes
+                            # with COMMIT_MESSAGES, so each body is in the squash body, and
+                            # a trailer on any branch commit is a trailer on the deploy's).
+                            #
+                            # None of the logic is the branch's. DEV-B is develop's
+                            # scripts/lib/devb_gate.py, which deploy.sh's Step 2.5 also
+                            # calls, read from the base commit by `pick`. DEV-D is inline in
+                            # deploy.sh, so it is ported here, and develop's deploy.sh is
+                            # checked for every line the port follows: a change there turns
+                            # this red rather than letting the two disagree in silence.
+                            # deploy.sh's own stages are untouched and still run at deploy.
+                            #
+                            # Every gate runs, and the verdict counts only after the deploy
+                            # gates below have run too, so one red check names every reason.
+                            PROCESS_RC=0
+                            python3 -I - <<'PROCESS' || PROCESS_RC=$?
+                            import os, re, subprocess, sys, tempfile
 
-                    def read(name):
-                        with open(os.path.join(pg, name), encoding="utf-8", errors="replace") as fh:
-                            return fh.read()
-
-
-                    try:
-                        base, merge_base, head = read("range").split()
-                        deploy_sh = read("deploy.sh")
-                        changed = [ln.strip() for ln in read("changed").splitlines() if ln.strip()]
-                        added = [ln.strip() for ln in read("added").splitlines() if ln.strip()]
-                        bodies = read("bodies").replace("\r\n", "\n")
-                    except (OSError, ValueError) as exc:
-                        print(f"::error::The process gates' inputs are missing ({exc}); failing closed.")
-                        sys.exit(1)
-
-                    print(f"Process gates on {merge_base[:12]}..{head[:12]} "
-                          f"({len(changed)} changed path(s)), with the gate logic of {base[:12]}")
-                    failed = False
-
-                    # The lines of deploy.sh's Step 2.5 this port follows, verbatim.
-                    PORTED = (
-                        r'grep -qE "^Bypass-Process-Gate:"',
-                        r'DEVB_COMMIT_MESSAGE="$COMMIT_BODY"',
-                        r"python3 scripts/lib/devb_gate.py",
-                        r"git diff --name-only --diff-filter=A HEAD~1 HEAD 2>/dev/null"
-                        r" | grep -E '^backend/(services|api)/.+\.py$'",
-                        r'grep -qE "tests/.+/test_${base}\.py$|tests/test_${base}\.py$"',
-                    )
-                    drift = [line for line in PORTED if line not in deploy_sh]
-                    if drift:
-                        failed = True
-                        print(f"::error::deploy.sh on {base[:12]} no longer reads the way pr-gates' process")
-                        print("          gates were ported from it. Missing:")
-                        for line in drift:
-                            print(f"            {line}")
-                        print("          Bring the port in mykronos's deploy/concourse/pipelines/thehub.yml")
-                        print("          (`pr-gates`, task `gates`) up to date with deploy.sh's Step 2.5.")
-
-                    # -- DEV-B: deploy.sh's backstop invocation, on the squash -------
-                    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
-                    env.update(PYTHONUTF8="1", DEVB_COMMIT_MESSAGE=bodies)
-                    with tempfile.TemporaryDirectory() as empty:
-                        try:
-                            r = subprocess.run(
-                                [sys.executable, "-I", os.path.abspath(os.path.join(pg, "devb_gate.py"))],
-                                input="\n".join(changed) + "\n", encoding="utf-8", env=env, cwd=empty,
-                                capture_output=True, text=True, timeout=120)
-                            code, out = r.returncode, (r.stdout + r.stderr).strip()
-                        except (OSError, subprocess.SubprocessError) as exc:
-                            code, out = 1, f"the gate could not run, failing closed: {exc}"
-                    if code == 0:
-                        print(out or "DEV-B: no sensitive path in this pull request")
-                    else:
-                        failed = True
-                        print("::error::DEV-B (#4944): this pull request touches a sensitive path and no")
-                        print("          branch commit carries a Threat-Model-MD: or Bypass-Process-Gate:")
-                        print("          trailer. deploy.sh would refuse the squash commit.")
-                        print(out)
-
-                    # -- DEV-D: a new module in backend/services or backend/api ------
-                    bypass = re.search(r"^Bypass-Process-Gate:[ \t]*(.*)$", bodies, re.M)
-                    new_py = [f for f in added if re.search(r"^backend/(services|api)/.+\.py$", f)]
-                    missing = []
-                    for f in new_py:
-                        name = os.path.basename(f)[:-3]
-                        try:
-                            want = re.compile(rf"tests/.+/test_{name}\.py$|tests/test_{name}\.py$")
-                        except re.error:
-                            esc = re.escape(name)
-                            want = re.compile(rf"tests/.+/test_{esc}\.py$|tests/test_{esc}\.py$")
-                        if not any(want.search(c) for c in changed):
-                            missing.append(f"{f} has no test_{name}.py")
-                    if not new_py:
-                        print("DEV-D: no new module under backend/services or backend/api")
-                    elif not missing:
-                        print(f"DEV-D: {len(new_py)} new module(s), each with its test_<name>.py")
-                    elif bypass:
-                        print(f"DEV-D: BYPASSED by Bypass-Process-Gate: {bypass.group(1).strip() or '(no reason given)'}")
-                        for line in missing:
-                            print(f"  {line}")
-                    else:
-                        failed = True
-                        for line in missing:
-                            print(f"::error::DEV-D (#4946): {line} in this pull request")
-                        print("          deploy.sh wants a test_<name>.py, under tests/, for each new .py in")
-                        print("          backend/services or backend/api. Add one per module, or put")
-                        print("          'Bypass-Process-Gate: <reason>' on a branch commit.")
-
-                    sys.exit(1 if failed else 0)
-                    PROCESS
-
-                    # [TheHub #61113] The deploy gates, judged by DEVELOP. The
-                    # review of TheHub #559 found this ran the head's own
-                    # pr_deploy_gates.sh, so a branch could edit it, or the
-                    # harden_findings_report.py and shape tests it runs, to pass.
-                    # The judge is the base commit's tree (`pick` extracted it);
-                    # only the branch's DATA is laid over it: the requirements
-                    # the dependency audit resolves, the mirror the shape tests
-                    # read and the SBOM the committed-SBOM test reads (#62416).
-                    # Regular files only: a symlink could point the judge at
-                    # anything in this container.
-                    DEPLOY_RC=0
-                    SBOM_RC=0
-                    JUDGE="$(mktemp -d)"
-                    if [ ! -f pr/.git/judge/scripts/pr_deploy_gates.sh ]; then
-                      echo "::error::The base branch has no scripts/pr_deploy_gates.sh (TheHub #61102),"
-                      echo "          so there is nothing to judge this pull request with."
-                      DEPLOY_RC=1
-                    elif ! grep -q -- '--audit-as' pr/.git/judge/scripts/pr_deploy_gates.sh; then
-                      echo "::error::The base branch's scripts/pr_deploy_gates.sh predates --audit-as (TheHub"
-                      echo "          #61113), so the dependency audit would run the branch's build code with"
-                      echo "          the judge's privileges. Failing closed until TheHub's half of #61113 is on the base."
-                      DEPLOY_RC=1
-                    else
-                      cp -R pr/.git/judge/. "$JUDGE/"
-                      for f in backend/requirements.txt concourse/pipelines/thehub.yml \
-                               docs/sbom/latest-python.cdx.json; do
-                        rm -f "$JUDGE/$f"
-                        if [ -L "pr/$f" ] || { [ -e "pr/$f" ] && [ ! -f "pr/$f" ]; }; then
-                          echo "::error::$f on this branch is not a regular file; refusing to judge it."
-                          DEPLOY_RC=1
-                        elif [ -f "pr/$f" ]; then
-                          mkdir -p "$JUDGE/$(dirname "$f")"
-                          cp "pr/$f" "$JUDGE/$f"
-                        fi
-                      done
-                      # Readable by the audit's uid (--audit-as), writable only by root.
-                      chmod -R go-w,a+rX "$JUDGE"
-                      if [ "$DEPLOY_RC" -eq 0 ]; then
-                        bash "$JUDGE/scripts/pr_deploy_gates.sh" --mykronos "$PWD/live-pipeline" \
-                          --audit-as 65534 || DEPLOY_RC=$?
-                        # [TheHub #62416] The committed-SBOM test, moved here from
-                        # the integration task (TheHub #61636): #692 changed
-                        # requirements.txt without regenerating
-                        # docs/sbom/latest-python.cdx.json and broke develop's unit
-                        # lane. A pure file check, so it needs no image. DEVELOP's
-                        # copy of the test, run as the shape tests are, reads the
-                        # branch's two files laid over the judge above, so a branch
-                        # cannot edit the test to pass. Only when the branch
-                        # changes either file. pytest and packaging are the
-                        # hash-locked ones pr_deploy_gates.sh installed above; if
-                        # they are missing, the run fails and so does the check.
-                        SBOM_TEST=tests/unit/scripts/test_the_committed_sbom_satisfies_requirements.py
-                        if grep -qxE 'backend/requirements\.txt|docs/sbom/latest-python\.cdx\.json' \
-                            pr/.git/process-gates/changed 2>/dev/null; then
-                          if [ ! -f "$JUDGE/backend/$SBOM_TEST" ]; then
-                            echo "::warning::the base branch has no backend/$SBOM_TEST; the SBOM was not checked"
-                          else
-                            echo "== the committed SBOM against this pull request's requirements.txt =="
-                            ( cd "$JUDGE/backend" && python3 -m pytest --noconftest -p no:cacheprovider -q \
-                                --color=no -o addopts="--tb=short -ra" "$SBOM_TEST" ) || SBOM_RC=$?
-                          fi
-                        fi
-                      fi
-                    fi
-                    if [ "$SBOM_RC" -ne 0 ]; then
-                      echo "::error::backend/requirements.txt and docs/sbom/latest-python.cdx.json disagree"
-                      echo "          (see above): regenerate the SBOM in the same pull request."
-                      [ "$DEPLOY_RC" -ne 0 ] || DEPLOY_RC=1
-                    fi
-                    # [TheHub #62807] The node suites, on the pull request's own tree. Every
-                    # test file under backend/tests that calls shutil.which("node") runs here
-                    # with node on PATH and REQUIRE_NODE=1, so a node suite that cannot find
-                    # node is a failure, and so is any skip whose reason names node (44 of the
-                    # 65 wrappers predate REQUIRE_NODE and skip on a missing node regardless).
-                    # The BRANCH's tests on the branch's frontend: that is what is under
-                    # review. They run after the deploy gates, as uid 65534 with an empty
-                    # environment (setpriv, as the dependency audit runs), on a copy only root
-                    # can write; the verdict is this shell's, which that code cannot reach.
-                    #
-                    # This task has pytest (the hash-locked one pr_deploy_gates.sh installed
-                    # above) and node, not TheHub's app: --noconftest, as the shape tests run.
-                    # A test that needs the app, a module that is not in backend/ (fastapi,
-                    # sqlalchemy, pydantic) or a fixture from a conftest.py, is reported
-                    # SKIPPED with what it needs, by the small plugin below; `unit` runs it
-                    # after the merge. A module missing from backend/ itself, or a fixture no
-                    # conftest.py defines, is still a failure. Measured on develop 0d1c726b
-                    # in this image (--cpus 2 --memory 2g): 65 files, ~1,180 tests, ~80 s,
-                    # the whole container peaking at ~410 MiB.
-                    # BEGIN node suites (test_thehub_pr_gates_node_suites.py runs this block)
-                    NODE_RC=0
-                    echo "== the node suites, on this pull request's own tree (TheHub #62807) =="
-                    if [ ! -x node/bin/node ]; then
-                      echo "::error::fetch-node handed over no node, so not one node suite could run."
-                      NODE_RC=1
-                    else
-                      NODE_BIN="$PWD/node/bin"
-                      echo "node $("$NODE_BIN/node" --version), REQUIRE_NODE=1"
-                      NODE_SUITES=()
-                      while IFS= read -r f; do NODE_SUITES+=("$f"); done < <(
-                        cd pr/backend && grep -rlE --include='*.py' "which\([\"']node[\"']\)" tests | LC_ALL=C sort)
-                      NODE_AS=()
-                      if [ "${#NODE_SUITES[@]}" -eq 0 ]; then
-                        echo "::error::no test under backend/tests calls shutil.which(\"node\"), so no node suite was found."
-                        NODE_RC=1
-                      elif [ "$(id -u)" = 0 ]; then
-                        if command -v setpriv >/dev/null 2>&1; then
-                          NODE_AS=(setpriv --reuid=65534 --regid=65534 --clear-groups --)
-                        else
-                          echo "::error::no setpriv, so the node suites would run this branch's code as root; refusing."
-                          NODE_RC=1
-                        fi
-                      fi
-                      if [ "$NODE_RC" -eq 0 ]; then
-                        echo "${#NODE_SUITES[@]} test files call node"
-                        # A copy the unprivileged user can read and not write, whatever modes
-                        # the task's volumes have: the tree without .git, node, the plugin.
-                        NODE_HOME="$(mktemp -d)"
-                        chmod 755 "$NODE_HOME"
-                        mkdir "$NODE_HOME/tree" "$NODE_HOME/bin" "$NODE_HOME/plugin" "$NODE_HOME/home"
-                        tar -C pr --exclude=./.git -cf - . | tar -C "$NODE_HOME/tree" -xf -
-                        cp -a "$NODE_BIN/." "$NODE_HOME/bin/"
-                        NODE_BIN="$NODE_HOME/bin"
-                        chmod -R a+rX,go-w "$NODE_HOME/tree" "$NODE_HOME/bin"
-                        chmod 1777 "$NODE_HOME/home"
-                        cat > "$NODE_HOME/plugin/pr_gates_node_suites.py" <<'PLUGIN'
-                    """pr-gates has pytest and node, not TheHub's app. A test that needs the app (a
-                    module that is not in backend/, or a fixture from a conftest.py, which
-                    --noconftest leaves out) is reported as skipped, naming what it needs; the unit
-                    lane runs it after the merge. A module missing from backend/ itself, or a
-                    fixture no conftest.py defines, is still a failure."""
-                    import os
-                    import re
-
-                    import pytest
-                    from _pytest.fixtures import FixtureLookupError
-
-                    _NAMED = re.compile(r"ModuleNotFoundError: No module named '([^']+)'")
-                    _CONFTEST_FIXTURES = None
+                            pg = os.path.join("pr", ".git", "process-gates")
 
 
-                    def _elsewhere(name):
-                        top = (name or "").split(".")[0]
-                        return bool(top) and not (os.path.isdir(top) or os.path.isfile(top + ".py"))
+                            def read(name):
+                                with open(os.path.join(pg, name), encoding="utf-8", errors="replace") as fh:
+                                    return fh.read()
 
 
-                    def _why(what):
-                        return f"needs {what}, not in pr-gates (the unit lane runs it after the merge)"
+                            try:
+                                base, merge_base, head = read("range").split()
+                                deploy_sh = read("deploy.sh")
+                                changed = [ln.strip() for ln in read("changed").splitlines() if ln.strip()]
+                                added = [ln.strip() for ln in read("added").splitlines() if ln.strip()]
+                                bodies = read("bodies").replace("\r\n", "\n")
+                            except (OSError, ValueError) as exc:
+                                print(f"::error::The process gates' inputs are missing ({exc}); failing closed.")
+                                sys.exit(1)
+
+                            print(f"Process gates on {merge_base[:12]}..{head[:12]} "
+                                  f"({len(changed)} changed path(s)), with the gate logic of {base[:12]}")
+                            failed = False
+
+                            # The lines of deploy.sh's Step 2.5 this port follows, verbatim.
+                            PORTED = (
+                                r'grep -qE "^Bypass-Process-Gate:"',
+                                r'DEVB_COMMIT_MESSAGE="$COMMIT_BODY"',
+                                r"python3 scripts/lib/devb_gate.py",
+                                r"git diff --name-only --diff-filter=A HEAD~1 HEAD 2>/dev/null"
+                                r" | grep -E '^backend/(services|api)/.+\.py$'",
+                                r'grep -qE "tests/.+/test_${base}\.py$|tests/test_${base}\.py$"',
+                            )
+                            drift = [line for line in PORTED if line not in deploy_sh]
+                            if drift:
+                                failed = True
+                                print(f"::error::deploy.sh on {base[:12]} no longer reads the way pr-gates' process")
+                                print("          gates were ported from it. Missing:")
+                                for line in drift:
+                                    print(f"            {line}")
+                                print("          Bring the port in mykronos's deploy/concourse/pipelines/thehub.yml")
+                                print("          (`pr-gates`, task `gates`) up to date with deploy.sh's Step 2.5.")
+
+                            # -- DEV-B: deploy.sh's backstop invocation, on the squash -------
+                            env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
+                            env.update(PYTHONUTF8="1", DEVB_COMMIT_MESSAGE=bodies)
+                            with tempfile.TemporaryDirectory() as empty:
+                                try:
+                                    r = subprocess.run(
+                                        [sys.executable, "-I", os.path.abspath(os.path.join(pg, "devb_gate.py"))],
+                                        input="\n".join(changed) + "\n", encoding="utf-8", env=env, cwd=empty,
+                                        capture_output=True, text=True, timeout=120)
+                                    code, out = r.returncode, (r.stdout + r.stderr).strip()
+                                except (OSError, subprocess.SubprocessError) as exc:
+                                    code, out = 1, f"the gate could not run, failing closed: {exc}"
+                            if code == 0:
+                                print(out or "DEV-B: no sensitive path in this pull request")
+                            else:
+                                failed = True
+                                print("::error::DEV-B (#4944): this pull request touches a sensitive path and no")
+                                print("          branch commit carries a Threat-Model-MD: or Bypass-Process-Gate:")
+                                print("          trailer. deploy.sh would refuse the squash commit.")
+                                print(out)
+
+                            # -- DEV-D: a new module in backend/services or backend/api ------
+                            bypass = re.search(r"^Bypass-Process-Gate:[ \t]*(.*)$", bodies, re.M)
+                            new_py = [f for f in added if re.search(r"^backend/(services|api)/.+\.py$", f)]
+                            missing = []
+                            for f in new_py:
+                                name = os.path.basename(f)[:-3]
+                                try:
+                                    want = re.compile(rf"tests/.+/test_{name}\.py$|tests/test_{name}\.py$")
+                                except re.error:
+                                    esc = re.escape(name)
+                                    want = re.compile(rf"tests/.+/test_{esc}\.py$|tests/test_{esc}\.py$")
+                                if not any(want.search(c) for c in changed):
+                                    missing.append(f"{f} has no test_{name}.py")
+                            if not new_py:
+                                print("DEV-D: no new module under backend/services or backend/api")
+                            elif not missing:
+                                print(f"DEV-D: {len(new_py)} new module(s), each with its test_<name>.py")
+                            elif bypass:
+                                print(f"DEV-D: BYPASSED by Bypass-Process-Gate: {bypass.group(1).strip() or '(no reason given)'}")
+                                for line in missing:
+                                    print(f"  {line}")
+                            else:
+                                failed = True
+                                for line in missing:
+                                    print(f"::error::DEV-D (#4946): {line} in this pull request")
+                                print("          deploy.sh wants a test_<name>.py, under tests/, for each new .py in")
+                                print("          backend/services or backend/api. Add one per module, or put")
+                                print("          'Bypass-Process-Gate: <reason>' on a branch commit.")
+
+                            sys.exit(1 if failed else 0)
+                            PROCESS
+
+                            # [TheHub #61113] The deploy gates, judged by DEVELOP. The
+                            # review of TheHub #559 found this ran the head's own
+                            # pr_deploy_gates.sh, so a branch could edit it, or the
+                            # harden_findings_report.py and shape tests it runs, to pass.
+                            # The judge is the base commit's tree (`pick` extracted it);
+                            # only the branch's DATA is laid over it: the requirements
+                            # the dependency audit resolves, the mirror the shape tests
+                            # read and the SBOM the committed-SBOM test reads (#62416).
+                            # Regular files only: a symlink could point the judge at
+                            # anything in this container.
+                            DEPLOY_RC=0
+                            SBOM_RC=0
+                            JUDGE="$(mktemp -d)"
+                            if [ ! -f pr/.git/judge/scripts/pr_deploy_gates.sh ]; then
+                              echo "::error::The base branch has no scripts/pr_deploy_gates.sh (TheHub #61102),"
+                              echo "          so there is nothing to judge this pull request with."
+                              DEPLOY_RC=1
+                            elif ! grep -q -- '--audit-as' pr/.git/judge/scripts/pr_deploy_gates.sh; then
+                              echo "::error::The base branch's scripts/pr_deploy_gates.sh predates --audit-as (TheHub"
+                              echo "          #61113), so the dependency audit would run the branch's build code with"
+                              echo "          the judge's privileges. Failing closed until TheHub's half of #61113 is on the base."
+                              DEPLOY_RC=1
+                            else
+                              cp -R pr/.git/judge/. "$JUDGE/"
+                              for f in backend/requirements.txt concourse/pipelines/thehub.yml \
+                                       docs/sbom/latest-python.cdx.json; do
+                                rm -f "$JUDGE/$f"
+                                if [ -L "pr/$f" ] || { [ -e "pr/$f" ] && [ ! -f "pr/$f" ]; }; then
+                                  echo "::error::$f on this branch is not a regular file; refusing to judge it."
+                                  DEPLOY_RC=1
+                                elif [ -f "pr/$f" ]; then
+                                  mkdir -p "$JUDGE/$(dirname "$f")"
+                                  cp "pr/$f" "$JUDGE/$f"
+                                fi
+                              done
+                              # Readable by the audit's uid (--audit-as), writable only by root.
+                              chmod -R go-w,a+rX "$JUDGE"
+                              if [ "$DEPLOY_RC" -eq 0 ]; then
+                                bash "$JUDGE/scripts/pr_deploy_gates.sh" --mykronos "$PWD/live-pipeline" \
+                                  --audit-as 65534 || DEPLOY_RC=$?
+                                # [TheHub #62416] The committed-SBOM test, moved here from
+                                # the integration task (TheHub #61636): #692 changed
+                                # requirements.txt without regenerating
+                                # docs/sbom/latest-python.cdx.json and broke develop's unit
+                                # lane. A pure file check, so it needs no image. DEVELOP's
+                                # copy of the test, run as the shape tests are, reads the
+                                # branch's two files laid over the judge above, so a branch
+                                # cannot edit the test to pass. Only when the branch
+                                # changes either file. pytest and packaging are the
+                                # hash-locked ones pr_deploy_gates.sh installed above; if
+                                # they are missing, the run fails and so does the check.
+                                SBOM_TEST=tests/unit/scripts/test_the_committed_sbom_satisfies_requirements.py
+                                if grep -qxE 'backend/requirements\.txt|docs/sbom/latest-python\.cdx\.json' \
+                                    pr/.git/process-gates/changed 2>/dev/null; then
+                                  if [ ! -f "$JUDGE/backend/$SBOM_TEST" ]; then
+                                    echo "::warning::the base branch has no backend/$SBOM_TEST; the SBOM was not checked"
+                                  else
+                                    echo "== the committed SBOM against this pull request's requirements.txt =="
+                                    ( cd "$JUDGE/backend" && python3 -m pytest --noconftest -p no:cacheprovider -q \
+                                        --color=no -o addopts="--tb=short -ra" "$SBOM_TEST" ) || SBOM_RC=$?
+                                  fi
+                                fi
+                              fi
+                            fi
+                            if [ "$SBOM_RC" -ne 0 ]; then
+                              echo "::error::backend/requirements.txt and docs/sbom/latest-python.cdx.json disagree"
+                              echo "          (see above): regenerate the SBOM in the same pull request."
+                              [ "$DEPLOY_RC" -ne 0 ] || DEPLOY_RC=1
+                            fi
+                            # [TheHub #62807] The node suites, on the pull request's own tree. Every
+                            # test file under backend/tests that calls shutil.which("node") runs here
+                            # with node on PATH and REQUIRE_NODE=1, so a node suite that cannot find
+                            # node is a failure, and so is any skip whose reason names node (44 of the
+                            # 65 wrappers predate REQUIRE_NODE and skip on a missing node regardless).
+                            # The BRANCH's tests on the branch's frontend: that is what is under
+                            # review. They run after the deploy gates, as uid 65534 with an empty
+                            # environment (setpriv, as the dependency audit runs), on a copy only root
+                            # can write; the verdict is this shell's, which that code cannot reach.
+                            #
+                            # This task has pytest (the hash-locked one pr_deploy_gates.sh installed
+                            # above) and node, not TheHub's app: --noconftest, as the shape tests run.
+                            # A test that needs the app, a module that is not in backend/ (fastapi,
+                            # sqlalchemy, pydantic) or a fixture from a conftest.py, is reported
+                            # SKIPPED with what it needs, by the small plugin below; `unit` runs it
+                            # after the merge. A module missing from backend/ itself, or a fixture no
+                            # conftest.py defines, is still a failure. Measured on develop 0d1c726b
+                            # in this image (--cpus 2 --memory 2g): 65 files, ~1,180 tests, ~80 s,
+                            # the whole container peaking at ~410 MiB.
+                            # BEGIN node suites (test_thehub_pr_gates_node_suites.py runs this block)
+                            NODE_RC=0
+                            echo "== the node suites, on this pull request's own tree (TheHub #62807) =="
+                            if [ ! -x node/bin/node ]; then
+                              echo "::error::fetch-node handed over no node, so not one node suite could run."
+                              NODE_RC=1
+                            else
+                              NODE_BIN="$PWD/node/bin"
+                              echo "node $("$NODE_BIN/node" --version), REQUIRE_NODE=1"
+                              NODE_SUITES=()
+                              while IFS= read -r f; do NODE_SUITES+=("$f"); done < <(
+                                cd pr/backend && grep -rlE --include='*.py' "which\([\"']node[\"']\)" tests | LC_ALL=C sort)
+                              NODE_AS=()
+                              if [ "${#NODE_SUITES[@]}" -eq 0 ]; then
+                                echo "::error::no test under backend/tests calls shutil.which(\"node\"), so no node suite was found."
+                                NODE_RC=1
+                              elif [ "$(id -u)" = 0 ]; then
+                                if command -v setpriv >/dev/null 2>&1; then
+                                  NODE_AS=(setpriv --reuid=65534 --regid=65534 --clear-groups --)
+                                else
+                                  echo "::error::no setpriv, so the node suites would run this branch's code as root; refusing."
+                                  NODE_RC=1
+                                fi
+                              fi
+                              if [ "$NODE_RC" -eq 0 ]; then
+                                echo "${#NODE_SUITES[@]} test files call node"
+                                # A copy the unprivileged user can read and not write, whatever modes
+                                # the task's volumes have: the tree without .git, node, the plugin.
+                                NODE_HOME="$(mktemp -d)"
+                                chmod 755 "$NODE_HOME"
+                                mkdir "$NODE_HOME/tree" "$NODE_HOME/bin" "$NODE_HOME/plugin" "$NODE_HOME/home"
+                                tar -C pr --exclude=./.git -cf - . | tar -C "$NODE_HOME/tree" -xf -
+                                cp -a "$NODE_BIN/." "$NODE_HOME/bin/"
+                                NODE_BIN="$NODE_HOME/bin"
+                                chmod -R a+rX,go-w "$NODE_HOME/tree" "$NODE_HOME/bin"
+                                chmod 1777 "$NODE_HOME/home"
+                                cat > "$NODE_HOME/plugin/pr_gates_node_suites.py" <<'PLUGIN'
+                            """pr-gates has pytest and node, not TheHub's app. A test that needs the app (a
+                            module that is not in backend/, or a fixture from a conftest.py, which
+                            --noconftest leaves out) is reported as skipped, naming what it needs; the unit
+                            lane runs it after the merge. A module missing from backend/ itself, or a
+                            fixture no conftest.py defines, is still a failure."""
+                            import os
+                            import re
+
+                            import pytest
+                            from _pytest.fixtures import FixtureLookupError
+
+                            _NAMED = re.compile(r"ModuleNotFoundError: No module named '([^']+)'")
+                            _CONFTEST_FIXTURES = None
 
 
-                    def _conftest_fixture(name):
-                        global _CONFTEST_FIXTURES
-                        if _CONFTEST_FIXTURES is None:
-                            _CONFTEST_FIXTURES = set()
-                            for top, dirs, files in os.walk("tests"):
-                                if "conftest.py" in files:
-                                    with open(os.path.join(top, "conftest.py"), encoding="utf-8", errors="replace") as fh:
-                                        _CONFTEST_FIXTURES.update(re.findall(r"^(?:async )?def (\w+)\(", fh.read(), re.M))
-                        return bool(name) and name in _CONFTEST_FIXTURES
+                            def _elsewhere(name):
+                                top = (name or "").split(".")[0]
+                                return bool(top) and not (os.path.isdir(top) or os.path.isfile(top + ".py"))
 
 
-                    @pytest.hookimpl(hookwrapper=True)
-                    def pytest_runtest_makereport(item, call):
-                        outcome = yield
-                        rep = outcome.get_result()
-                        exc = call.excinfo
-                        if not rep.failed or exc is None:
-                            return
-                        why = None
-                        if exc.errisinstance(ModuleNotFoundError) and _elsewhere(exc.value.name):
-                            why = _why(exc.value.name.split(".")[0])
-                        elif exc.errisinstance(FixtureLookupError) and _conftest_fixture(exc.value.argname):
-                            why = _why(f"the conftest fixture {exc.value.argname}")
-                        if why:
-                            rep.outcome = "skipped"
-                            rep.longrepr = (str(item.path), item.location[1], "Skipped: " + why)
+                            def _why(what):
+                                return f"needs {what}, not in pr-gates (the unit lane runs it after the merge)"
 
 
-                    @pytest.hookimpl(hookwrapper=True)
-                    def pytest_make_collect_report(collector):
-                        outcome = yield
-                        rep = outcome.get_result()
-                        if rep.failed and isinstance(collector, pytest.Module):
-                            m = _NAMED.search(str(rep.longrepr))
-                            if m and _elsewhere(m.group(1)):
-                                rep.outcome = "skipped"
-                                rep.longrepr = (str(collector.path), None, "Skipped: " + _why(m.group(1).split(".")[0]))
-                    PLUGIN
-                        ( cd "$NODE_HOME/tree/backend" && "${NODE_AS[@]}" env -i PATH="$NODE_BIN:/usr/local/bin:/usr/bin:/bin" \
-                            HOME="$NODE_HOME/home" TMPDIR="$NODE_HOME/home" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
-                            PYTHONPATH="$PWD:$NODE_HOME/plugin" REQUIRE_NODE=1 \
-                            timeout -k 30 600 python3 -m pytest --noconftest -p no:cacheprovider -p pr_gates_node_suites \
-                              -q --color=no -o addopts="--tb=short -rfEs" "${NODE_SUITES[@]}" ) \
-                          > "$NODE_HOME/out" 2>&1 || NODE_RC=$?
-                        cat "$NODE_HOME/out"
-                        NODE_SKIPS="$(sed -nE 's/^SKIPPED \[[0-9]+\] [^ ]+ //p' "$NODE_HOME/out" | grep -iw 'node' || true)"
-                        if [ -n "$NODE_SKIPS" ]; then
-                          echo "::error::a node suite skipped for want of node, with node on PATH and REQUIRE_NODE=1:"
-                          printf '%s\n' "$NODE_SKIPS"
-                          [ "$NODE_RC" -ne 0 ] || NODE_RC=1
-                        fi
-                      fi
-                    fi
-                    if [ "$NODE_RC" -ne 0 ]; then
-                      echo "::error::the node suites failed (exit $NODE_RC, see above)."
-                    fi
-                    # END node suites
-                    [ "$NODE_RC" -eq 0 ] || [ "$DEPLOY_RC" -ne 0 ] || DEPLOY_RC=1
-                    if [ "$PROCESS_RC" -ne 0 ]; then
-                      echo "::error::deploy.sh's process gates refused this pull request (see above)."
-                      exit 1
-                    fi
-                    exit "$DEPLOY_RC"
-        # The task's own 20m, plus 5m for the wait for a remote worker, which
-        # a task-level timeout would not bound.
-        timeout: 25m
-        on_failure:
-          <<: *linux_absent
-          params: { LINUX_STEP: gates }
-        on_error:
-          <<: *linux_absent
-          params: { LINUX_STEP: gates }
-      - &pr_gates_verdict
-        <<: *linux_verdict
-        input_mapping: { expect: pr-tree }
-        params: { EXPECT: .git/HEAD, LINUX_STEP: gates }
-      # Last, so a refused report is a failed job and the hooks above say so
-      # (the `oracle-gate` pattern). NO_COMMIT_OK: a tick that judged nothing
-      # owes no report.
-      # [TheHub #62988] The API inventory check on the head merged with
-      # develop (pick made the tree), in develop's newest built image. The
-      # operator's narrow exception to Dev process v2 step 4 (2026-12-06):
-      # ONE develop image, for this task only, on a linux worker
-      # (test_thehub_pr_api_inventory.py pins it). Its verdict is this job's,
-      # in "Concourse / thehub". The image is fetched only when there is a
-      # merged tree to check; otherwise the task gets the small fallback.
-      - load_var: built_sha
-        file: built/.git/ref
-        format: trim
-        reveal: true
-      - <<: *fetch_image
-        input_mapping: { when: pr-tree, fallback: python313 }
-        params:
-          REPOSITORY: ((registry))/thehub
-          TAG: ((.:built_sha))
-          ONLY_IF: .git/inventory/tree/scripts/ci/api-inventory-ephemeral.sh
-      - do:
-          - task: api-inventory
-            tags: [linux]
-            container_limits: {cpu: 512}
-            image: thehub-image
-            input_mapping: { pr: pr-tree }
-            # The pull request's code runs here: no credential, only these.
-            params:
-              API_INVENTORY_DISPOSABLE: "1"
-              MEMORY_GUARD: *memory_guard
-              MEMORY_BUDGET_MB: "1536"
-            config:
-              platform: linux
-              inputs: [{ name: pr }]
-              # memory-infra: the installer never writes there (#61106), and
-              # only a case that judged nothing fills it, so linux-verdict
-              # carries it through and the check says "cancelled", with it.
-              outputs: [{ name: infra, path: memory-infra }, { name: ran }]
-              run:
-                path: bash
-                args:
-                  - -c
-                  - |
-                    set -uo pipefail
-                    # A signal is not an exit, as in the gates task (#62588,
-                    # #62719): the 25m wrapper's SIGTERM leaves no ran/rc, so
-                    # linux_absent reads the timeout as an outage, not a verdict.
-                    trap 'trap - EXIT; exit 143' TERM INT HUP PIPE
-                    trap 'printf "%s\n" "$?" > ran/rc' EXIT
-                    : > ran/commit
-                    if [ -f pr/.git/HEAD ]; then head -c 64 pr/.git/HEAD > ran/commit; fi
-                    if [ ! -f pr/.git/HEAD ]; then
-                      echo "No pull request head needs judging on this run."
-                      exit 0
-                    fi
-                    inv=pr/.git/inventory
+                            def _conftest_fixture(name):
+                                global _CONFTEST_FIXTURES
+                                if _CONFTEST_FIXTURES is None:
+                                    _CONFTEST_FIXTURES = set()
+                                    for top, dirs, files in os.walk("tests"):
+                                        if "conftest.py" in files:
+                                            with open(os.path.join(top, "conftest.py"), encoding="utf-8", errors="replace") as fh:
+                                                _CONFTEST_FIXTURES.update(re.findall(r"^(?:async )?def (\w+)\(", fh.read(), re.M))
+                                return bool(name) and name in _CONFTEST_FIXTURES
 
-                    # NOT JUDGED: said, and the gates' verdict stands (exit 0, no
-                    # reason). Never a pass of the inventory: the post-merge
-                    # api-inventory job judges it in the commit's own image.
-                    if [ -s "$inv/not-judged" ]; then
-                      echo "$(head -c 1000 "$inv/not-judged")"
-                      exit 0
-                    fi
 
-                    no_verdict() {
-                      printf '%s\n' "$2" > memory-infra/reason
-                      echo "::error:: $2"
-                      exit "$1"
-                    }
+                            @pytest.hookimpl(hookwrapper=True)
+                            def pytest_runtest_makereport(item, call):
+                                outcome = yield
+                                rep = outcome.get_result()
+                                exc = call.excinfo
+                                if not rep.failed or exc is None:
+                                    return
+                                why = None
+                                if exc.errisinstance(ModuleNotFoundError) and _elsewhere(exc.value.name):
+                                    why = _why(exc.value.name.split(".")[0])
+                                elif exc.errisinstance(FixtureLookupError) and _conftest_fixture(exc.value.argname):
+                                    why = _why(f"the conftest fixture {exc.value.argname}")
+                                if why:
+                                    rep.outcome = "skipped"
+                                    rep.longrepr = (str(item.path), item.location[1], "Skipped: " + why)
 
-                    if [ -s "$inv/no-verdict" ]; then
-                      no_verdict 2 "$(head -c 1000 "$inv/no-verdict")"
-                    fi
-                    if [ ! -d "$inv/tree" ]; then
-                      no_verdict 2 "NO VERDICT: pick handed over no merged tree, so the API inventory was not checked."
-                    fi
-                    if [ ! -f "$inv/tree/scripts/ci/api-inventory-ephemeral.sh" ]; then
-                      no_verdict 2 "NO VERDICT: the merged tree has no scripts/ci/api-inventory-ephemeral.sh (TheHub #62487), so its API cannot be checked."
-                    fi
-                    echo "Pull request #$(cat pr/.git/pr-number 2>/dev/null) merged with develop: the API inventory check, in develop's image"
 
-                    tree="$(cd "$inv/tree" && pwd)"
-                    MEMGUARD="$(mktemp -d)"
-                    MEMORY_GUARD_DIR="$MEMGUARD" MEMORY_GUARD_LABEL="the api-inventory backend and check" \
-                      python -c "$MEMORY_GUARD" bash "$tree/scripts/ci/api-inventory-ephemeral.sh" "$tree" < /dev/null 2>&1
-                    rc=$?
+                            @pytest.hookimpl(hookwrapper=True)
+                            def pytest_make_collect_report(collector):
+                                outcome = yield
+                                rep = outcome.get_result()
+                                if rep.failed and isinstance(collector, pytest.Module):
+                                    m = _NAMED.search(str(rep.longrepr))
+                                    if m and _elsewhere(m.group(1)):
+                                        rep.outcome = "skipped"
+                                        rep.longrepr = (str(collector.path), None, "Skipped: " + _why(m.group(1).split(".")[0]))
+                            PLUGIN
+                                ( cd "$NODE_HOME/tree/backend" && "${NODE_AS[@]}" env -i PATH="$NODE_BIN:/usr/local/bin:/usr/bin:/bin" \
+                                    HOME="$NODE_HOME/home" TMPDIR="$NODE_HOME/home" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+                                    PYTHONPATH="$PWD:$NODE_HOME/plugin" REQUIRE_NODE=1 \
+                                    timeout -k 30 600 python3 -m pytest --noconftest -p no:cacheprovider -p pr_gates_node_suites \
+                                      -q --color=no -o addopts="--tb=short -rfEs" "${NODE_SUITES[@]}" ) \
+                                  > "$NODE_HOME/out" 2>&1 || NODE_RC=$?
+                                cat "$NODE_HOME/out"
+                                NODE_SKIPS="$(sed -nE 's/^SKIPPED \[[0-9]+\] [^ ]+ //p' "$NODE_HOME/out" | grep -iw 'node' || true)"
+                                if [ -n "$NODE_SKIPS" ]; then
+                                  echo "::error::a node suite skipped for want of node, with node on PATH and REQUIRE_NODE=1:"
+                                  printf '%s\n' "$NODE_SKIPS"
+                                  [ "$NODE_RC" -ne 0 ] || NODE_RC=1
+                                fi
+                              fi
+                            fi
+                            if [ "$NODE_RC" -ne 0 ]; then
+                              echo "::error::the node suites failed (exit $NODE_RC, see above)."
+                            fi
+                            # END node suites
+                            [ "$NODE_RC" -eq 0 ] || [ "$DEPLOY_RC" -ne 0 ] || DEPLOY_RC=1
+                            if [ "$PROCESS_RC" -ne 0 ]; then
+                              echo "::error::deploy.sh's process gates refused this pull request (see above)."
+                              exit 1
+                            fi
+                            exit "$DEPLOY_RC"
+                # The task's own 20m, plus 5m for the wait for a remote worker, which
+                # a task-level timeout would not bound.
+                timeout: 25m
+                on_failure:
+                  <<: *linux_absent
+                  params: { LINUX_STEP: gates }
+                on_error:
+                  <<: *linux_absent
+                  params: { LINUX_STEP: gates }
+              - &pr_gates_verdict
+                <<: *linux_verdict
+                input_mapping: { expect: pr-tree }
+                params: { EXPECT: .git/HEAD, LINUX_STEP: gates }
+              # Last, so a refused report is a failed job and the hooks above say so
+              # (the `oracle-gate` pattern). NO_COMMIT_OK: a tick that judged nothing
+              # owes no report.
+              # [TheHub #62988] The API inventory check on the head merged with
+              # develop (pick made the tree), in develop's newest built image. The
+              # operator's narrow exception to Dev process v2 step 4 (2026-12-06):
+              # ONE develop image, for this task only, on a linux worker
+              # (test_thehub_pr_api_inventory.py pins it). Its verdict is this job's,
+              # in "Concourse / thehub". The image is fetched only when there is a
+              # merged tree to check; otherwise the task gets the small fallback.
+              - load_var: built_sha
+                file: built/.git/ref
+                format: trim
+                reveal: true
+              - <<: *fetch_image
+                input_mapping: { when: pr-tree, fallback: python313 }
+                params:
+                  REPOSITORY: ((registry))/thehub
+                  TAG: ((.:built_sha))
+                  ONLY_IF: .git/inventory/tree/scripts/ci/api-inventory-ephemeral.sh
+              - do:
+                  - task: api-inventory
+                    tags: [linux]
+                    container_limits: {cpu: 512}
+                    image: thehub-image
+                    input_mapping: { pr: pr-tree }
+                    # The pull request's code runs here: no credential, only these.
+                    params:
+                      API_INVENTORY_DISPOSABLE: "1"
+                      MEMORY_GUARD: *memory_guard
+                      MEMORY_BUDGET_MB: "1536"
+                    config:
+                      platform: linux
+                      inputs: [{ name: pr }]
+                      # memory-infra: the installer never writes there (#61106), and
+                      # only a case that judged nothing fills it, so linux-verdict
+                      # carries it through and the check says "cancelled", with it.
+                      outputs: [{ name: infra, path: memory-infra }, { name: ran }]
+                      run:
+                        path: bash
+                        args:
+                          - -c
+                          - |
+                            set -uo pipefail
+                            # A signal is not an exit, as in the gates task (#62588,
+                            # #62719): the 25m wrapper's SIGTERM leaves no ran/rc, so
+                            # linux_absent reads the timeout as an outage, not a verdict.
+                            trap 'trap - EXIT; exit 143' TERM INT HUP PIPE
+                            trap 'printf "%s\n" "$?" > ran/rc' EXIT
+                            : > ran/commit
+                            if [ -f pr/.git/HEAD ]; then head -c 64 pr/.git/HEAD > ran/commit; fi
+                            if [ ! -f pr/.git/HEAD ]; then
+                              echo "No pull request head needs judging on this run."
+                              exit 0
+                            fi
+                            inv=pr/.git/inventory
 
-                    case "$rc" in
-                      0)
-                        echo "The committed inventory matches the API of this pull request merged with develop." ;;
-                      1)
-                        echo "::error::The API of this pull request merged with develop differs from docs/api/inventory.json."
-                        echo "          The lines above name each operation added, removed or changed. If the"
-                        echo "          change is intended, regenerate the inventory in this pull request."
-                        exit 1 ;;
-                      137)
-                        reason="$(head -c 1000 "$MEMGUARD/reason" 2>/dev/null || true)"
-                        no_verdict 137 "${reason:-INFRASTRUCTURE, NOT A VERDICT: killed: out of memory - the api-inventory backend and check exited 137, so the API was not checked.}" ;;
-                      75)
-                        # The backend died before /health or took over 180 s. Boot
-                        # develop's own tree (the gates' judge) in the same image to
-                        # tell why: if it starts, the pull request broke its backend
-                        # (pr-gates runs no app tests, so this is where it shows);
-                        # if it gives 75 too, develop is ahead of its newest built
-                        # image (build lag), which is not the pull request's to
-                        # answer. Anything else could not tell: cancelled.
-                        judge="$(cd pr/.git/judge 2>/dev/null && pwd)" || judge=""
-                        if [ -z "$judge" ] || [ ! -f "$judge/scripts/ci/api-inventory-ephemeral.sh" ]; then
-                          no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the backend did not start (exit 75) and there is no develop tree to compare with, so the API was not checked."
-                        fi
-                        echo "The backend did not start (exit 75); booting develop's own tree in the same image to tell why."
-                        MEMORY_GUARD_DIR="$MEMGUARD" MEMORY_GUARD_LABEL="develop's backend, for comparison" \
-                          python -c "$MEMORY_GUARD" bash "$judge/scripts/ci/api-inventory-ephemeral.sh" "$judge" < /dev/null 2>&1
-                        jrc=$?
-                        case "$jrc" in
-                          0|1)
-                            echo "::error::The pull request's backend does not start: it exited 75 before /health, where develop's"
-                            echo "          own tree starts in the same image. The lines above have its output."
-                            exit 1 ;;
-                          75)
-                            echo "api-inventory not judged: neither this pull request's backend nor develop's starts in develop's newest built image (exit 75 both): develop is ahead of that image. The post-merge api-inventory job judges this." ;;
-                          *)
-                            no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the backend did not start (exit 75), and develop's tree, booted to compare, exited ${jrc}, so the cause is unknown and the API was not checked." ;;
-                        esac ;;
-                      *)
-                        no_verdict "$rc" "NO VERDICT: api-inventory-ephemeral.sh exited ${rc} without checking the API (2 is a refusal: see the task's output)." ;;
-                    esac
-        # The check's own ~3m (backend boot and the check), plus the wait for a
-        # remote worker and the image artifact's stream to it (~1.45 GB, ~2m
-        # at 100 Mbit/s, ~6.5m at 30), as #62416's integration step was.
-        timeout: 25m
-        on_failure:
-          <<: *linux_absent
-          params: { LINUX_STEP: api-inventory }
-        on_error:
-          <<: *linux_absent
-          params: { LINUX_STEP: api-inventory }
-      - <<: *linux_verdict
-        input_mapping: { expect: pr-tree }
-        params: { EXPECT: .git/HEAD, LINUX_STEP: api-inventory }
-      - <<: *check_run
-        tags: [thehub]
-        input_mapping: { source: pr }
-        params: { <<: *check_params, JOB: pr-gates, PHASE: end, CONCLUSION: success, NO_COMMIT_OK: "1" }
+                            # NOT JUDGED: said, and the gates' verdict stands (exit 0, no
+                            # reason). Never a pass of the inventory: the post-merge
+                            # api-inventory job judges it in the commit's own image.
+                            if [ -s "$inv/not-judged" ]; then
+                              echo "$(head -c 1000 "$inv/not-judged")"
+                              exit 0
+                            fi
+
+                            no_verdict() {
+                              printf '%s\n' "$2" > memory-infra/reason
+                              echo "::error:: $2"
+                              exit "$1"
+                            }
+
+                            if [ -s "$inv/no-verdict" ]; then
+                              no_verdict 2 "$(head -c 1000 "$inv/no-verdict")"
+                            fi
+                            if [ ! -d "$inv/tree" ]; then
+                              no_verdict 2 "NO VERDICT: pick handed over no merged tree, so the API inventory was not checked."
+                            fi
+                            if [ ! -f "$inv/tree/scripts/ci/api-inventory-ephemeral.sh" ]; then
+                              no_verdict 2 "NO VERDICT: the merged tree has no scripts/ci/api-inventory-ephemeral.sh (TheHub #62487), so its API cannot be checked."
+                            fi
+                            echo "Pull request #$(cat pr/.git/pr-number 2>/dev/null) merged with develop: the API inventory check, in develop's image"
+
+                            tree="$(cd "$inv/tree" && pwd)"
+                            MEMGUARD="$(mktemp -d)"
+                            MEMORY_GUARD_DIR="$MEMGUARD" MEMORY_GUARD_LABEL="the api-inventory backend and check" \
+                              python -c "$MEMORY_GUARD" bash "$tree/scripts/ci/api-inventory-ephemeral.sh" "$tree" < /dev/null 2>&1
+                            rc=$?
+
+                            case "$rc" in
+                              0)
+                                echo "The committed inventory matches the API of this pull request merged with develop." ;;
+                              1)
+                                echo "::error::The API of this pull request merged with develop differs from docs/api/inventory.json."
+                                echo "          The lines above name each operation added, removed or changed. If the"
+                                echo "          change is intended, regenerate the inventory in this pull request."
+                                exit 1 ;;
+                              137)
+                                reason="$(head -c 1000 "$MEMGUARD/reason" 2>/dev/null || true)"
+                                no_verdict 137 "${reason:-INFRASTRUCTURE, NOT A VERDICT: killed: out of memory - the api-inventory backend and check exited 137, so the API was not checked.}" ;;
+                              75)
+                                # The backend died before /health or took over 180 s. Boot
+                                # develop's own tree (the gates' judge) in the same image to
+                                # tell why: if it starts, the pull request broke its backend
+                                # (pr-gates runs no app tests, so this is where it shows);
+                                # if it gives 75 too, develop is ahead of its newest built
+                                # image (build lag), which is not the pull request's to
+                                # answer. Anything else could not tell: cancelled.
+                                judge="$(cd pr/.git/judge 2>/dev/null && pwd)" || judge=""
+                                if [ -z "$judge" ] || [ ! -f "$judge/scripts/ci/api-inventory-ephemeral.sh" ]; then
+                                  no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the backend did not start (exit 75) and there is no develop tree to compare with, so the API was not checked."
+                                fi
+                                echo "The backend did not start (exit 75); booting develop's own tree in the same image to tell why."
+                                MEMORY_GUARD_DIR="$MEMGUARD" MEMORY_GUARD_LABEL="develop's backend, for comparison" \
+                                  python -c "$MEMORY_GUARD" bash "$judge/scripts/ci/api-inventory-ephemeral.sh" "$judge" < /dev/null 2>&1
+                                jrc=$?
+                                case "$jrc" in
+                                  0|1)
+                                    echo "::error::The pull request's backend does not start: it exited 75 before /health, where develop's"
+                                    echo "          own tree starts in the same image. The lines above have its output."
+                                    exit 1 ;;
+                                  75)
+                                    echo "api-inventory not judged: neither this pull request's backend nor develop's starts in develop's newest built image (exit 75 both): develop is ahead of that image. The post-merge api-inventory job judges this." ;;
+                                  *)
+                                    no_verdict 75 "INFRASTRUCTURE, NOT A VERDICT: the backend did not start (exit 75), and develop's tree, booted to compare, exited ${jrc}, so the cause is unknown and the API was not checked." ;;
+                                esac ;;
+                              *)
+                                no_verdict "$rc" "NO VERDICT: api-inventory-ephemeral.sh exited ${rc} without checking the API (2 is a refusal: see the task's output)." ;;
+                            esac
+                # The check's own ~3m (backend boot and the check), plus the wait for a
+                # remote worker and the image artifact's stream to it (~1.45 GB, ~2m
+                # at 100 Mbit/s, ~6.5m at 30), as #62416's integration step was.
+                timeout: 25m
+                on_failure:
+                  <<: *linux_absent
+                  params: { LINUX_STEP: api-inventory }
+                on_error:
+                  <<: *linux_absent
+                  params: { LINUX_STEP: api-inventory }
+              - <<: *linux_verdict
+                input_mapping: { expect: pr-tree }
+                params: { EXPECT: .git/HEAD, LINUX_STEP: api-inventory }
+              - <<: *check_run
+                tags: [thehub]
+                input_mapping: { source: pr }
+                params: { <<: *check_params, JOB: pr-gates, PHASE: end, CONCLUSION: success, NO_COMMIT_OK: "1" }
+            # [TheHub #62655, AC6] Every Hub report here is in a `try:`, as
+            # post-merge's are (#61938, #62349). Build 3193 on #863: `gates` passed
+            # and the check was posted success, then report-to-hub timed out twice,
+            # failed the BUILD and turned the check red; `pick` then skipped the head
+            # as already judged, so a passing PR stayed red. The Hub report is
+            # telemetry; the check, posted from the plan and first in the failure
+            # hooks, is the verdict. A report that does not land is still red in its
+            # own step's log. `test_ci_tools_image.py`.
+            on_success:
+              do:
+                - try:
+                    <<: *hub_report
+                    input_mapping: { source: pr }
+                    params: { <<: *hub_params, STAGE: pr_gates, STATUS: success, TARGET_ENV: pull-request, SCANNED_BRANCH: pull-request, REQUIRE_SOURCE: "1" }
+            on_failure: *pr_gates_on_failure
+            on_error: *pr_gates_on_error
 
   # -- `gate-smoke`: pr-gates' own gates, on develop's head, nightly (TheHub #61613) --
   #

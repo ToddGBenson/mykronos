@@ -277,7 +277,11 @@ def check_pipeline(path: Path) -> tuple[list[str], list[tuple[str, ...]]]:
             marker in body
             for marker in ("mykronos.upload", "/api/ingest/", "/api/oracle/", "/api/patchwork/")
         )
-        has_preflight = any(step.get("task") == "preflight" for step in plan)
+        # [TheHub #63296] Or first in the job's opening `do:`: pr-gates runs
+        # its plan as two parts (choosing, then judging `across` pick's list),
+        # and its preflight opens the first.
+        opening = (plan[0].get("do") or []) if plan and isinstance(plan[0], dict) else []
+        has_preflight = any(step.get("task") == "preflight" for step in [*plan, *opening])
         if talks and not has_preflight:
             problems.append(f"{name}:{job_name} PS-2 reports to Mykronos without a preflight probe")
 
