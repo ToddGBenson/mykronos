@@ -576,9 +576,14 @@ was killed; check nothing is running and remove the lock directory.
    this mode, the Hub is not written to, and the attempts memo is untouched.
    `-DryRun -WhatIf` shows what it would register without registering it.
 
-2. Optional, for the Hub record and incidents: put an agent Hub credential
-   (never the admin token) in `$HOME\.mykronos-agents\mykronos-auto-deploy-hub.token`.
-   Without it, Live runs still deploy and log; they are just not reported to
+2. Optional, for the Hub record and incidents: the watcher's own scoped Hub
+   credential (`hsc_`, TheHub's `auto-deploy-report` scope, never the admin
+   token) in `$HOME\.mykronos-agents\mykronos-auto-deploy-hub.credential`, sent
+   as `X-Hub-Credential` (TheHub #62803). It reaches the watcher's three Hub
+   operations only and expires after at most 90 days, so it is re-minted with
+   the other sprint-end credentials. Without it the watcher falls back to
+   `mykronos-auto-deploy-hub.token` if that file exists (the rollback path),
+   and otherwise Live runs still deploy and log; they are just not reported to
    the Hub. The story-lifecycle record of a deploy is `deploy.ps1`'s own
    recorder (`MYKRONOS_DEPLOY_RECORDER` in `backend/.env`, task from
    TheHub #61046), which runs on any confirmed deploy, hand or scheduled.
