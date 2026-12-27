@@ -22,7 +22,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +51,7 @@ class Deadline:
         self.seconds = seconds
         self._ends = _clock() + seconds
         self._over = threading.Event()
+        self._stopped = threading.Event()
         self._lock = threading.Lock()
         self._reading: list[duckdb.DuckDBPyConnection] = []
 
@@ -58,7 +59,9 @@ class Deadline:
         return max(0.0, self._ends - _clock())
 
     def check(self) -> None:
-        if self.remaining() <= 0:
+        # `_stopped` as well as the clock: once a read may have been interrupted
+        # nothing passes, even if the wait ended a moment before the clock did.
+        if self._stopped.is_set() or self.remaining() <= 0:
             raise EvaluationStoppedError(f"the evaluation passed its {self.seconds:g} s")
 
     @contextmanager
@@ -75,9 +78,13 @@ class Deadline:
     def _stop_when_due(self) -> None:
         self._over.wait(self.remaining())
         while not self._over.is_set():
+            self._stopped.set()  # before the first interrupt
             with self._lock:
                 for con in self._reading:
-                    con.interrupt()
+                    # One that cannot be interrupted must not end the stop for
+                    # the others: DuckDB raises on a connection that is closed.
+                    with suppress(duckdb.Error):
+                        con.interrupt()
             self._over.wait(_REPEAT_SECONDS)
 
     def opened(self, con: duckdb.DuckDBPyConnection) -> None:
