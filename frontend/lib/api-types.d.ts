@@ -3012,9 +3012,17 @@ export interface paths {
          *
          *     **Fails closed, and says why.** No recorded decision for the commit, an
          *     unknown or disputed baseline, or an evaluation error is `allow: false`
-         *     with a named `reasons[].code`, always 200: a caller must read `allow`,
+         *     with a named `reasons[].code` and a 200: a caller must read `allow`,
          *     and must treat a non-200, an unparseable body or a missing `allow` as a
          *     refusal too.
+         *
+         *     **Bounded, one evaluation at a time** (TheHub #63535). An evaluation that
+         *     does not finish in 45 seconds is stopped and answered with a 503 whose
+         *     `detail.code` is `evaluation_timed_out`. A question asked while another is
+         *     being evaluated waits its turn inside the same 45 seconds; if that one is
+         *     still running at the end of them, the answer is a 503
+         *     `evaluation_in_progress` and nothing new was started. Neither carries a
+         *     verdict.
          *
          *     Both scores are measured over one findings snapshot, now, so a CVE
          *     published since the deployed commit was scanned moves both equally.
@@ -7734,6 +7742,28 @@ export interface components {
             code: string;
             /** Message */
             message: string;
+        };
+        /**
+         * DeployGateUnanswered
+         * @description Why the deploy gate gave no verdict (TheHub #63535).
+         */
+        DeployGateUnanswered: {
+            /**
+             * Code
+             * @description `evaluation_timed_out`: the evaluation did not finish in time and was stopped. `evaluation_in_progress`: an earlier one is still running, so this question started none.
+             */
+            code: string;
+            /** Message */
+            message: string;
+            /**
+             * Running Since
+             * @description When the evaluation that is still running started, if one is.
+             */
+            running_since?: string | null;
+        };
+        /** DeployGateUnansweredOut */
+        DeployGateUnansweredOut: {
+            detail: components["schemas"]["DeployGateUnanswered"];
         };
         /** DeployIn */
         DeployIn: {
@@ -19128,6 +19158,15 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Nothing was judged: no verdict, and never a pass. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeployGateUnansweredOut"];
+                };
+            };
         };
     };
     deploy_gate_record_api_oracle_deploy_gate_post: {
@@ -19159,6 +19198,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Nothing was judged: no verdict, and never a pass. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeployGateUnansweredOut"];
                 };
             };
         };
