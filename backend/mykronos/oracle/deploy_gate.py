@@ -196,8 +196,9 @@ EVALUATION_IN_PROGRESS = "evaluation_in_progress"
 #: How long one question may take, waiting for an earlier one included, and
 #: how much longer the route waits for a stopped evaluation to unwind. Together
 #: well inside the 60 s deploy.ps1 and AutoDeploy.ps1 wait, so the server is
-#: always the first to give up and what it says is heard. It normally answers
-#: in seconds; this is a stop, not a target.
+#: the first to give up and what it says is heard, unless the token check and
+#: the cache key, which come before this clock starts, take the other ten. It
+#: normally answers in seconds; this is a stop, not a target.
 DEADLINE_SECONDS = 45.0
 ANSWER_GRACE_SECONDS = 5.0
 
@@ -1432,6 +1433,11 @@ def evaluate(
                     )
                 return float(scratch.candidate_score) - float(scratch.baseline_score or 0.0)
 
+            # A recorded question already past its deadline writes nothing. One
+            # that passes it from here on may still settle the ledger or set the
+            # latch: true of what runs now, and never a pass.
+            if record and deadline is not None:
+                deadline.check()
             creep = settle_creep(db, repo_full_name, d, measure=measure, write=record)
             gate.accepted_creep = round(creep, 2)
             if fresh.recommendation not in BANDS:

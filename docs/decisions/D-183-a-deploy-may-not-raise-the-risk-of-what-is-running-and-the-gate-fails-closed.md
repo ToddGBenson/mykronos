@@ -157,8 +157,12 @@ whenever a CVE is published.
    decision. An evaluation that does not finish in 45 seconds is stopped, and
    one is evaluated at a time (TheHub #63535): both answer 503 with
    `evaluation_timed_out` or `evaluation_in_progress` and no verdict. Not a
-   200 refusal, because nothing was judged: `deploy.ps1` stops on a refusal
-   but keeps polling a gate it could not ask.
+   200 refusal, because nothing was judged. `deploy.ps1` refuses either way:
+   a 503 to its first question is `risk_unasked` at once. The difference is
+   inside its wait for a commit nothing has scored yet, where a poll that got
+   no answer is asked again and a refusal ends the wait. A stopped evaluation
+   records no pending rise; a recorded question (the POST) stopped late may
+   already have settled the ledger or set the latch, from what runs now.
 10. **The baseline is what runs.** The deploy host names D from the running
    container's build stamp (`MYKRONOS_BUILD_SHA`; TheHub's `HUB_BUILD_SHA`).
    For this platform's own repository the backend answering is the

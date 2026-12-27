@@ -974,7 +974,8 @@ def _deploy_gate_flight(request: Request) -> SingleFlight:
 
 def _gate_unanswered(code: str, flight: SingleFlight | None) -> HTTPException:
     """No verdict, said as a 503 and not as a refusal: nothing was judged.
-    deploy.ps1 stops on a refusal but keeps polling a gate it could not ask."""
+    deploy.ps1 refuses on either, but while it waits for a first decision a
+    refusal ends the wait and a poll that went unanswered does not."""
     running = flight.running if flight is not None else None
     since = running.since.isoformat(timespec="seconds") + "Z" if running is not None else None
     if code == deploy_gate.EVALUATION_IN_PROGRESS:
