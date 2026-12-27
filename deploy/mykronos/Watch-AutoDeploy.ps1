@@ -286,8 +286,9 @@ function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha) {
 function Invoke-GateClock([string]$Outcome, $Ratchet, [DateTime]$NowUtc) {
     # Reads gate.json, counts this tick's question (Step-GateHealth) and says
     # so once when the gate has given no verdict for an hour: JSONL always,
-    # the Hub in Live. A Hub that could not be told is told on the next tick.
-    # Returns the clock, for the decision line.
+    # the Hub in Live. A Hub that was not told, because it could not be or
+    # because this is a DryRun, is told on the next Live tick: both modes keep
+    # one gate.json. Returns the clock, for the decision line.
     $prev = $null
     try {
         if (Test-Path -LiteralPath $gateFile) { $prev = Get-Content -LiteralPath $gateFile -Raw | ConvertFrom-Json }
@@ -303,8 +304,8 @@ function Invoke-GateClock([string]$Outcome, $Ratchet, [DateTime]$NowUtc) {
                 -Title 'MyKronos deploy gate has not answered for over an hour' -Detail (
                 "$detail The gate fails closed, so nothing deploys until it answers. Read the backend's log for " +
                 "'Deploy gate gave no verdict' and the gate_* inputs in decisions.jsonl in $StateDir.")
-            if ("$incident" -like 'not opened*') { $gate.Alerted = $false }
         }
+        if ($Mode -ne 'Live' -or "$incident" -like 'not opened*') { $gate.Alerted = $false }
         Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'gate_unanswered'; mode = $Mode; reason = $Outcome
             detail = $detail; incident = $incident }
         Write-Host "GATE UNANSWERED since $($gate.UnansweredSince)" -ForegroundColor Red
