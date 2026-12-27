@@ -505,6 +505,242 @@ Describe 'Get-RatchetAnswer asks with validated, escaped shas (D-183)' {
     }
 }
 
+Describe 'the watcher says what the deploy gate did (TheHub #63535)' {
+    BeforeAll {
+        $script:GateEnv = Join-Path $TestDrive 'gate.env'
+        Set-Content -LiteralPath $script:GateEnv -Value 'MYKRONOS_VIEWER_TOKEN=not-a-real-token'
+        $script:WatchPs1Gate = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Watch-AutoDeploy.ps1') -Raw
+
+        function Open-Port {
+            $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+            $l.Start()
+            return $l
+        }
+        function Invoke-GateAnswering([int]$Status, [string]$Body) {
+            # A real HTTP answer, so the reading of a non-200 body is the one
+            # PowerShell gives and not a mock's idea of it.
+            $listener = Open-Port
+            $job = Start-ThreadJob -ArgumentList $listener, $Status, $Body -ScriptBlock {
+                param($Listener, $Status, $Body)
+                $client = $Listener.AcceptTcpClient()
+                $stream = $client.GetStream()
+                $null = $stream.Read([byte[]]::new(65536), 0, 65536)
+                $bytes = [Text.Encoding]::UTF8.GetBytes("HTTP/1.1 $Status X`r`nContent-Type: application/json`r`n" +
+                    "Content-Length: $([Text.Encoding]::UTF8.GetByteCount($Body))`r`nConnection: close`r`n`r`n$Body")
+                $stream.Write($bytes, 0, $bytes.Length)
+                $client.Close()
+            }
+            try {
+                return Get-RatchetAnswer -Sha $script:H -Deployed $script:Prev -EnvPath $script:GateEnv `
+                    -PlatformUrl "http://127.0.0.1:$($listener.LocalEndpoint.Port)" -TimeoutSec 20
+            } finally {
+                $listener.Stop()
+                $job | Remove-Job -Force
+            }
+        }
+        function Get-GateDecision($Ratchet) {
+            $in = Get-GreenInput; $in.Ratchet = $Ratchet
+            return Get-AutoDeployDecision @in
+        }
+    }
+
+    It 'names a gate that never answers as a timeout, with the seconds it waited' {
+        # The connection is accepted by the backlog and no byte ever comes back.
+        $listener = Open-Port
+        try {
+            $r = Get-RatchetAnswer -Sha $script:H -Deployed $script:Prev -EnvPath $script:GateEnv `
+                -PlatformUrl "http://127.0.0.1:$($listener.LocalEndpoint.Port)" -TimeoutSec 2
+        } finally { $listener.Stop() }
+        $d = Get-GateDecision $r
+        $d.Action | Should -Be 'Skip'
+        $d.Execute | Should -BeFalse
+        $d.Reason | Should -Be 'ratchet_timed_out'
+        $d.Detail | Should -Match 'deploy gate timed out after [23] s'
+        $d.Detail | Should -Not -Match 'could not be asked'
+    }
+
+    It 'names an evaluation the server stopped as a timeout, not a refusal' {
+        $r = Invoke-GateAnswering 503 '{"detail":{"code":"evaluation_timed_out","message":"Stopped after 45 s."}}'
+        $d = Get-GateDecision $r
+        $d.Reason | Should -Be 'ratchet_timed_out'
+        $d.Detail | Should -Match 'deploy gate timed out after \d+ s'
+        $d.Detail | Should -Match 'Stopped after 45 s'
+    }
+
+    It 'says when its last question is still running on the server, so it started no new one' {
+        $r = Invoke-GateAnswering 503 '{"detail":{"code":"evaluation_in_progress","message":"The evaluation of fcdfff150ad0 is still running."}}'
+        $d = Get-GateDecision $r
+        $d.Action | Should -Be 'Skip'
+        $d.Reason | Should -Be 'ratchet_in_progress'
+        $d.Detail | Should -Match 'still running'
+        $d.Detail | Should -Match 'no new one was started'
+    }
+
+    It 'keeps ratchet_unread for a gate that could not be reached, and names the cause' {
+        $listener = Open-Port; $port = $listener.LocalEndpoint.Port; $listener.Stop()
+        $r = Get-RatchetAnswer -Sha $script:H -Deployed $script:Prev -EnvPath $script:GateEnv `
+            -PlatformUrl "http://127.0.0.1:$port" -TimeoutSec 20
+        $d = Get-GateDecision $r
+        $d.Reason | Should -Be 'ratchet_unread'
+        $d.Detail | Should -Match 'ConnectionError'
+
+        (Get-GateDecision (Invoke-GateAnswering 502 'bad gateway')).Detail | Should -Match 'HTTP 502'
+        (Get-GateDecision (Invoke-GateAnswering 401 '{"detail":"no"}')).Detail | Should -Match 'HTTP 401'
+        $none = Join-Path $TestDrive 'none.env'; Set-Content -LiteralPath $none -Value 'OTHER=1'
+        (Get-GateDecision (Get-RatchetAnswer -Sha $script:H -EnvPath $none)).Detail | Should -Match 'no MYKRONOS_ADMIN_TOKEN'
+    }
+
+    It 'never puts the token in what it says about a failure' {
+        $odd = Join-Path $TestDrive 'odd.env'
+        Set-Content -LiteralPath $odd -Value "MYKRONOS_VIEWER_TOKEN=sekret$([char]0x01)value"
+        $r = Get-RatchetAnswer -Sha $script:H -Deployed $script:Prev -EnvPath $odd -PlatformUrl 'http://127.0.0.1:9' -TimeoutSec 5
+        $d = Get-GateDecision $r
+        $d.Reason | Should -BeIn @('ratchet_unread', 'ratchet_timed_out')
+        ($r | ConvertTo-Json -Compress) + $d.Detail | Should -Not -Match 'sekret'
+    }
+
+    It 'does not call a gate it never asked unanswered: there was no promoted sha to ask about' {
+        $in = Get-GreenInput; $in.PromotedSha = $null; $in.Ratchet = $null
+        $d = Get-AutoDeployDecision @in
+        $d.Reason | Should -Be 'no_promoted_build'
+        @($d.Reasons.Code) | Should -Contain 'ratchet_not_asked'
+        @($d.Reasons.Code) | Should -Not -Contain 'ratchet_unread'
+    }
+
+    It 'never reads any of it as a pass' {
+        foreach ($outcome in @('timed_out', 'in_progress', 'unread', 'allow', $null)) {
+            $d = Get-GateDecision ([pscustomobject]@{ Outcome = $outcome; Detail = 'x'; Seconds = 1 })
+            $d.Action | Should -Be 'Skip'
+            $d.Checks | Should -Not -Contain 'ratchet_allows'
+        }
+    }
+}
+
+Describe 'the gate''s silence has its own clock (TheHub #63535)' {
+    BeforeAll {
+        $script:T0 = [DateTime]::SpecifyKind([DateTime]'2026-12-22T03:20:00', 'Utc')
+        function Invoke-GateTick($State, [int]$Minute, [string]$Outcome) {
+            return Step-GateHealth -Previous $State -Outcome $Outcome -NowUtc $script:T0.AddMinutes($Minute)
+        }
+        function Get-RoundTrip($State) { return ($State | ConvertTo-Json | ConvertFrom-Json) }
+    }
+
+    It 'alerts once when no question was answered for an hour, naming the last answer' {
+        $s = Invoke-GateTick $null 0 'answered'
+        $alerts = @()
+        foreach ($m in 10, 20, 30, 40, 50, 60, 70, 80, 90) {
+            $s = Invoke-GateTick (Get-RoundTrip $s) $m 'timed_out'
+            if ($s.Alert) { $alerts += $m }
+        }
+        $alerts | Should -Be @(70)
+        $s.LastAnswerAt | Should -Be '2026-12-22T03:20:00Z'
+        $s.UnansweredSince | Should -Be '2026-12-22T03:30:00Z'
+        $s.Asks | Should -Be 9
+    }
+
+    It 'counts every way of not answering as one silence' {
+        $s = $null
+        foreach ($t in @(0, 'timed_out'), @(20, 'in_progress'), @(40, 'unread')) { $s = Invoke-GateTick $s $t[0] $t[1]; $s.Alert | Should -BeFalse }
+        (Invoke-GateTick $s 60 'timed_out').Alert | Should -BeTrue
+        $s.LastAnswerAt | Should -BeNullOrEmpty
+    }
+
+    It 'is cleared by any answer, and re-arms' {
+        $s = $null
+        foreach ($m in 0, 10, 20, 30, 40, 50) { $s = Invoke-GateTick $s $m 'timed_out' }
+        $s = Invoke-GateTick $s 60 'answered'
+        $s.Alert | Should -BeFalse
+        $s.UnansweredSince | Should -BeNullOrEmpty
+        $hit = @()
+        foreach ($m in 70, 80, 90, 100, 110, 120, 130, 140) { $s = Invoke-GateTick $s $m 'timed_out'; if ($s.Alert) { $hit += $m } }
+        $hit | Should -Be @(130)
+    }
+
+    It 'neither counts nor forgets while there is nothing to ask about' {
+        $s = Invoke-GateTick $null 0 'answered'
+        foreach ($m in 10, 200, 400) { $s = Invoke-GateTick $s $m 'not_asked'; $s.Alert | Should -BeFalse }
+        $s.LastAnswerAt | Should -Be '2026-12-22T03:20:00Z'
+        # One failure after a long gap (a night off, a reboot) is not an hour of silence.
+        (Invoke-GateTick $s 410 'unread').Alert | Should -BeFalse
+    }
+
+    It 'needs three unanswered questions, not two either side of a night asleep' {
+        $s = Invoke-GateTick $null 0 'unread'
+        $s = Invoke-GateTick $s 480 'unread'
+        $s.Alert | Should -BeFalse
+        (Invoke-GateTick $s 490 'unread').Alert | Should -BeTrue
+    }
+
+    It 'is the only alert for it: the headline streak leaves the gate''s silence alone' {
+        foreach ($r in 'ratchet_timed_out', 'ratchet_in_progress', 'ratchet_unread', 'ratchet_not_asked') {
+            $s = $null
+            foreach ($i in 1..8) { $s = Step-AutoDeployStreak -Previous $s -Reason $r; $s.Alert | Should -BeFalse }
+        }
+        # A refusal is an answer, and stays the streak's.
+        $s = $null; $hit = $false
+        foreach ($i in 1..6) { $s = Step-AutoDeployStreak -Previous $s -Reason 'ratchet_refused'; if ($s.Alert) { $hit = $true } }
+        $hit | Should -BeTrue
+    }
+}
+
+Describe 'the watcher keeps the gate''s clock and opens its incident (TheHub #63535)' {
+    BeforeAll {
+        $script:WatchPath = Join-Path $PSScriptRoot '..\Watch-AutoDeploy.ps1'
+        $ast = [Management.Automation.Language.Parser]::ParseFile($script:WatchPath, [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-GateClock' }, $true)
+        if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
+        $script:WatchPs1Clock = Get-Content -LiteralPath $script:WatchPath -Raw
+        function Open-DeployIncident { param($Ref, $Title, $Detail, $Severity) $script:Opened += @{ Ref = $Ref; Title = $Title; Detail = $Detail }; return $script:HubSays }
+    }
+    BeforeEach {
+        $script:Opened = @(); $script:HubSays = 'opened: #1'
+        $gateFile = Join-Path $TestDrive "gate-$([guid]::NewGuid()).json"
+        $jsonl = Join-Path $TestDrive "gate-$([guid]::NewGuid()).jsonl"
+        $StateDir = "$TestDrive"; $Mode = 'Live'
+        $t = [DateTime]::SpecifyKind([DateTime]'2026-12-22T03:20:00', 'Utc')
+        $silent = [pscustomobject]@{ Outcome = 'timed_out'; Detail = 'no answer inside 60 s'; Seconds = 60 }
+    }
+
+    It 'opens one incident that names the gate and its last answer, whatever the headline is' {
+        $null = Invoke-GateClock -Outcome 'answered' -Ratchet $null -NowUtc $t
+        foreach ($m in 10, 20, 30, 40, 50, 60, 70, 80) { $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes($m) }
+        $script:Opened.Count | Should -Be 1
+        $script:Opened[0].Ref | Should -Be 'mykronos-auto-deploy:gate-unanswered'
+        $script:Opened[0].Detail | Should -Match 'GET /api/oracle/deploy-gate'
+        $script:Opened[0].Detail | Should -Match 'Last answer: 2026-12-22T03:20:00Z'
+        $lines = @(Get-Content -LiteralPath $jsonl | ForEach-Object { $_ | ConvertFrom-Json })
+        $lines.Count | Should -Be 1
+        $lines[0].event | Should -Be 'gate_unanswered'
+    }
+
+    It 'tries again on the next tick when the Hub could not be told' {
+        foreach ($m in 0, 20, 40) { $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes($m) }
+        $script:HubSays = 'not opened: the Hub is down'
+        $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes(60)
+        $script:HubSays = 'opened: #2'
+        $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes(70)
+        $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes(80)
+        $script:Opened.Count | Should -Be 2
+    }
+
+    It 'tells the Hub nothing in DryRun' {
+        $Mode = 'DryRun'
+        foreach ($m in 0, 20, 40, 60, 70) { $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes($m) }
+        $script:Opened.Count | Should -Be 0
+        @(Get-Content -LiteralPath $jsonl).Count | Should -Be 1
+    }
+
+    It 'is ticked on every ask, before the decision can leave early, and logged beside it' {
+        $ask = $script:WatchPs1Clock.IndexOf('$ratchet = Get-RatchetAnswer')
+        $clock = $script:WatchPs1Clock.IndexOf('Invoke-GateClock -Outcome $gateOutcome')
+        $early = $script:WatchPs1Clock.IndexOf("reason = 'attempts_unread'")
+        $ask | Should -BeGreaterThan 0
+        $clock | Should -BeGreaterThan $ask
+        $clock | Should -BeLessThan $early
+        foreach ($k in 'gate_outcome = ', 'gate_seconds = ', 'gate_last_answer_at = ') { $script:WatchPs1Clock | Should -Match $k }
+    }
+}
+
 Describe 'Get-AutoDeployOutcome' {
     It 'is success on exit 0 healthy on the new sha' {
         $o = Get-AutoDeployOutcome -Code 0 -HealthyOnNew $true -HealthyOnPrevious $false -PreviousKnown $true
