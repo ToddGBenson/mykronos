@@ -154,7 +154,11 @@ whenever a CVE is published.
    message and an `error_id`; the detail is in the backend log, never in the
    response. A commit prefix is resolved to the one full sha the lake knows
    before its decision is read, so a prefix cannot borrow another commit's
-   decision.
+   decision. An evaluation that does not finish in 45 seconds is stopped, and
+   one is evaluated at a time (TheHub #63535): both answer 503 with
+   `evaluation_timed_out` or `evaluation_in_progress` and no verdict. Not a
+   200 refusal, because nothing was judged: `deploy.ps1` stops on a refusal
+   but keeps polling a gate it could not ask.
 10. **The baseline is what runs.** The deploy host names D from the running
    container's build stamp (`MYKRONOS_BUILD_SHA`; TheHub's `HUB_BUILD_SHA`).
    For this platform's own repository the backend answering is the
@@ -166,8 +170,10 @@ whenever a CVE is published.
 11. **deploy.ps1 and the watcher use it.** `deploy.ps1` asks the ratchet and
    stops before anything is pulled on anything but an explicit allow; the
    pre-move refusal kinds are `risk_refused`, `risk_not_judged`,
-   `risk_unasked`. `AutoDeploy.ps1`'s decision skips with `ratchet_unread` or
-   `ratchet_refused`, and validates and URL-escapes both shas before asking.
+   `risk_unasked`. `AutoDeploy.ps1`'s decision skips with `ratchet_refused`,
+   or with a reason of its own for a gate that gave no verdict (`ratchet_unread`
+   and, since TheHub #63535, `ratchet_timed_out`, `ratchet_in_progress` and
+   `ratchet_not_asked`), and validates and URL-escapes both shas before asking.
    `-Force` still ships and still requires `-ForceReason`, recorded before
    the pull; it is the operator's alone, and agents never pass it.
    `-PlatformUrl` accepts only `http://127.0.0.1:8100`: since the gate fails

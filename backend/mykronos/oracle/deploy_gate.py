@@ -19,7 +19,8 @@ against the commit R is running now (the *baseline*, D):
     (`no_worse_while_latched`), which is rule (a); the latch adds no refusal
     of its own;
 (c) the gate FAILS CLOSED: no decision for C, an unknown baseline, or an
-    evaluation that could not be completed is a refusal with a named reason;
+    evaluation that could not be completed is a refusal with a named reason,
+    and one that did not finish in time is no answer at all (`DEADLINE_SECONDS`);
 (d) a fix that lowers the score is allowed while R is still No-Go (unlatched).
 
 WHICH REPOSITORIES. For now only this platform's own, and only while the
@@ -147,6 +148,7 @@ from mykronos.oracle.engine import (
     finding_band_terms,
     kev_boost,
 )
+from mykronos.oracle.gate_deadline import Deadline, EvaluationStoppedError
 from mykronos.oracle.policy import Policy
 from mykronos.schemas import utcnow
 from mykronos.threat_intel import extract_cve
@@ -185,6 +187,19 @@ EVALUATION_FAILED = "evaluation_failed"
 SCORE_RAISED = "score_raised"
 INTRODUCED_BLOCKING = "introduced_blocking"
 NOT_ENFORCEABLE = "not_enforceable"
+
+# What a 503 from the route says: nothing was judged, so there is no verdict to
+# refuse or allow with (TheHub #63535). AutoDeploy.ps1 keys on both.
+EVALUATION_TIMED_OUT = "evaluation_timed_out"
+EVALUATION_IN_PROGRESS = "evaluation_in_progress"
+
+#: How long one question may take, waiting for an earlier one included, and
+#: how much longer the route waits for a stopped evaluation to unwind. Together
+#: well inside the 60 s deploy.ps1 and AutoDeploy.ps1 wait, so the server is
+#: always the first to give up and what it says is heard. It normally answers
+#: in seconds; this is a stop, not a target.
+DEADLINE_SECONDS = 45.0
+ANSWER_GRACE_SECONDS = 5.0
 
 # Allow codes, so an allow says which rule let it through.
 NOT_RAISED = "not_raised"
@@ -1316,9 +1331,11 @@ def evaluate(
     *,
     self_build_sha: str = "",
     record: bool = False,
+    deadline: Deadline | None = None,
 ) -> DeployGate:
-    """Judge a deploy of `commit` over the running baseline. Never raises:
-    anything that goes wrong is a refusal that names it (rule (c)).
+    """Judge a deploy of `commit` over the running baseline. Anything that
+    goes wrong is a refusal that names it (rule (c)); the one thing raised is
+    `EvaluationStoppedError`, when `deadline` passed before there was a verdict.
 
     Writes nothing unless `record` (TheHub #62760): only then does it latch,
     settle the creep ledger and record an allowed rise as pending."""
@@ -1439,6 +1456,8 @@ def evaluate(
                 commit_sha=d if gate.direction == "rollback" else c, source="deploy_gate",
             ):
                 gate.latch = read_latch(db, repo_full_name)
+    except EvaluationStoppedError:
+        raise
     except Exception:  # rule (c): any failure is a refusal, never a pass
         gate.error_id = uuid.uuid4().hex[:12]
         logger.exception(
@@ -1450,6 +1469,12 @@ def evaluate(
             f"error id {gate.error_id}."
         )
         gate.candidate_score = gate.baseline_score = gate.score_delta = None
+
+    # A stopped read can be swallowed below here, where missing evidence reads
+    # as "introduced", so an evaluation that ran over concludes nothing. Before
+    # the verdict and before `record_pending`: it leaves no pending rise either.
+    if deadline is not None:
+        deadline.check()
 
     gate.introduced_blocking_ids = blocking
     outcome = judge(

@@ -229,11 +229,23 @@ class TestOneEvaluationAtATime:
     def test_the_same_question_at_once_is_judged_once(
         self, scanned, viewer_auth, monkeypatch
     ) -> None:
+        from mykronos.oracle.gate_deadline import SingleFlight
+
         seen = self._counted(monkeypatch)
+        kept: list[int] = []
+        end = SingleFlight.end
+
+        def ending(self: Any) -> None:
+            kept.append(len(scanned.app.state.deploy_gate_cache))
+            end(self)
+
+        monkeypatch.setattr(SingleFlight, "end", ending)
         with ThreadPoolExecutor(2) as pool:
             answers = list(pool.map(lambda sha: _gate(scanned, viewer_auth, sha), [C, C]))
         assert answers[0] == answers[1]
         assert seen["calls"] == 1, seen
+        # The answer is there before the turn passes on, not a moment after.
+        assert kept == [1, 1], kept
 
 
 class TestTheStopReachesOnlyTheGatesOwnReads:

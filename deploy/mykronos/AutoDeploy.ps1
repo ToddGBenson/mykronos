@@ -28,9 +28,17 @@
       running_unread        the running image's sha could not be read, so
                             there would be nothing to roll back to
       already_running       production already runs the promoted sha
-      ratchet_unread        the deploy ratchet (D-183) could not be asked
-                            about the promoted sha over the running one:
-                            fail closed, a skip and never a pass
+      ratchet_timed_out     the deploy ratchet (D-183) was asked about the
+                            promoted sha over the running one and gave no
+                            verdict in time: the server stopped the
+                            evaluation, or the watcher's own wait ran out
+      ratchet_in_progress   an earlier evaluation is still running on the
+                            server, so this tick's question started none
+      ratchet_unread        the ratchet could not be asked (no token, no
+                            connection, an HTTP error); the detail says which
+      ratchet_not_asked     there was no promoted sha to ask about; never
+                            the headline (no_promoted_build is)
+                            All four fail closed: a skip and never a pass
       ratchet_refused       the ratchet refused it (score raised, an
                             introduced critical or high, a latched No-Go,
                             no decision yet); deploy.ps1 would refuse too
@@ -422,7 +430,9 @@ function Step-AutoDeployStreak {
         sealed Vault, an unreadable Docker) says so once instead of skipping
         silently forever. Waiting states are not blocking: ready, quiet
         hours, already running, already attempted, waiting for promote,
-        waiting for the stored verdict (verdict_pending).
+        waiting for the stored verdict (verdict_pending). Nor is a deploy
+        gate that gives no verdict: Step-GateHealth reports that, on a clock
+        a changing headline does not reset.
         Returns the new streak (Reason, Count, Alerted) and Alert: $true on
         exactly the tick the count reaches Threshold, once per streak.
     #>
@@ -431,7 +441,8 @@ function Step-AutoDeployStreak {
         [AllowNull()][string]$Reason,
         [int]$Threshold = 6
     )
-    $waiting = @('ready', 'quiet_hours', 'already_running', 'already_attempted', 'main_ahead_of_promote', 'verdict_pending')
+    $waiting = @('ready', 'quiet_hours', 'already_running', 'already_attempted', 'main_ahead_of_promote', 'verdict_pending',
+        'ratchet_timed_out', 'ratchet_in_progress', 'ratchet_unread', 'ratchet_not_asked')
     if (-not $Reason -or $waiting -contains $Reason) {
         return [pscustomobject]@{ Reason = $Reason; Count = 0; Alerted = $false; Alert = $false }
     }
@@ -444,6 +455,57 @@ function Step-AutoDeployStreak {
     $alert = ($count -ge $Threshold -and -not $alerted)
     if ($alert) { $alerted = $true }
     return [pscustomobject]@{ Reason = $Reason; Count = $count; Alerted = $alerted; Alert = $alert }
+}
+
+function Get-RatchetOutcome {
+    <#
+        PURE. What asking the deploy gate came to, from Get-RatchetAnswer's
+        return: 'answered' (a verdict, a refusal included), 'timed_out',
+        'in_progress', 'unread' (asked or not, no verdict and no better
+        name), or 'not_asked' (no promoted sha to ask about).
+    #>
+    param([AllowNull()][object]$Ratchet, [AllowNull()][AllowEmptyString()][string]$PromotedSha)
+    if ($null -ne $Ratchet -and $Ratchet.PSObject.Properties.Name -contains 'allow') { return 'answered' }
+    if ("$PromotedSha".Trim() -notmatch '^[0-9a-f]{40}$') { return 'not_asked' }
+    if ($null -ne $Ratchet -and $Ratchet.Outcome -in @('timed_out', 'in_progress')) { return [string]$Ratchet.Outcome }
+    return 'unread'
+}
+
+function Step-GateHealth {
+    <#
+        PURE. The clock on the deploy gate's silence (TheHub #63535). The
+        streak above counts one HEADLINE, so a silent gate went unreported
+        for hours under main_ahead_of_promote, and again while it alternated
+        with verdict_unjudged. This counts the gate's own answers.
+
+        Any verdict ends the silence. A tick with nothing to ask about
+        changes nothing. Alert is $true once per silence: at least MinAsks
+        questions in a row unanswered, the first AlertAfterMinutes ago or
+        more (two failures either side of a night asleep are not an hour).
+    #>
+    param(
+        [AllowNull()][object]$Previous,
+        [Parameter(Mandatory = $true)][string]$Outcome,
+        [Parameter(Mandatory = $true)][DateTime]$NowUtc,
+        [int]$AlertAfterMinutes = 60,
+        [int]$MinAsks = 3
+    )
+    $stamp = { param($At) if ($At) { $At.ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null } }
+    $last = ConvertTo-UtcTime $Previous.LastAnswerAt
+    $since = ConvertTo-UtcTime $Previous.UnansweredSince
+    $asks = [int]$Previous.Asks
+    $alerted = [bool]$Previous.Alerted
+    $alert = $false
+    if ($Outcome -eq 'answered') {
+        $last = $NowUtc; $since = $null; $asks = 0; $alerted = $false
+    } elseif ($Outcome -ne 'not_asked') {
+        if (-not $since) { $since = $NowUtc }
+        $asks++
+        $alert = (-not $alerted -and $asks -ge $MinAsks -and ($NowUtc - $since).TotalMinutes -ge $AlertAfterMinutes)
+        if ($alert) { $alerted = $true }
+    }
+    return [pscustomobject]@{ LastAnswerAt = (& $stamp $last); UnansweredSince = (& $stamp $since)
+        Asks = $asks; Alerted = $alerted; Alert = $alert }
 }
 
 function Get-AutoDeployDecision {
@@ -478,8 +540,9 @@ function Get-AutoDeployDecision {
         # $null (could not ask) is a skip: no deploy without a way back.
         [AllowNull()][object]$RollbackAvailable = $null,
         # The deploy ratchet's answer (D-183): an object with .allow and
-        # .reasons, as GET /api/oracle/deploy-gate returns it, or $null when
-        # it could not be asked. Only allow = true and verdict = 'allow' pass.
+        # .reasons, as GET /api/oracle/deploy-gate returns it; or what
+        # Get-RatchetAnswer says when it gave no verdict (.Outcome, .Detail,
+        # .Seconds), or $null. Only allow = true and verdict = 'allow' pass.
         [AllowNull()][object]$Ratchet = $null,
         # [TheHub #62774] $true when the forward deploy takes deploy.ps1
         # -Fast (the watcher passes -not $NoFast). Then the two answers
@@ -549,9 +612,19 @@ function Get-AutoDeployDecision {
     }
     # 2b. Would the ratchet let it replace what runs (D-183). Fail closed: an
     #     unread ratchet is a skip of its own, never a pass.
-    if ($null -eq $Ratchet -or -not ($Ratchet.PSObject.Properties.Name -contains 'allow')) {
+    $asked = Get-RatchetOutcome -Ratchet $Ratchet -PromotedSha $promoted
+    $cause = $(if ($Ratchet -and $Ratchet.Detail) { [string]$Ratchet.Detail } else { 'no answer' })
+    if ($asked -eq 'not_asked') {
+        Add-Reason 'ratchet_not_asked' 'the deploy gate was not asked: there is no promoted sha to ask about'
+    } elseif ($asked -eq 'timed_out') {
+        Add-Reason 'ratchet_timed_out' ("deploy gate timed out after $($Ratchet.Seconds) s, so nothing was judged " +
+            "($cause); the gate fails closed")
+    } elseif ($asked -eq 'in_progress') {
+        Add-Reason 'ratchet_in_progress' ("the deploy gate's previous evaluation is still running on the server, so no new one " +
+            "was started ($cause); the gate fails closed")
+    } elseif ($asked -eq 'unread') {
         Add-Reason 'ratchet_unread' ('the deploy ratchet (GET /api/oracle/deploy-gate) could not be asked ' +
-            'about the promoted sha over the running one; the gate fails closed')
+            "about the promoted sha over the running one ($cause); the gate fails closed")
     } elseif ($Ratchet.allow -is [bool] -and $Ratchet.allow -and $Ratchet.verdict -eq 'allow') {
         $checks.Add('ratchet_allows')
     } else {
@@ -806,10 +879,43 @@ function Get-RunningSha {
     return $null
 }
 
+function Get-RatchetFailure {
+    <#
+        PURE. Why GET /api/oracle/deploy-gate gave no verdict, from the error
+        Invoke-RestMethod raised after Seconds: Outcome ('timed_out',
+        'in_progress' or 'unread'), Detail and Seconds. It has no `allow`, so
+        nothing can read it as one. The exception's own text is not repeated:
+        a header it rejects is quoted there, and the header is the token.
+    #>
+    param([Parameter(Mandatory = $true)][object]$ErrorRecord, [int]$Seconds)
+    $outcome = 'unread'
+    $e = $ErrorRecord.Exception
+    $detail = $e.GetType().Name
+    if ($e.HttpRequestError) { $detail = "$detail, $($e.HttpRequestError)" }
+    $status = $null
+    try { $status = [int]$e.Response.StatusCode } catch { $status = $null }
+    if ($status) { $detail = "HTTP $status" }
+    for ($inner = $e; $inner; $inner = $inner.InnerException) {
+        if ($inner -is [TimeoutException] -or $inner -is [OperationCanceledException]) {
+            $outcome = 'timed_out'; $detail = "the watcher stopped waiting"
+        }
+    }
+    # The server's own word for it (a 503, TheHub #63535) outranks the rest.
+    $said = $null
+    try { $said = ("$($ErrorRecord.ErrorDetails.Message)" | ConvertFrom-Json).detail } catch { $said = $null }
+    $known = @{ evaluation_timed_out = 'timed_out'; evaluation_in_progress = 'in_progress' }
+    if ($said -and $said.code -is [string] -and $known.ContainsKey($said.code)) {
+        $outcome = $known[$said.code]; $detail = [string]$said.message
+    }
+    return [pscustomobject]@{ Outcome = $outcome; Detail = $detail; Seconds = $Seconds }
+}
+
 function Get-RatchetAnswer {
     # GET /api/oracle/deploy-gate for the promoted sha over the running one
-    # (D-183), or $null when it could not be asked. The token is read from
-    # backend/.env by name and never printed.
+    # (D-183). A question that got no verdict returns Get-RatchetFailure's
+    # object instead, and one that was never fit to send returns $null; the
+    # server gives up first, so -TimeoutSec is for a server that cannot even
+    # say so. The token is read from backend/.env by name and never printed.
     param(
         [string]$Sha,
         [string]$Deployed,
@@ -830,14 +936,18 @@ function Get-RatchetAnswer {
             Select-Object -First 1
         if ($line) { $token = $line.Line.Split('=', 2)[1].Trim(); break }
     }
-    if (-not $token) { return $null }
+    if (-not $token) {
+        return [pscustomobject]@{ Outcome = 'unread'; Seconds = 0
+            Detail = 'backend/.env has no MYKRONOS_ADMIN_TOKEN or MYKRONOS_VIEWER_TOKEN' }
+    }
     $query = "repo=$([uri]::EscapeDataString($Repo))&commit=$([uri]::EscapeDataString($Sha))"
     if ($Deployed) { $query += "&deployed=$([uri]::EscapeDataString($Deployed))" }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
         return Invoke-RestMethod -TimeoutSec $TimeoutSec -Headers @{ Authorization = "Bearer $token" } `
             -Uri "$PlatformUrl/api/oracle/deploy-gate?$query"
     } catch {
-        return $null
+        return (Get-RatchetFailure -ErrorRecord $_ -Seconds ([int][Math]::Round($clock.Elapsed.TotalSeconds)))
     }
 }
 

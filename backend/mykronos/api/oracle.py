@@ -36,9 +36,16 @@ from mykronos.change_verdict import ChangeVerdict, Posture, change_of, posture_o
 from mykronos.dashboard import DashboardQueries
 from mykronos.db.models import CapabilityConfig, RepoOnboarding
 from mykronos.knowledge.capture import capture_override, safe_capture
+from mykronos.lake.catalog import Catalog
 from mykronos.logsafe import scrub
 from mykronos.notify import Notification
 from mykronos.oracle import deploy_gate
+from mykronos.oracle.gate_deadline import (
+    BoundedCatalog,
+    Deadline,
+    EvaluationStoppedError,
+    SingleFlight,
+)
 from mykronos.oracle.service import OracleService, PublishedDecision, decision_to_row
 from mykronos.schemas import utcnow
 
@@ -149,9 +156,9 @@ class OverrideResult(BaseModel):
     overridden_at: datetime
 
 
-def _service(request: Request) -> OracleService:
+def _service(request: Request, catalog: Catalog | None = None) -> OracleService:
     return OracleService(
-        request.app.state.catalog,
+        catalog or request.app.state.catalog,
         request.app.state.buffer,
         request.app.state.oracle_policy,
         request.app.state.knowledge,
@@ -741,6 +748,33 @@ class DeployGateOut(BaseModel):
     evaluated_at: str
 
 
+class DeployGateUnanswered(BaseModel):
+    """Why the deploy gate gave no verdict (TheHub #63535)."""
+
+    code: str = Field(
+        description=(
+            "`evaluation_timed_out`: the evaluation did not finish in time and was "
+            "stopped. `evaluation_in_progress`: an earlier one is still running, so "
+            "this question started none."
+        )
+    )
+    message: str
+    running_since: str | None = Field(
+        default=None, description="When the evaluation that is still running started, if one is."
+    )
+
+
+class DeployGateUnansweredOut(BaseModel):
+    detail: DeployGateUnanswered
+
+
+_GATE_UNANSWERED: dict[int | str, dict[str, Any]] = {
+    status.HTTP_503_SERVICE_UNAVAILABLE: {
+        "model": DeployGateUnansweredOut,
+        "description": "Nothing was judged: no verdict, and never a pass.",
+    }
+}
+
 _RepoQuery = Annotated[
     str, Query(min_length=3, max_length=255, pattern=r"^[\w.-]+/[\w.-]+$")
 ]
@@ -748,7 +782,7 @@ _CommitQuery = Annotated[str, Query(pattern=r"^[0-9a-fA-F]{7,40}$")]
 _DeployedQuery = Annotated[str | None, Query(max_length=64)]
 
 
-@router.get("/deploy-gate", response_model=DeployGateOut)
+@router.get("/deploy-gate", response_model=DeployGateOut, responses=_GATE_UNANSWERED)
 async def deploy_gate_check(
     request: Request,
     principal: PrincipalDep,
@@ -776,9 +810,17 @@ async def deploy_gate_check(
 
     **Fails closed, and says why.** No recorded decision for the commit, an
     unknown or disputed baseline, or an evaluation error is `allow: false`
-    with a named `reasons[].code`, always 200: a caller must read `allow`,
+    with a named `reasons[].code` and a 200: a caller must read `allow`,
     and must treat a non-200, an unparseable body or a missing `allow` as a
     refusal too.
+
+    **Bounded, one evaluation at a time** (TheHub #63535). An evaluation that
+    does not finish in 45 seconds is stopped and answered with a 503 whose
+    `detail.code` is `evaluation_timed_out`. A question asked while another is
+    being evaluated waits its turn inside the same 45 seconds; if that one is
+    still running at the end of them, the answer is a 503
+    `evaluation_in_progress` and nothing new was started. Neither carries a
+    verdict.
 
     Both scores are measured over one findings snapshot, now, so a CVE
     published since the deployed commit was scanned moves both equally.
@@ -797,20 +839,12 @@ async def deploy_gate_check(
     # the dashboard's read slots, so a deploy's check never queues behind a
     # page load.
     key = await asyncio.to_thread(_deploy_gate_key, request, repo, commit, deployed)
-    cache: dict[Any, tuple[float, DeployGateOut]] = _deploy_gate_cache(request)
-    hit = cache.get(key) if key is not None else None
-    if hit is not None and hit[0] > time.monotonic():
-        return hit[1]
-    out = await _deploy_gate(request, repo, commit, deployed, record=False)
-    if key is not None:
-        for stale in [k for k, (until, _) in cache.items() if until <= time.monotonic()]:
-            cache.pop(stale, None)
-        if len(cache) < _DEPLOY_GATE_CACHE_MAX:
-            cache[key] = (time.monotonic() + _DEPLOY_GATE_TTL_SECONDS, out)
-    return out
+    return _kept_answer(request, key) or await _deploy_gate(
+        request, repo, commit, deployed, record=False, key=key
+    )
 
 
-@router.post("/deploy-gate", response_model=DeployGateOut)
+@router.post("/deploy-gate", response_model=DeployGateOut, responses=_GATE_UNANSWERED)
 async def deploy_gate_record(
     request: Request,
     principal: HumanDep,
@@ -835,21 +869,67 @@ async def deploy_gate_record(
 
 
 async def _deploy_gate(
-    request: Request, repo: str, commit: str, deployed: str | None, *, record: bool
+    request: Request,
+    repo: str,
+    commit: str,
+    deployed: str | None,
+    *,
+    record: bool,
+    key: tuple[Any, ...] | None = None,
 ) -> DeployGateOut:
-    service = _service(request)
+    deadline = Deadline(deploy_gate.DEADLINE_SECONDS)
+    flight = _deploy_gate_flight(request)
+    while not flight.begin(commit.lower()):
+        # Waiting holds no thread, and a hand deploy that asks during the
+        # watcher's tick gets its answer a few seconds late, not a refusal.
+        if deadline.remaining() <= 0:
+            raise _gate_unanswered(deploy_gate.EVALUATION_IN_PROGRESS, flight)
+        await asyncio.sleep(_DEPLOY_GATE_TURN_SECONDS)
+    # Looked up again now it is this question's turn: the one it waited for
+    # may have been the same.
+    kept = _kept_answer(request, key)
+    if kept is not None:
+        flight.end()
+        return kept
+
+    def judged() -> DeployGateOut:
+        try:
+            catalog = BoundedCatalog(request.app.state.catalog.root, deadline)
+            with deadline.enforced():
+                gate = deploy_gate.evaluate(
+                    _service(request, catalog).engine,
+                    DashboardQueries(catalog),
+                    request.app.state.db,
+                    repo,
+                    commit,
+                    deployed,
+                    self_build_sha=str(
+                        getattr(request.app.state.settings, "build_sha", "") or ""
+                    ),
+                    record=record,
+                    deadline=deadline,
+                )
+            out = _deploy_gate_out(gate)
+            _keep_answer(request, key, out)  # before `end`, or the next in line misses it
+            return out
+        finally:
+            flight.end()
+
     # Off the event loop: a full evaluation reads the lake for seconds.
-    gate = await asyncio.to_thread(
-        deploy_gate.evaluate,
-        service.engine,
-        DashboardQueries(request.app.state.catalog),
-        request.app.state.db,
-        repo,
-        commit,
-        deployed,
-        self_build_sha=str(getattr(request.app.state.settings, "build_sha", "") or ""),
-        record=record,
-    )
+    # `asyncio.wait` leaves the thread alone when it gives up or the request is
+    # cancelled, so the flight stays taken for as long as the work really runs.
+    work = asyncio.ensure_future(asyncio.to_thread(judged))
+    work.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    await asyncio.wait({work}, timeout=deadline.remaining() + deploy_gate.ANSWER_GRACE_SECONDS)
+    if not work.done():
+        raise _gate_unanswered(deploy_gate.EVALUATION_TIMED_OUT, flight)
+    try:
+        return work.result()
+    except EvaluationStoppedError:
+        raise _gate_unanswered(deploy_gate.EVALUATION_TIMED_OUT, None) from None
+
+
+def _deploy_gate_out(gate: deploy_gate.DeployGate) -> DeployGateOut:
     return DeployGateOut(
         repo_full_name=gate.repo_full_name,
         commit_sha=gate.commit_sha,
@@ -881,6 +961,44 @@ async def _deploy_gate(
     )
 
 
+#: How often a question waiting for its turn looks again.
+_DEPLOY_GATE_TURN_SECONDS = 0.2
+
+
+def _deploy_gate_flight(request: Request) -> SingleFlight:
+    flight = getattr(request.app.state, "deploy_gate_flight", None)
+    if not isinstance(flight, SingleFlight):
+        flight = request.app.state.deploy_gate_flight = SingleFlight()
+    return flight
+
+
+def _gate_unanswered(code: str, flight: SingleFlight | None) -> HTTPException:
+    """No verdict, said as a 503 and not as a refusal: nothing was judged.
+    deploy.ps1 stops on a refusal but keeps polling a gate it could not ask."""
+    running = flight.running if flight is not None else None
+    since = running.since.isoformat(timespec="seconds") + "Z" if running is not None else None
+    if code == deploy_gate.EVALUATION_IN_PROGRESS:
+        message = (
+            "An earlier deploy-gate evaluation"
+            + (f" (of {running.commit[:12]}, started {since})" if running is not None else "")
+            + " is still running on the server, so this question started none."
+        )
+    else:
+        message = f"The evaluation did not finish in {deploy_gate.DEADLINE_SECONDS:g} s and " + (
+            f"has not stopped yet (started {since}); no other starts until it has."
+            if running is not None
+            else "was stopped."
+        )
+    logger.warning("Deploy gate gave no verdict (%s): %s", code, scrub(message))
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=DeployGateUnanswered(
+            code=code, message=message + " Nothing was judged; the gate fails closed.",
+            running_since=since,
+        ).model_dump(),
+    )
+
+
 #: How long a deploy-gate answer is reused while nothing it read changed.
 _DEPLOY_GATE_TTL_SECONDS = 15.0
 _DEPLOY_GATE_CACHE_MAX = 256
@@ -892,6 +1010,22 @@ def _deploy_gate_cache(request: Request) -> dict[Any, tuple[float, DeployGateOut
         cache = {}
         request.app.state.deploy_gate_cache = cache
     return cache
+
+
+def _kept_answer(request: Request, key: tuple[Any, ...] | None) -> DeployGateOut | None:
+    hit = _deploy_gate_cache(request).get(key) if key is not None else None
+    return hit[1] if hit is not None and hit[0] > time.monotonic() else None
+
+
+def _keep_answer(request: Request, key: tuple[Any, ...] | None, out: DeployGateOut) -> None:
+    """Only the evaluation that holds the flight writes the cache."""
+    if key is None:
+        return
+    cache = _deploy_gate_cache(request)
+    for stale in [k for k, (until, _) in cache.items() if until <= time.monotonic()]:
+        cache.pop(stale, None)
+    if len(cache) < _DEPLOY_GATE_CACHE_MAX:
+        cache[key] = (time.monotonic() + _DEPLOY_GATE_TTL_SECONDS, out)
 
 
 def _deploy_gate_key(
