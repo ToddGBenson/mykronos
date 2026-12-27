@@ -723,11 +723,25 @@ Describe 'the watcher keeps the gate''s clock and opens its incident (TheHub #63
         $script:Opened.Count | Should -Be 2
     }
 
-    It 'tells the Hub nothing in DryRun' {
+    It 'tells the Hub nothing in DryRun, and leaves the alert for the next Live tick' {
+        # DryRun is the default and shares gate.json with the scheduled task: a
+        # run by hand just after the hour must not spend the one incident.
+        foreach ($m in 0, 20, 40) { $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes($m) }
         $Mode = 'DryRun'
-        foreach ($m in 0, 20, 40, 60, 70) { $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes($m) }
+        foreach ($m in 60, 70) { $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes($m) }
         $script:Opened.Count | Should -Be 0
-        @(Get-Content -LiteralPath $jsonl).Count | Should -Be 1
+        $Mode = 'Live'
+        foreach ($m in 80, 90, 100) { $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes($m) }
+        $script:Opened.Count | Should -Be 1
+        # One line for each DryRun tick that was due, and the one that was told.
+        $lines = @(Get-Content -LiteralPath $jsonl | ForEach-Object { $_ | ConvertFrom-Json })
+        @($lines | ForEach-Object { $_.mode }) | Should -Be @('DryRun', 'DryRun', 'Live')
+        # Told once, it stays told: a DryRun tick afterwards does not re-arm it.
+        $Mode = 'DryRun'
+        $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes(110)
+        $Mode = 'Live'
+        $null = Invoke-GateClock -Outcome 'timed_out' -Ratchet $silent -NowUtc $t.AddMinutes(120)
+        $script:Opened.Count | Should -Be 1
     }
 
     It 'is ticked on every ask, before the decision can leave early, and logged beside it' {

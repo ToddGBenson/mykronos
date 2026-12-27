@@ -115,7 +115,7 @@ class TestTheEvaluationIsBounded:
         assert _unanswered(response) == "evaluation_timed_out"
         # Stopped on the server, not merely given up on: the query itself ended.
         assert ran and ran[0] < 2.5, ran
-        # A question nobody got an answer to leaves the ledger alone.
+        # Stopped while it was still being scored, so there was nothing to write.
         assert _state(scanned) == before
 
         # And nothing is left holding the gate: the next question is judged.
@@ -127,7 +127,9 @@ class TestTheEvaluationIsBounded:
     ) -> None:
         """A read the deadline stops can be swallowed below the gate (missing
         evidence reads as "introduced" there), so an evaluation that ran over
-        is refused whatever it concluded, and records nothing."""
+        is refused whatever it concluded, and records no pending rise. This one
+        ran over after the settle and before the latch, so a POST may have
+        written those: true measurements of what runs, not of the candidate."""
         from mykronos.oracle import gate_deadline
 
         real = deploy_gate._compare
@@ -147,6 +149,28 @@ class TestTheEvaluationIsBounded:
         assert _unanswered(response) == "evaluation_timed_out"
         latches, creep, _ = _state(scanned)
         assert creep == [] or creep[0][3] == "{}", creep  # no pending rise
+
+    def test_a_recorded_question_scored_too_late_does_not_settle_the_ledger(
+        self, scanned, admin_auth, monkeypatch
+    ) -> None:
+        """The score came back after the deadline: a POST writes neither the
+        creep ledger nor the latch from it. A deadline that passes later, while
+        the ledger is being settled, can still leave the row."""
+        from mykronos.oracle import gate_deadline
+
+        real = deploy_gate.OracleEngine.evaluate
+
+        def late(self: Any, *args: Any, **kwargs: Any) -> Any:
+            scored = real(self, *args, **kwargs)
+            monkeypatch.setattr(gate_deadline, "_clock", lambda: time.monotonic() + 3600)
+            return scored
+
+        before = _state(scanned)
+        monkeypatch.setattr(deploy_gate.OracleEngine, "evaluate", late)
+        response, _ = _ask(scanned, admin_auth, method="POST")
+
+        assert _unanswered(response) == "evaluation_timed_out"
+        assert _state(scanned) == before
 
     def test_the_server_answers_before_its_callers_give_up(self) -> None:
         bound = deploy_gate.DEADLINE_SECONDS + deploy_gate.ANSWER_GRACE_SECONDS
@@ -246,6 +270,55 @@ class TestOneEvaluationAtATime:
         assert seen["calls"] == 1, seen
         # The answer is there before the turn passes on, not a moment after.
         assert kept == [1, 1], kept
+
+
+class _Reading:
+    """Stands in for a connection that is running a query."""
+
+    def __init__(self) -> None:
+        self.interrupts = 0
+
+    def interrupt(self) -> None:
+        self.interrupts += 1
+
+
+class TestAStopStaysAStop:
+    def test_an_evaluation_that_was_interrupted_never_passes_the_check(
+        self, monkeypatch
+    ) -> None:
+        """The interrupt is timed by a wait and the check reads a clock. If the
+        two disagree by a moment, a read stopped and then swallowed would pass
+        the check, so the stop itself is what the check remembers."""
+        from mykronos.oracle import gate_deadline
+
+        monkeypatch.setattr(gate_deadline, "_clock", lambda: 100.0)  # never reaches 100.1
+        deadline = gate_deadline.Deadline(0.1)
+        reading = _Reading()
+        deadline.opened(reading)  # type: ignore[arg-type]
+        with deadline.enforced():
+            deadline.check()
+            assert _until(lambda: reading.interrupts > 0)
+            with pytest.raises(gate_deadline.EvaluationStoppedError):
+                deadline.check()
+
+    # Without the fix the thread dies of this, which pytest reports beside the failure.
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+    def test_a_connection_that_cannot_be_interrupted_does_not_end_the_stop(self) -> None:
+        import duckdb
+
+        from mykronos.oracle.gate_deadline import Deadline
+
+        closed = duckdb.connect()
+        closed.close()
+        with pytest.raises(duckdb.Error):
+            closed.interrupt()
+        deadline = Deadline(0.05)
+        reading = _Reading()
+        deadline.opened(closed)
+        deadline.opened(reading)  # type: ignore[arg-type]
+        with deadline.enforced():
+            # The one behind it is reached, and reached again.
+            assert _until(lambda: reading.interrupts > 1, seconds=5.0), reading.interrupts
 
 
 class TestTheStopReachesOnlyTheGatesOwnReads:
