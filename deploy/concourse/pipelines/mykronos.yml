@@ -753,12 +753,10 @@ jobs:
   # stopped the revert loop rather than any deliberate design.
   #
   # A self-applying pipeline can lock itself out. The path to it here runs
-  # through `var_files`: `wheel` and `sbom` take their credentials from Vault
-  # but their endpoint from ((minio-endpoint)), and every scanning lane
-  # installs the uploader at ((mykronos-ref)). Delete a var from that file and
-  # the things that read it stop, this job can stop with them, and the only way
-  # back in is a hand `fly set-pipeline` from a machine with a working
-  # Concourse token.
+  # through `var_files`: every scanning lane installs the uploader at
+  # ((mykronos-ref)). Delete a var from that file and the things that read it
+  # stop, this job can stop with them, and the only way back in is a hand
+  # `fly set-pipeline` from a machine with a working Concourse token.
   #
   # Main IS the definition; that is the point, not a defect. To try a pipeline
   # change on a branch, set it under a DIFFERENT pipeline name, or pause this
@@ -772,9 +770,11 @@ jobs:
   # same pipeline; it would apply a different one. `vars/mykronos.yml` is that
   # file's non-secret half, committed so this job can supply it.
   #
-  # This is the only one of the three where that half is the whole. All six
-  # vars the script writes are addresses and pins; all four of its credentials
-  # already go through Vault (`Add-Secret`), as do the two Slack values. So
+  # This is the only one of the three where that half is the whole. Every var
+  # the script always writes is an address or a pin; its credentials already go
+  # through Vault, as do the two Slack values, and `registry` and
+  # `minio-endpoint`, which are not secrets but are not for a public file
+  # either (TheHub #63537; vars/README.md). So
   # nothing is lost by applying this job here, which is not true of thehub.yml
   # or personal-soc.yml -- see the same comment in those files before applying
   # them.

@@ -18,7 +18,6 @@ thehub-branch: develop
 # boolean that would not compare equal to anything the job tests.
 thehub-oracle-blocking: 'true'
 
-registry: 192.168.65.254:5000
 prowler-version: '5.5.0'
 scan-timezone: America/Phoenix
 
@@ -68,6 +67,10 @@ thehub-release-bucket: thehub-releases
 # intermittently while the deploy underneath it succeeded.
 deploy-timeout-minutes: 25
 
-minio-endpoint: http://192.168.65.254:9000
+# `registry` and `minio-endpoint` are not in this file (TheHub #63537). This
+# repository is public and where they point is not for it, so Concourse reads
+# both from its credential manager, at team level. Neither is a secret; see
+# README.md. test_pipeline_conformance.py fails if either comes back.
+
 mykronos-url: http://192.168.65.254:8100
 mykronos-ref: v18

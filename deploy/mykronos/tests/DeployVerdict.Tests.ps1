@@ -398,6 +398,15 @@ Describe 'Get-DeployVerdictClassification: the verdict stands on the judgement, 
 
 Describe 'Get-DeployVerdictClassification: provenance (an image CI did not push is never clean)' {
 
+    It 'is clean when the log shows the registry as ((redacted))' {
+        # TheHub #63537: Concourse resolves ((registry)) from Vault, so it
+        # redacts the value wherever a step prints it.
+        $w = Get-World
+        foreach ($id in 10, 11) { $w.Events[$id] = $w.Events[$id].Replace('192.0.2.14:5000/', '((redacted))/') }
+        $w.Events[10] | Should -Match ([regex]::Escape('pushed ((redacted))/mykronos-backend:'))
+        (Invoke-Classify $w).State | Should -Be 'clean'
+    }
+
     It 'is not-built-by-ci when publish-backend pushed another digest (a hand push under the tag)' {
         $w = Get-World
         $w.Events[30] = Get-FakeEventStream @(, @('pr-deploy-verdict', (Get-FakeBlock -Change @{ backend = $script:Hand })))

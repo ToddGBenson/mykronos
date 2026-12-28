@@ -65,6 +65,12 @@ revoke it, delete the line from `.env`, and run `vault-init.ps1` again.
 .\vault-secret.ps1 set slack_webhook_url -Scope team
 ```
 
+Two values at team scope are not secrets: `registry` and `minio-endpoint`. They
+are here because this repository is public and where they point is not for it
+(TheHub #63537). Every pipeline needs both, and nothing else supplies them, so a
+new install sets them before the first `set-*-pipeline.ps1`. `vars/README.md` has
+their shape.
+
 Values are prompted with `Read-Host -AsSecureString` and piped on **stdin**, so
 they never reach shell history and never appear in the container's process list.
 `get` prints only a length unless you pass `-Reveal`.

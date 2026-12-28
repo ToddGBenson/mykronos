@@ -634,10 +634,15 @@ APPLY_SCRIPT = {
     "thehub": "set-thehub-pipeline.ps1",
 }
 
+#: Not secrets, and not in this repository either: it is public, and where the
+#: registry and the artifact store are is not for it (TheHub #63537). Concourse
+#: resolves both from Vault at team level, for every pipeline.
+STORE_VARS = frozenset({"registry", "minio-endpoint"})
+
 #: Resolved from Vault at build time for every pipeline, so absent from both the
 #: apply scripts' vars files and the committed ones. Neither script writes them
 #: and both say why in a comment beside the omission.
-TEAM_VAULT_VARS = frozenset({"slack-bot-token", "slack-alert-channel"})
+TEAM_VAULT_VARS = frozenset({"slack-bot-token", "slack-alert-channel"}) | STORE_VARS
 
 #: Per-pipeline Vault vars that no `Add-Secret` call names.
 EXTRA_VAULT_VARS = {
@@ -879,6 +884,71 @@ def test_the_committed_vars_say_what_the_apply_script_applies(stem: str) -> None
         f"vars/{stem}.yml carries {unsupplied}, which {APPLY_SCRIPT[stem]} does not write, "
         f"so a manual apply would leave them as unresolved `((name))` literals"
     )
+
+
+#: A line of an apply script that gives one of STORE_VARS a value: a vars-file
+#: line (`"registry: ..."`), a parameter (`$Registry = ...`), a fallback table
+#: entry (`"registry" = {`) or a fly argument (`registry=...`).
+_GIVES_A_STORE_VAR = re.compile(
+    rf"(?<![\w-])({'|'.join(sorted(STORE_VARS))})[\"']?\s*[:=]", re.IGNORECASE
+)
+#: `Add-Secret -Name "registry" -Fallback {...}` writes the fallback when Vault
+#: does not hold the name, so it gives a value too.
+_ADDS_A_STORE_VAR = re.compile(
+    rf"Add-Secret\b.*[\"']({'|'.join(sorted(STORE_VARS))})[\"']", re.IGNORECASE
+)
+
+
+def _store_var_lines(script: str) -> list[str]:
+    """The names of STORE_VARS each code line of a PowerShell script supplies."""
+    return [
+        match.group(1).lower()
+        for line in script.splitlines()
+        if not line.lstrip().startswith("#")
+        for match in [_GIVES_A_STORE_VAR.search(line) or _ADDS_A_STORE_VAR.search(line)]
+        if match
+    ]
+
+
+@pytest.mark.parametrize("stem", sorted(APPLY_SCRIPT), ids=str)
+def test_where_the_registry_and_the_store_are_is_not_in_this_repository(stem: str) -> None:
+    """TheHub #63537: the pipelines name `((registry))` and `((minio-endpoint))`,
+    and Vault says where they are. A value in either file would publish it, and
+    would also win over Vault: `fly set-pipeline` and `set_pipeline: self` both
+    substitute what their vars file carries before Concourse stores the config.
+    """
+    document = yaml.safe_load((checker.PIPELINE_DIR / f"{stem}.yml").read_text(encoding="utf-8"))
+    unnamed = STORE_VARS - _vars_used(document)
+    assert not unnamed, f"{stem}.yml no longer names {sorted(unnamed)} as a var"
+
+    committed = yaml.safe_load((VARS_DIR / f"{stem}.yml").read_text(encoding="utf-8"))
+    assert not STORE_VARS & set(committed), (
+        f"vars/{stem}.yml carries {sorted(STORE_VARS & set(committed))}; its value belongs in "
+        "Vault at concourse/main/<name> (deploy/concourse/vars/README.md)"
+    )
+
+    script = (CONCOURSE_DIR / APPLY_SCRIPT[stem]).read_text(encoding="utf-8")
+    assert _store_var_lines(script) == [], (
+        f"{APPLY_SCRIPT[stem]} gives {sorted(set(_store_var_lines(script)))} a value; it belongs "
+        "in Vault at concourse/main/<name> (deploy/concourse/vars/README.md)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("line", "found"),
+    [
+        ('        "registry: $Registry",', ["registry"]),
+        ("        'minio-endpoint: http://store.example:9000',", ["minio-endpoint"]),
+        ('    [string]$Registry = "registry.example:5000",', ["registry"]),
+        ('    "minio-endpoint" = { Read-EnvValue $stackEnv "X" }', ["minio-endpoint"]),
+        ("    --var registry=registry.example:5000 `", ["registry"]),
+        ('Add-Secret -Name "registry" -SecretScope team -Fallback { "" }', ["registry"]),
+        ('        # "registry: x" used to be written here', []),
+        ('$notInVault = @(@("registry", "minio-endpoint") | Where-Object { $_ })', []),
+    ],
+)
+def test_the_store_var_rule_can_fail(line: str, found: list[str]) -> None:
+    assert _store_var_lines(line) == found
 
 
 # --- Every timer says which clock it reads -----------------------------------
