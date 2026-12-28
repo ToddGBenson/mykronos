@@ -1003,6 +1003,46 @@ def test_every_timer_names_the_timezone_it_reads_its_window_in() -> None:
     )
 
 
+# --- Every s3 resource addresses its bucket by path --------------------------
+#
+# The AWS SDK inside the `s3` resource picks the addressing style from the
+# endpoint's shape: an IP address gets `<endpoint>/<bucket>`, a host name gets
+# `<bucket>.<endpoint>`. The value of `((minio-endpoint))` is in Vault, not in
+# this repository, so nothing here goes red when it changes from one to the
+# other. The checks do: on 2026-12-28 `mykronos/wheel` failed on "no such host",
+# because the store has one DNS name and no wildcard.
+#
+# `use_path_style` is read by s3-resource v2.5.7, which Concourse 8.3.4 bundles.
+# It is a Go bool, so a quoted "true" is a decode error rather than a yes, and an
+# unknown or misspelled key is ignored in silence. Hence `is True`, by exact name.
+MINIMUM_S3_RESOURCES = 5
+
+
+def _s3_resources() -> list[tuple[str, dict]]:
+    """`(pipeline/resource, source)` for every `type: s3` resource, aliases expanded."""
+    found = []
+    for path in checker.pipelines():
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for resource in document.get("resources") or []:
+            if resource.get("type") == "s3":
+                found.append((f"{path.stem}/{resource['name']}", resource.get("source") or {}))
+    return found
+
+
+def test_every_s3_resource_forces_path_style_addressing() -> None:
+    resources = _s3_resources()
+    assert len(resources) >= MINIMUM_S3_RESOURCES, (
+        f"only {len(resources)} s3 resources found across the estate; expected at least "
+        f"{MINIMUM_S3_RESOURCES}. A discovery that finds none would pass this test by "
+        "inspecting nothing."
+    )
+    missing = sorted(name for name, source in resources if source.get("use_path_style") is not True)
+    assert not missing, (
+        f"these s3 resources do not set `use_path_style: true`: {missing}. With a host-name "
+        "endpoint the resource then looks up `<bucket>.<endpoint>`, which does not resolve."
+    )
+
+
 # --- One scanner, one version ------------------------------------------------
 
 DEMO_COMPOSE = REPO_ROOT / "deploy" / "demo" / "docker-compose.yml"

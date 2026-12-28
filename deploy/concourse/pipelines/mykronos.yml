@@ -181,6 +181,9 @@ resources:
     icon: package-variant-closed
     source:
       endpoint: ((minio-endpoint))
+      # Path style, said outright: given a host name rather than an IP, the
+      # resource puts the bucket in the host name, and no such name resolves.
+      use_path_style: true
       bucket: mykronos-artifacts
       regexp: wheels/mykronos-(.*)-py3-none-any.whl
       access_key_id: ((minio-access-key))
@@ -194,6 +197,7 @@ resources:
     icon: file-document-outline
     source:
       endpoint: ((minio-endpoint))
+      use_path_style: true
       bucket: mykronos-sboms
       regexp: sbom-(.*).cdx.json
       access_key_id: ((minio-access-key))
