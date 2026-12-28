@@ -226,15 +226,24 @@ if ($fromFile) {
     Write-Host "``fly get-pipeline`` can read them back: $($fromFile -join ', ')" -ForegroundColor Yellow
 }
 
+# Two values that are not secrets and still come only from Vault (TheHub
+# #63537): this repository is public, and where `registry` and `minio-endpoint`
+# point is not for it. So there is no fallback here to write into the vars
+# file, and a missing one is said, not refused: the config applied below is the
+# same either way, and resolves as soon as the value is in Vault.
+$notInVault = @(@("registry", "minio-endpoint") | Where-Object { -not (Test-VaultSecret -Name $_) })
+if ($notInVault) {
+    Write-Host "NOT readable in Vault, and nothing else supplies them: $($notInVault -join ', ')" -ForegroundColor Red
+    Write-Host "  Every step and resource check that names one will error until they are." -ForegroundColor Red
+    Write-Host "  Set one:   .\vault-secret.ps1 set <name> -Scope team" -ForegroundColor DarkGray
+    Write-Host "  Sealed?    .\vault-unseal.ps1" -ForegroundColor DarkGray
+}
+
 $varsFile = Join-Path ([System.IO.Path]::GetTempPath()) "personal-soc-vars-$(Get-Random).yml"
 $tempConfig = $null
 try {
     @(
         "scan-timezone: $TimeZone",
-        # Host IP, not a Docker name: garden task containers resolve through
-        # the public servers set in compose and have never heard of `minio`.
-        # Same reasoning, and the same address, as set-pipeline.ps1.
-        "minio-endpoint: http://192.168.65.254:9000",
         "netassess-bucket: $NetassessBucket",
         "netassess-max-age-days: $MaxScanAgeDays",
         "monitor-bucket: $MonitorBucket",
@@ -247,8 +256,9 @@ try {
         "hibp-api-key: '$(Read-EnvValueOptional $stackEnv 'HIBP_API_KEY')'",
         "monitor-emails: '$(Read-EnvValueOptional $stackEnv 'MONITOR_EMAILS')'",
 
-        # Reporting. Same host address as the MinIO endpoint above and for the
-        # same reason: a garden task container has never heard of `mykronos`.
+        # Reporting. Host IP, not a Docker name: garden task containers resolve
+        # through the public servers set in compose and have never heard of
+        # `mykronos`. The same address as set-pipeline.ps1.
         "mykronos-url: http://192.168.65.254:8100",
         # v4, cut for the pipeline standard (D-078), and the first bump made
         # *before* anything broke: pin-check named `mykronos.junit_stage` as
@@ -270,11 +280,7 @@ try {
         # whole batch; the backend now accepts it and v7 omits it when empty.
         # See the longer note in set-pipeline.ps1 for the ordering rule:
         # deploy the backend first, then move the pin.
-        "mykronos-ref: v18",
-        # The local registry that holds `mykronos/ci-tools`, which oracle,
-        # skill-integrity and package run on (TheHub #62389). The same host
-        # address, and the same value as set-thehub-pipeline.ps1's -Registry.
-        "registry: 192.168.65.254:5000"
+        "mykronos-ref: v18"
 
         # slack-bot-token and slack-alert-channel are deliberately NOT here.
         # They resolve through the Vault credential manager at team scope

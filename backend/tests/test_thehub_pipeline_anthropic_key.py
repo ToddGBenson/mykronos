@@ -127,6 +127,6 @@ def test_a_found_key_is_returned_by_the_fallback_and_not_printed(tmp_path: Path)
 
 def test_the_vars_block_no_longer_writes_the_key() -> None:
     """Written there unconditionally, it overrode Vault - and was '' when unread."""
-    block = _between(_source(), '"minio-endpoint:', "$vars = $vars + $secretVars")
+    block = _between(_source(), "$vars = @(", "$vars = $vars + $secretVars")
     live = [ln for ln in block.splitlines() if not ln.strip().startswith("#")]
     assert not any("anthropic-api-key" in ln for ln in live)

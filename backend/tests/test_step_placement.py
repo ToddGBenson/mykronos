@@ -138,8 +138,9 @@ def test_the_table_states_every_rule() -> None:
 
 # ── the classifier can fail ───────────────────────────────────────────────
 
+# No `registry`: like the real vars files, it leaves that value to Vault
+# (TheHub #63537), and STORE_HOST_VARS says which rule the name carries.
 SYNTHETIC_VARS = {
-    "registry": "192.168.65.254:5000",
     "hub-url": "http://192.168.65.254:8000",
     "box": "10.0.0.5",
     "branch": "main",
@@ -288,6 +289,22 @@ def test_the_classifier_tells_the_rules_apart(synthetic: dict[str, Any]) -> None
         for step, row in synthetic.items() if step in want
     }
     assert got == want
+
+
+def test_a_var_vault_holds_keeps_the_rule_its_value_gave_it() -> None:
+    """TheHub #63537: the values of `registry` and `minio-endpoint` left the vars
+    files, and no row moved. A step that names one is held here as it was when
+    the classifier could read the value, and never falls to R7 (a Vault var)."""
+    values = {"registry": "192.168.65.254:5000", "minio-endpoint": "http://192.168.65.254:9000"}
+    assert set(placement.STORE_HOST_VARS) == set(values)
+    assert placement.host_vars({}) == placement.host_vars(values)
+    for pipeline in placement.PIPELINES:
+        doc, committed = placement.load(pipeline)
+        assert not set(values) & set(committed), pipeline
+        for item in doc["resources"]:
+            assert placement.resource_evidence(item, committed) == placement.resource_evidence(
+                item, {**committed, **values}
+            ), (pipeline, item["name"])
 
 
 @pytest.mark.parametrize("step", ["task: host-in-do", "task: host-in-parallel",

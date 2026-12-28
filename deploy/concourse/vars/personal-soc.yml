@@ -14,7 +14,6 @@
 # reports nothing and looks fine.
 
 scan-timezone: America/Phoenix
-minio-endpoint: http://192.168.65.254:9000
 
 netassess-bucket: netassess-runs
 # Ten, not seven: a weekly scan that slips a day or reboots mid-window is not a
@@ -29,6 +28,7 @@ skills-install-timeout-minutes: 8
 mykronos-url: http://192.168.65.254:8100
 mykronos-ref: v18
 
-# The local registry that holds `mykronos/ci-tools` (TheHub #62389). The same
-# host address as above, and the same value thehub.yml and mykronos.yml use.
-registry: 192.168.65.254:5000
+# `registry` and `minio-endpoint` are not in this file (TheHub #63537). This
+# repository is public and where they point is not for it, so Concourse reads
+# both from its credential manager, at team level. Neither is a secret; see
+# README.md. test_pipeline_conformance.py fails if either comes back.

@@ -175,12 +175,29 @@ def test_no_pipeline_dials_the_lan_address(source: Path) -> None:
     )
 
 
+#: The two services whose address is in Vault, not here (TheHub #63537), and the
+#: var each pipeline names it by.
+IN_VAULT = {"minio": "minio-endpoint", "registry": "registry"}
+
+
 def test_the_pipelines_reach_each_loopback_port_through_the_host_gateway() -> None:
+    """A service in IN_VAULT is reached through its var, and no file its address
+    used to be in holds one; the value itself is not here to check."""
+    stems = ("mykronos", "personal-soc", "thehub")
     vars_text = "\n".join(
-        (CONCOURSE / "vars" / f"{stem}.yml").read_text(encoding="utf-8")
-        for stem in ("mykronos", "personal-soc", "thehub")
+        (CONCOURSE / "vars" / f"{stem}.yml").read_text(encoding="utf-8") for stem in stems
     )
     for _, service, port in LOOPBACK_ONLY:
-        assert f"{HOST_GATEWAY}:{port}" in vars_text, (
-            f"no pipeline var reaches {service} on {HOST_GATEWAY}:{port}"
-        )
+        if service not in IN_VAULT:
+            assert f"{HOST_GATEWAY}:{port}" in vars_text, (
+                f"no pipeline var reaches {service} on {HOST_GATEWAY}:{port}"
+            )
+            continue
+        for stem in stems:
+            pipeline = (CONCOURSE / "pipelines" / f"{stem}.yml").read_text(encoding="utf-8")
+            code = [ln for ln in pipeline.splitlines() if not ln.lstrip().startswith("#")]
+            assert any(f"(({IN_VAULT[service]}))" in ln for ln in code), (stem, service)
+        for source in PIPELINE_ADDRESS_SOURCES:
+            assert not re.search(rf"[\w.-]:{port}\b", source.read_text(encoding="utf-8")), (
+                f"{source.name} gives an address on port {port}; {service}'s is in Vault"
+            )

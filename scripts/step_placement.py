@@ -63,6 +63,13 @@ LINUX_PLACE = "linux"
 HOST_PLACE = "this host"
 WEB_PLACE = "web node"
 
+#: Pipeline vars the vars files do not carry, because this repository is public
+#: and where they point is not for it (TheHub #63537): Concourse resolves them
+#: from its credential manager at run time. No value to read here, so the rule
+#: each one's value decided while it was in the vars files is stated instead.
+#: Nothing checks it against the credential manager.
+STORE_HOST_VARS = {"registry": "R1", "minio-endpoint": "R3"}
+
 HOOKS = ("on_success", "on_failure", "on_error", "on_abort", "ensure")
 #: Hooks that run because the step they hang off did not finish.
 FALLBACK_HOOKS = ("on_failure", "on_error")
@@ -99,7 +106,9 @@ RULES: dict[str, str] = {
     "R2": "docker: uses this host's Docker socket or Docker Desktop",
     "R3": "host service: names Vault, SILO, TheHub, MyKronos or Concourse by a host-only "
           "address (127.0.0.1 or localhost other than a task's own Postgres or Redis, "
-          "host.docker.internal, 192.168.65.x) or by a pipeline var whose value is one. A "
+          "host.docker.internal, 192.168.65.x) or by a pipeline var whose value is one "
+          "(`((minio-endpoint))` is in the credential manager, not in this repository, so "
+          "`STORE_HOST_VARS` in the script says it is one). A "
           "name counts: the classifier cannot tell a call from a link in a report",
     "R4": "host network: names a LAN address (any other RFC 1918 address)",
     "R5": "consumers: a `get` whose output a step on this host or the web node reads, or that "
@@ -352,8 +361,9 @@ def reads_exit_record(step: dict[str, Any], tags: tuple[str, ...]) -> bool:
 
 
 def host_vars(values: dict[str, Any]) -> dict[str, str]:
-    """Pipeline vars whose value names this host or the LAN: var -> rule."""
-    found = {}
+    """Pipeline vars whose value names this host or the LAN: var -> rule.
+    A var in STORE_HOST_VARS has its rule stated, unless `values` carries it."""
+    found = {n: rule for n, rule in STORE_HOST_VARS.items() if n not in values}
     for name, value in values.items():
         if HOST_ONLY.search(str(value)):
             found[str(name)] = "R3"
