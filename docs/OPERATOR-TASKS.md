@@ -619,6 +619,22 @@ A hand `deploy.ps1` run is still fine and needs no disarming: it takes the same
 lock (`%LOCALAPPDATA%\Temp\mykronos-deploy.lock`), so the two cannot overlap,
 and a second one exits 75 with nothing pulled.
 
+### On the stack host: when the two services run different commits
+
+With `MykronosDeployTarget = 'stack-deploy'` (TheHub #63477) a release is two
+calls, the backend and then the frontend, so a run that is cut off between
+them leaves two commits running, both healthy. The watcher reads both. When
+they differ it skips with `split_release`, writes a `split` line to the JSONL
+and, in Live, opens one Hub incident that names both commits
+(`source_ref mykronos-auto-deploy:split:<backend>:<frontend>`). It never
+deploys over a split, not even a newer commit: the ratchet would compare with
+only one of the two, and the way back would be the split itself.
+
+To end it, at the stack host: read `status` for both services, then deploy the
+one that is behind at the other's digest and sha (or the newer one back at the
+older's). A deploy lock left here by a run that was cut off has to be removed
+too, once nothing runs. The next tick goes on by itself.
+
 ### When a deploy fails
 
 The watcher judges the result itself: both containers healthy and the

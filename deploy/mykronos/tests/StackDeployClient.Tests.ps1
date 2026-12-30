@@ -381,6 +381,12 @@ Describe 'what comes back is read by the contract (ADR 2.4)' {
         $s.Ok | Should -BeFalse
         $s.Busy | Should -BeNullOrEmpty
     }
+    It 'does not read a status line that names another service' {
+        $s = Get-StatusOf (Format-Status @{ svc = 'mykronos-frontend' })
+        $s.Ok | Should -BeFalse
+        $s.RunningSha | Should -BeNullOrEmpty
+        $s.Detail | Should -Match "names 'mykronos-frontend', not mykronos-backend"
+    }
     It 'does not read the shape this client was first written for (last_id, last_outcome)' {
         $s = Get-StatusOf ('STACK-STATUS {"v":1,"svc":"mykronos-backend","pinned_digest":"sha256:' + $script:OldB + '","running_digest":"' + $script:OldB +
             '","running_sha":"' + $script:PrevB + '","health":"healthy","busy":false,"last_id":"x","last_outcome":"ok"}')
@@ -448,6 +454,11 @@ Describe 'the way back is the pair each service runs and is pinned to' {
     }
     It 'is none on drift (the running digest is not the pin)' {
         Get-WayBack (New-World -Change @{ 'mykronos-frontend' = @{ running = ('5' * 64) } }) | Should -BeNullOrEmpty
+    }
+    It 'is none when the running digest is not the pin, even if the status says there is no drift' {
+        $why = @{}
+        Get-StackDeployWayBack -Target (New-World -Change @{ 'mykronos-frontend' = @{ running = ('5' * 64); drift = $false } }) -Why $why | Should -BeNullOrEmpty
+        $why.Kind | Should -Be 'drift'
     }
     It 'is none while the host runs a call: the pair it would name may be mid-swap' {
         Get-WayBack (New-World -Busy $true) | Should -BeNullOrEmpty
@@ -647,6 +658,20 @@ Describe 'the release: check both, deploy backend then frontend, switch back on 
         $r.Kind | Should -Be 'backend:unknown'
         @(Get-DeployCall).Count | Should -Be 1
     }
+    It 'does not take a lost deploy''s own <Says> for its end once the service runs something else (<Svc>)' -TestCases @(
+        @{ Says = 'ok'; Svc = 'mykronos-backend'; Calls = 1 }
+        @{ Says = 'ok'; Svc = 'mykronos-frontend'; Calls = 2 }
+        @{ Says = 'rolled_back'; Svc = 'mykronos-backend'; Calls = 1 }
+        @{ Says = 'rolled_back'; Svc = 'mykronos-frontend'; Calls = 2 }
+    ) {
+        param($Says, $Svc, $Calls)
+        # `last` is this deploy's and says how it ended; what runs now is not
+        # what that end left, so nobody knows where the service is.
+        $r = Invoke-Release (New-World -Script @{ "deploy $Svc" = @(@{ outcome = $Says; drop = $true; then_runs = ('8' * 64) }) })
+        $r.Outcome | Should -Be 'switch_back_failed'
+        $r.Kind | Should -Be "$($Svc.Substring(9)):unknown"
+        @(Get-DeployCall).Count | Should -Be $Calls
+    }
     It 'says drift, and moves nothing more, when the tool was killed mid-watch (<Svc>)' -TestCases @(@{ Svc = 'mykronos-backend'; Calls = 1 }, @{ Svc = 'mykronos-frontend'; Calls = 2 }) {
         param($Svc, $Calls)
         $t = New-World -Script @{ "deploy $Svc" = @(@{ killed = $true }) }
@@ -719,14 +744,28 @@ Describe 'the release: check both, deploy backend then frontend, switch back on 
         $r.Ok | Should -BeTrue
         Should -Invoke Invoke-WebRequest -Times 1 -ParameterFilter { $Uri -eq 'https://mykronos.toddbenson.net/healthz' }
     }
+    It 'takes 200 and nothing else for healthy: <Code> is not' -TestCases @(@{ Code = 204 }, @{ Code = 206 }, @{ Code = 302 }) {
+        param($Code)
+        $script:AnswersWith = $Code
+        Mock Invoke-WebRequest { [pscustomobject]@{ StatusCode = $script:AnswersWith } }
+        $r = Test-StackDeploySmoke
+        $r.Ok | Should -BeFalse
+        $r.Detail | Should -Match "HTTP $Code"
+    }
 }
 
 Describe 'the state a finished deploy is judged by (the watcher)' {
-    It 'is each service''s health and the backend''s commit when the host is idle on its pins' {
+    It 'is each service''s health and its own commit when the host is idle on its pins' {
         $s = Get-StackDeployStackState -Target (New-World)
         $s.Backend | Should -Be 'healthy'
         $s.Frontend | Should -Be 'healthy'
         $s.Sha | Should -Be $script:PrevB
+        $s.FrontendSha | Should -Be $script:PrevF
+    }
+    It 'has no commit for a service that names none' {
+        $s = Get-StackDeployStackState -Target (New-World -Change @{ 'mykronos-frontend' = @{ sha = $null } })
+        $s.Sha | Should -Be $script:PrevB
+        $s.FrontendSha | Should -BeNullOrEmpty
     }
     It 'is not healthy while the host still runs a call, or runs what is not pinned: <Why>' -TestCases @(
         @{ Why = 'busy'; World = @{ Busy = $true } }

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import shutil
 from pathlib import Path
 from typing import Any
@@ -231,6 +232,32 @@ class TestAnyOtherNonOkFailsClosed:
         assert "drift" in refused[0]["reason"]
         assert deploys(r) == []
 
+    def test_a_digest_that_is_not_the_pin_is_no_way_back_whatever_drift_says(
+        self, tmp_path: Path,
+    ) -> None:
+        s = stack(mykronos_frontend={"running": "7" * 64, "drift": False})
+        r = on_stack(tmp_path, world(), stack=s)
+
+        assert r["code"] == 3, r["output"]
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=no_way_back" in r["output"]
+        assert deploys(r) == []
+
+    @pytest.mark.parametrize("says", ["ok", "rolled_back"])
+    @pytest.mark.parametrize("svc", ["mykronos-backend", "mykronos-frontend"])
+    def test_a_lost_answer_counts_only_where_the_service_is_what_it_says(
+        self, tmp_path: Path, svc: str, says: str,
+    ) -> None:
+        """The session dropped, the host's `last` is this deploy and says how
+        it ended, but something else runs by now: neither held nor back."""
+        s = stack({f"deploy {svc}": [{"outcome": says, "drop": True, "then_runs": "8" * 64}]})
+        r = on_stack(tmp_path, world(), stack=s)
+
+        assert r["code"] == 3, r["output"]
+        results = result_lines(r["output"])
+        assert [x["outcome"] for x in results] == ["switch_back_failed"], r["output"]
+        assert results[0]["kind"] == f"{svc.removeprefix('mykronos-')}:unknown"
+        assert deploys(r)[-1].startswith(f"deploy {svc} "), "nothing moves on a guess"
+
     def test_a_busy_stack_host_is_stack_busy_not_drift(self, tmp_path: Path) -> None:
         r = on_stack(tmp_path, world(), stack=stack(busy=True))
 
@@ -298,8 +325,12 @@ class TestAnyOtherNonOkFailsClosed:
         assert "DEPLOY-PRE-MOVE-REFUSAL kind=usage" in r["output"]
         assert r["asked"] == []
 
-    def test_a_target_that_cannot_be_read_refuses(self, tmp_path: Path) -> None:
-        r = on_stack(tmp_path, world(), stack={**stack(), "alias": "deploy@somewhere"})
+    @pytest.mark.parametrize("change", [{"alias": "deploy@somewhere"}, {"target": "Stack-Deploy"}],
+                             ids=["not-an-alias", "a-target-it-does-not-know"])
+    def test_a_target_that_cannot_be_read_refuses(
+        self, tmp_path: Path, change: dict[str, str],
+    ) -> None:
+        r = on_stack(tmp_path, world(), stack={**stack(), **change})
 
         assert r["code"] == 3, r["output"]
         assert "DEPLOY-PRE-MOVE-REFUSAL kind=target_invalid" in r["output"]
@@ -373,8 +404,10 @@ class TestTheCallersOwnFile:
         f"{CALLER}MYKRONOS_ADMIN_TOKEN=s3cret-admin\n",
         f"{CALLER}MYKRONOS_VIEWER_TOKEN=s3cret-two\n",
         f"{CALLER}s3cret with no name\n",
+        f"{CALLER}{'S3CRET' * 4}====\n",
     ], ids=["not-configured", "empty", "no-ledger-key", "no-viewer-token", "blank-viewer-token",
-            "short-ledger-key", "holds-the-admin-token", "a-value-twice", "not-key-value"])
+            "short-ledger-key", "holds-the-admin-token", "a-value-twice", "not-key-value",
+            "a-padded-secret-alone"])
     def test_a_file_that_is_missing_or_wrong_refuses_before_anything_is_asked(
         self, tmp_path: Path, caller: str | None,
     ) -> None:
@@ -384,8 +417,11 @@ class TestTheCallersOwnFile:
         assert "DEPLOY-PRE-MOVE-REFUSAL kind=caller_file" in r["output"]
         assert r["asked"] == []
         assert deploys(r) == []
-        assert "s3cret" not in r["output"] and VIEWER not in r["output"]
+        assert "s3cret" not in r["output"].lower() and VIEWER not in r["output"]
         assert LEDGER_KEY not in r["output"]
+        if caller and "s3cret" in caller.lower() and caller.startswith(CALLER):
+            # The line is named by its number: the third, after the two good ones.
+            assert "twice" in r["output"] or "Line 3 of the caller's own file" in r["output"]
 
 
 class TestTheRatchetIsReadNotRecorded:
@@ -421,27 +457,30 @@ class TestTheRatchetIsReadNotRecorded:
         assert r["code"] == 0, r["output"]
 
 
+def promoted_world() -> dict[str, Any]:
+    """SHA's green promote, also as the watcher finds it: the newest build."""
+    w = world()
+    w["json"]["/api/v1/teams/main/pipelines/mykronos/jobs/promote/builds?limit=25"] = [
+        {"id": 30, "name": "228", "status": "succeeded"}]
+    w["json"]["/api/v1/builds/30/resources"] = {
+        "inputs": [{"name": "source", "version": {"ref": SHA}}]}
+    return w
+
+
 class TestTheWatcherOnTheStackTarget:
     """The whole of Watch-AutoDeploy.ps1, a dry run, on a host with no
     MyKronos container, no Vault and no backend/.env."""
 
-    def promoted(self) -> dict[str, Any]:
-        w = world()
-        w["json"]["/api/v1/teams/main/pipelines/mykronos/jobs/promote/builds?limit=25"] = [
-            {"id": 30, "name": "228", "status": "succeeded"}]
-        w["json"]["/api/v1/builds/30/resources"] = {
-            "inputs": [{"name": "source", "version": {"ref": SHA}}]}
-        return w
-
     def test_it_collects_everything_from_the_stack_host_and_the_platform(
         self, tmp_path: Path,
     ) -> None:
-        r = on_stack(tmp_path, self.promoted(), watch=True)
+        r = on_stack(tmp_path, promoted_world(), watch=True)
 
         decision = [d for d in r["decisions"] if d["event"] == "decision"][-1]
         seen = decision["inputs"]
         assert seen["target"] == "stack-deploy"
         assert seen["promoted_sha"] == SHA and seen["running_sha"] == RUNNING
+        assert seen["running_frontend_sha"] == RUNNING
         assert seen["ratchet_allow"] is True and seen["way_back"] is True
         assert seen["rollback_available"] is True
         assert seen["vault_sealed"] is None and seen["vm_free_mb"] is None
@@ -452,7 +491,7 @@ class TestTheWatcherOnTheStackTarget:
             "windows_memory_low", "windows_memory_unread", "quiet_hours", "ready"}, decision
 
     def test_a_caller_file_it_cannot_use_is_a_recorded_skip(self, tmp_path: Path) -> None:
-        r = on_stack(tmp_path, self.promoted(), watch=True, caller=None)
+        r = on_stack(tmp_path, promoted_world(), watch=True, caller=None)
 
         decision = [d for d in r["decisions"] if d["event"] == "decision"][-1]
         assert decision["reason"] == "caller_file"
@@ -461,8 +500,141 @@ class TestTheWatcherOnTheStackTarget:
 
     def test_it_does_not_start_a_deploy_that_would_refuse_the_rise(self, tmp_path: Path) -> None:
         rise = {**ALLOW, "baseline_score": 40.0, "candidate_score": 40.3, "score_delta": 0.3}
-        r = on_stack(tmp_path, self.promoted(), watch=True, answers=[rise])
+        r = on_stack(tmp_path, promoted_world(), watch=True, answers=[rise])
 
         decision = [d for d in r["decisions"] if d["event"] == "decision"][-1]
         assert "ratchet_refused" in decision["reasons"]
         assert decision["inputs"]["ratchet_codes"][-1] == "rise_unrecorded"
+
+
+def a_run(moved: tuple[str, ...], code: int, said: str | None = None) -> str:
+    """A deploy.ps1 for the watcher to start: the services in `moved` are on
+    the new commit when it ends, with this exit code and result line."""
+    digests = {"mykronos-backend": hexof(BACK), "mykronos-frontend": hexof(FRONT)}
+    lines = ["param([string]$Tag, [string]$Registry, [switch]$Fast)",
+             "$p = $env:STACK_DEPLOY_STUB_STATE",
+             "$w = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json -AsHashtable"]
+    lines += [f"foreach ($k in 'pinned', 'running') {{ $w.services['{s}'][$k] = '{digests[s]}' }}; "
+              f"$w.services['{s}'].sha = $Tag" for s in moved]
+    lines.append("$w | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $p -Encoding utf8")
+    if said:
+        line = json.dumps({"outcome": said, "tag": SHA, "kind": None, "target": "stack-deploy"})
+        lines.append(f"Write-Host 'DEPLOY-RESULT {line}'")
+    return "\n".join([*lines, f"exit {code}", ""])
+
+
+NEVER = "throw 'the watcher started a deploy'"
+
+
+class TestTheWatcherWhenTheTwoServicesAreApart:
+    """A release on the stack host is two calls, the backend's and then the
+    frontend's. What runs there is both commits, and a run that ended or was
+    cut off between them is a split: never a success, never already there,
+    and an incident that names both. Watch-AutoDeploy.ps1 runs Live."""
+
+    def event(self, r: dict[str, Any], name: str) -> dict[str, Any]:
+        found = [d for d in r["decisions"] if d["event"] == name]
+        assert len(found) == 1, r["output"]
+        return found[0]
+
+    def incidents(self, r: dict[str, Any]) -> list[dict[str, Any]]:
+        return [h["body"] for h in r["hub"] if h["path"].endswith("/api/incidents")]
+
+    def apart(self, backend: str = SHA, frontend: str = RUNNING, **kw: Any) -> dict[str, Any]:
+        return stack(mykronos_backend={"sha": backend}, mykronos_frontend={"sha": frontend}, **kw)
+
+    def test_a_release_that_moved_both_is_a_success(self, tmp_path: Path) -> None:
+        both = ("mykronos-backend", "mykronos-frontend")
+        r = on_stack(tmp_path, promoted_world(), live_run=a_run(both, 0, "held"))
+
+        done = self.event(r, "deploy")
+        assert done["result"] == "success", r["output"]
+        # Judged by the stack host's own state, not by this host's docker.
+        assert done["backend"] == "healthy" and done["frontend"] == "healthy"
+        assert done["running_after"] == SHA and done["frontend_running_after"] == SHA
+        assert self.incidents(r) == []
+
+    @pytest.mark.parametrize(("code", "said"), [(1, None), (1, "error"), (0, "held")],
+                             ids=["no-result-line", "error", "even-if-it-said-held"])
+    def test_a_run_that_moved_the_backend_alone_is_never_a_success(
+        self, tmp_path: Path, code: int, said: str | None,
+    ) -> None:
+        r = on_stack(tmp_path, promoted_world(), live_run=a_run(("mykronos-backend",), code, said))
+
+        done = self.event(r, "deploy")
+        assert (done["result"], done["reason"]) == ("failed", "split_release"), r["output"]
+        assert done["running_after"] == SHA and done["frontend_running_after"] == RUNNING
+        assert "a person" in done["rollback"]
+        opened = self.incidents(r)
+        assert len(opened) == 1
+        assert SHA in opened[0]["detail"] and RUNNING in opened[0]["detail"]
+        assert SHA[:12] in opened[0]["title"] and RUNNING[:12] in opened[0]["title"]
+        assert [h["body"]["ok"] for h in r["hub"] if "/host-jobs/" in h["path"]] == [False]
+        # The one attempt is spent: the next tick has nothing to repeat.
+        memo = json.loads((tmp_path / "watch" / "attempts.json").read_text(encoding="utf-8"))
+        assert [(m["sha"], m["result"], m["attempted"]) for m in memo] == [(SHA, "failed", True)]
+
+    @pytest.mark.parametrize("locked", [False, True], ids=["lock-cleared", "its-lock-still-held"])
+    def test_a_run_cut_off_between_the_two_is_found_by_the_next_tick(
+        self, tmp_path: Path, locked: bool,
+    ) -> None:
+        (tmp_path / "watch").mkdir()
+        (tmp_path / "watch" / "attempts.json").write_text(
+            json.dumps([{"sha": SHA, "result": "started", "attempted": True,
+                         "at": "2026-12-30T00:00:00Z"}]), encoding="utf-8")
+        if locked:
+            (tmp_path / "deploy.lock").mkdir()
+        r = on_stack(tmp_path, promoted_world(), stack=self.apart(), live_run=NEVER)
+
+        decision = self.event(r, "decision")
+        assert decision["reason"] == "split_release", r["output"]
+        assert "already_running" not in decision["reasons"]
+        opened = self.incidents(r)
+        assert len(opened) == 1
+        assert SHA in opened[0]["detail"] and RUNNING in opened[0]["detail"]
+        assert ("A deploy lock is held here" in opened[0]["detail"]) is locked
+
+        # Every later tick skips too, and does not file it again.
+        again = on_stack(tmp_path, promoted_world(), stack=self.apart(), live_run=NEVER)
+        assert self.event(again, "decision")["reason"] == "split_release"
+        assert "already open" in self.event(again, "split")["incident"]
+        assert len(self.incidents(again)) == 1
+        assert not [d for d in again["decisions"] if d["event"].startswith("deploy")]
+
+    def test_a_newer_commit_is_not_deployed_over_a_split(self, tmp_path: Path) -> None:
+        older = "ab" * 20
+        r = on_stack(tmp_path, promoted_world(), stack=self.apart(backend=older), live_run=NEVER)
+
+        decision = self.event(r, "decision")
+        assert (decision["action"], decision["reason"]) == ("Skip", "split_release"), r["output"]
+        assert older in decision["detail"] and RUNNING in decision["detail"]
+        assert len(self.incidents(r)) == 1
+
+    def test_a_split_while_the_host_runs_a_call_is_not_reported_yet(self, tmp_path: Path) -> None:
+        r = on_stack(tmp_path, promoted_world(), stack=self.apart(busy=True), live_run=NEVER)
+
+        assert self.event(r, "decision")["reason"] == "split_release"
+        assert "running a call" in self.event(r, "split")["incident"]
+        assert self.incidents(r) == []
+
+    def test_a_split_that_never_settles_reaches_the_stuck_alert(self, tmp_path: Path) -> None:
+        (tmp_path / "watch").mkdir()
+        (tmp_path / "watch" / "streak.json").write_text(
+            '{"Reason":"split_release","Count":5,"Alerted":false}', encoding="utf-8")
+        r = on_stack(tmp_path, promoted_world(), stack=self.apart(busy=True), live_run=NEVER)
+
+        assert self.event(r, "stuck")["ticks"] == 6
+        opened = self.incidents(r)
+        assert len(opened) == 1
+        assert "two commits" in opened[0]["title"], "the split's own, so a later tick adds none"
+        assert SHA in opened[0]["detail"] and RUNNING in opened[0]["detail"]
+
+    def test_a_frontend_whose_commit_is_not_known_is_not_already_there(
+        self, tmp_path: Path,
+    ) -> None:
+        s = stack(mykronos_backend={"sha": SHA}, mykronos_frontend={"sha": None})
+        r = on_stack(tmp_path, promoted_world(), stack=s, live_run=NEVER)
+
+        decision = self.event(r, "decision")
+        assert decision["reason"] == "running_unread", r["output"]
+        assert "mykronos-frontend" in decision["detail"]

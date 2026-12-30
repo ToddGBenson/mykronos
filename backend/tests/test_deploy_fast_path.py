@@ -184,7 +184,7 @@ def deploy(
     tag_moved: bool = False, ledger_lines: list[dict[str, Any]] | None = None,
     stack: dict[str, Any] | None = None, platform_url: str | None = None,
     registry_setting: str | None = None,
-    caller: str | None = CALLER, watch: bool = False,
+    caller: str | None = CALLER, watch: bool = False, live_run: str | None = None,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -215,6 +215,10 @@ def deploy(
     target holds; None configures no such file. On that target there is no
     backend/.env at all, and every docker call fails: neither is there.
     `watch` runs Watch-AutoDeploy.ps1 (a dry run) in the same tree instead.
+    `live_run` runs it Live. The text is the deploy.ps1 the watcher starts: a
+    stand-in for what a run leaves behind, so nothing real can be deployed.
+    Memory is plenty, there are no quiet hours, and the Hub is a file:
+    `hub` in the answer is every POST, and a GET lists the incidents opened.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
@@ -234,7 +238,7 @@ def deploy(
         stub = tmp_path / "StackDeployStub.ps1"
         shutil.copy(HERE / "tests" / "StackDeployStub.ps1", stub)
         stack_state.write_text(json.dumps(stack), encoding="utf-8")
-        config += ["    MykronosDeployTarget = 'stack-deploy'",
+        config += [f"    MykronosDeployTarget = '{stack.get('target', 'stack-deploy')}'",
                    f"    MykronosStackDeployAlias = '{stack['alias']}'",
                    f"    MykronosStackDeploySsh = '{stub}'"]
         if caller is not None:
@@ -280,6 +284,19 @@ def deploy(
     if watch:
         run = (f"'{mk / 'Watch-AutoDeploy.ps1'}' -Mode DryRun -StateDir '{tmp_path / 'watch'}' "
                f"-HubTokenFile '{tmp_path / 'none'}' -TheHubLockDir '{tmp_path / 'none'}'")
+    hub = tmp_path / "hub.jsonl"
+    if live_run is not None:
+        (mk / "deploy.ps1").write_text(live_run, encoding="utf-8")
+        auto = (mk / "AutoDeploy.ps1").read_text(encoding="utf-8")
+        assert auto.count("[int]$QuietStartHour = 22,") == 1
+        (mk / "AutoDeploy.ps1").write_text(
+            auto.replace("[int]$QuietStartHour = 22,", "[int]$QuietStartHour = 7,"),
+            encoding="utf-8")
+        hub_token = tmp_path / "hub.token"
+        hub_token.write_text("hub-for-tests", encoding="utf-8")
+        run = (f"'{mk / 'Watch-AutoDeploy.ps1'}' -Mode Live -StateDir '{tmp_path / 'watch'}' "
+               f"-HubUrl 'http://127.0.0.1:9' -HubTokenFile '{hub_token}' "
+               f"-TheHubLockDir '{tmp_path / 'none'}'")
     decisions = tmp_path / "watch" / "decisions.jsonl"
     decisions.unlink(missing_ok=True)
     web = tmp_path / "web.txt"
@@ -298,6 +315,21 @@ $global:Samples = 0
 $global:Composes = 0
 function Invoke-RestMethod {{
   param([string]$Uri, [string]$Method, $Headers, $Body, $ContentType, $TimeoutSec)
+  if ($Uri -like 'http://127.0.0.1:9/*') {{
+    # The Hub, for a Live watcher: what was posted, and what is still open.
+    $kept = @()
+    if (Test-Path '{hub}') {{
+      $kept = @(Get-Content '{hub}' | ForEach-Object {{ $_ | ConvertFrom-Json }})
+    }}
+    if ($Method -eq 'GET') {{
+      return @($kept | Where-Object {{ $_.path -like '*/api/incidents' }} | ForEach-Object {{
+        [pscustomobject]@{{ id = 1; source_ref = $_.body.source_ref; status = 'open' }} }})
+    }}
+    $body = [Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json
+    $line = @{{ path = $Uri; body = $body }} | ConvertTo-Json -Compress -Depth 9
+    Add-Content -Path '{hub}' -Value $line
+    return [pscustomobject]@{{ id = 1 }}
+  }}
   if ($Uri -like '*/api/releases') {{
     # #1236's Invoke-ReleaseNote, once merged, posts here instead of the stub below.
     $made = $Body | ConvertFrom-Json
@@ -311,6 +343,9 @@ function Invoke-RestMethod {{
   $i = [Math]::Min($global:Asked, $global:Answers.Count - 1)
   $global:Asked++
   return $global:Answers[$i]
+}}
+if ({ps_bool[live_run is not None]}) {{
+  function Get-CimInstance {{ return [pscustomobject]@{{ FreePhysicalMemory = 8000000 }} }}
 }}
 function Invoke-WebRequest {{
   param([string]$Uri, [switch]$UseBasicParsing, $TimeoutSec, $Method, $Headers)
@@ -449,6 +484,7 @@ try {{
         "reads": lines(reads), "asked": lines(asked), "notes": lines(notes),
         "running_after": stamp[-1] if stamp else None, "web": lines(web),
         "asked_how": lines(asked_how), "decisions": [json.loads(x) for x in lines(decisions)],
+        "hub": [json.loads(x) for x in lines(hub)],
         "stack": (json.loads(stack_state.read_text(encoding="utf-8-sig"))
                   if stack is not None else None),
     }

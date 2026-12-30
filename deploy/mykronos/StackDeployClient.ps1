@@ -242,14 +242,16 @@ function Get-StackDeployCallerFile {
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = "$($lines[$i])"
         if (-not $line.Trim() -or $line.TrimStart().StartsWith('#')) { continue }
-        # The line itself is never printed: it may be a token without a name.
-        if ($line -cnotmatch '^([A-Z][A-Z0-9_]*)=(.*)$') { throw "Line $($i + 1) of the caller's own file is not NAME=value." }
+        # No part of the line is printed, not even what stands where a name
+        # would: a padded secret pasted alone (ABC234==) looks like one.
+        $isPair = $line -cmatch '^([A-Z][A-Z0-9_]*)=(.*)$'
+        if (-not $isPair -or $script:StackDeployCallerKeys -cnotcontains $Matches[1]) {
+            throw ("Line $($i + 1) of the caller's own file is not NAME=value with a NAME it may hold: " +
+                "$($script:StackDeployCallerKeys -join ', ') and nothing else (no admin token: an unattended deploy is not given " +
+                "a credential it does not need).")
+        }
         $name = $Matches[1]
         $value = $Matches[2].Trim()
-        if ($script:StackDeployCallerKeys -cnotcontains $name) {
-            throw ("The caller's own file holds $name. It may hold $($script:StackDeployCallerKeys -join ', ') and nothing else: " +
-                "an unattended deploy is not given a credential it does not need.")
-        }
         if ($found.ContainsKey($name)) { throw "The caller's own file names $name twice." }
         $found[$name] = $value
     }
@@ -561,8 +563,10 @@ function Get-StackDeployWayBack {
 }
 
 function Get-StackDeployStackState {
-    # What the watcher judges a finished deploy by (AutoDeploy.ps1's
-    # Get-StackState), from `status`: each service's health, the backend's sha.
+    # What the watcher judges the stack by (AutoDeploy.ps1's Get-StackState),
+    # from `status`: each service's health and each one's commit. A release is
+    # two calls here, so the backend's commit alone says nothing about the
+    # frontend's: a run cut off between them leaves the two apart.
     # A digest that is still being watched is healthy and may be rolled back a
     # minute later, so health counts only when the host is idle on its pin.
     param([Parameter(Mandatory = $true)][object]$Target)
@@ -573,7 +577,8 @@ function Get-StackDeployStackState {
             Health = $(if (-not $s.Ok) { 'unread' } elseif ($s.Busy) { 'busy' } elseif ($s.Drift -ne $false) { 'drift' }
                 elseif ($s.Health) { $s.Health } else { 'missing' }) }
     }
-    return [pscustomobject]@{ Backend = $read['mykronos-backend'].Health; Frontend = $read['mykronos-frontend'].Health; Sha = $read['mykronos-backend'].Sha }
+    return [pscustomobject]@{ Backend = $read['mykronos-backend'].Health; Frontend = $read['mykronos-frontend'].Health
+        Sha = $read['mykronos-backend'].Sha; FrontendSha = $read['mykronos-frontend'].Sha }
 }
 
 function Test-StackDeploySmoke {

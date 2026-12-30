@@ -25,6 +25,10 @@
       main_ahead_of_promote main has a newer commit than the last promote:
                             wait for that commit's promote, do not ship the
                             older one over it
+      split_release         [TheHub #63477] the stack host's two services run
+                            different commits: no deploy starts over that.
+                            There the next two are about both services: either
+                            one's sha unread, or both on the promoted sha
       running_unread        the running image's sha could not be read, so
                             there would be nothing to roll back to
       already_running       production already runs the promoted sha
@@ -84,6 +88,25 @@
     No collector asks this host's Docker, Vault or backend/.env there; the
     ratchet is asked with the caller's own viewer token, and an allow that
     raises the score reads as ratchet_refused (rise_unrecorded).
+
+    TWO COMMITS (split_release). A release there is two calls, the backend's
+    deploy and then the frontend's, so a run that ends or is cut off between
+    them leaves the backend on the new commit and the frontend on the old
+    one, both healthy. "Runs" is therefore both commits everywhere on that
+    target: in the decision (-FrontendSha), in Test-StackOn and in
+    Get-AutoDeployOutcome (-Split). A split is never a success, never
+    already_running, and has an incident that names both commits, from the
+    run that left it or from the first later tick that sees it. NO TICK
+    DEPLOYS OVER ONE, not the same commit again and not a newer one, because:
+      - the ratchet compares the new commit with THE running one, and there
+        are two;
+      - the way back would be the split itself, so a deploy that failed
+        would put it back and say switched_back;
+      - whatever left it (a failed switch-back, a person at the host's
+        console) may still be why the next one fails, and a retry every ten
+        minutes is what the one attempt per sha is there to stop.
+    A person deploys the service that is behind at the other's pair, at the
+    host; the next tick then goes on by itself.
 
     PRE-MOVE REFUSAL VS ATTEMPT (TheHub #61644). deploy.ps1 has two kinds
     of failure and the one-attempt-per-sha memo must not confuse them:
@@ -157,6 +180,15 @@ function Test-ShaMatch {
     $b = $B.Trim().ToLowerInvariant()
     if ($a -notmatch '^[0-9a-f]{7,40}$' -or $b -notmatch '^[0-9a-f]{7,40}$') { return $false }
     return ($a.StartsWith($b) -or $b.StartsWith($a))
+}
+
+function Get-StackSplit {
+    # PURE. [TheHub #63477] "backend <sha>, frontend <sha>" when the stack
+    # host's two services run different commits, else $null. A commit that
+    # was not read is not a split: it is running_unread, or not healthy.
+    param([AllowNull()][AllowEmptyString()][string]$Backend, [AllowNull()][AllowEmptyString()][string]$Frontend)
+    if (-not $Backend -or -not $Frontend -or (Test-ShaMatch $Backend $Frontend)) { return $null }
+    return "backend $Backend, frontend $Frontend"
 }
 
 function Test-QuietHour {
@@ -353,8 +385,14 @@ function Get-AutoDeployOutcome {
           PreMoveRefusal    Get-PreMoveRefusal's kind, or $null: deploy.ps1
                             refused before anything moved
           HealthyOnNew      both containers healthy and the backend on H
+                            (on the stack host: both services on H)
           HealthyOnPrevious both healthy and the backend still on the sha
-                            that ran before
+                            that ran before (there: both services)
+          Split             [TheHub #63477] Get-StackSplit's text when the
+                            stack host's two services run different commits
+                            afterwards, or $null. Then nothing else counts:
+                            the release is not whole, whatever deploy.ps1
+                            said it did and however healthy both are
           PreviousKnown     a rollback target was recorded
           Simulate          -SimulateFailedHealth: treat the new stack as
                             failed whatever it reports
@@ -368,7 +406,7 @@ function Get-AutoDeployOutcome {
                             what it left).
         Returns Result, Counted (does this spend the sha's one attempt),
         Rollback (should the watcher roll back), Reason (the refusal kind,
-        $null for an attempt) and Why.
+        split_release, or $null for any other attempt) and Why.
     #>
     param(
         [int]$Code,
@@ -380,7 +418,8 @@ function Get-AutoDeployOutcome {
         [bool]$Simulate = $false,
         # [TheHub #63477] The deploy went to the stack host: there is no
         # -Restore there, so Rollback is never asked for; a person is.
-        [bool]$RemoteTarget = $false
+        [bool]$RemoteTarget = $false,
+        [AllowNull()][AllowEmptyString()][string]$Split = $null
     )
     function Format-Outcome([string]$Result, [bool]$Counted, [bool]$Rollback, [string]$Why, [string]$Reason = $null) {
         if ($RemoteTarget -and $Rollback) {
@@ -402,6 +441,10 @@ function Get-AutoDeployOutcome {
                 "deploy.ps1 refused before anything moved ($PreMoveRefusal, exit $Code); production is unchanged") $PreMoveRefusal)
     }
     $said = $(if ($DeployResult) { "$($DeployResult.outcome)" } else { '' })
+    if ($Split) {
+        return (Format-Outcome 'failed' $true $false ("the stack host's two services run different commits: $Split " +
+                "(deploy.ps1 exited $Code$(if ($said) { ", saying $said" } else { ' with no result line' })). A person is needed") 'split_release')
+    }
     $on = $(if ($DeployResult -and $DeployResult.running_sha) { " (production runs $($DeployResult.running_sha))" } else { '' })
     $told = switch ($said) {
         'held' {
@@ -530,7 +573,11 @@ function Get-AutoDeployDecision {
         [int]$UtcOffsetHours = -7,
         # [TheHub #63477] The deploy target is the stack host: this host's
         # Vault and Docker VM are not what a deploy there depends on.
-        [bool]$RemoteTarget = $false
+        [bool]$RemoteTarget = $false,
+        # The commit its frontend runs; $RunningSha is the backend's. There
+        # "runs" is both, so an unread one is running_unread. Not used, and
+        # not asked for, on the local target.
+        [AllowNull()][AllowEmptyString()][string]$FrontendSha = $null
     )
 
     $reasons = New-Object System.Collections.Generic.List[object]
@@ -563,8 +610,15 @@ function Get-AutoDeployDecision {
     }
 
     # 2. Is it already there, and was it tried.
+    $split = $(if ($RemoteTarget) { Get-StackSplit -Backend $RunningSha -Frontend $FrontendSha } else { $null })
     if (-not $RunningSha) {
         Add-Reason 'running_unread' 'the running mykronos-backend reports no MYKRONOS_BUILD_SHA, so there is nothing to roll back to'
+    } elseif ($RemoteTarget -and -not $FrontendSha) {
+        Add-Reason 'running_unread' ("the stack host did not say which commit mykronos-frontend runs (the backend runs " +
+            "$(Get-Short $RunningSha)), so what runs there is not known")
+    } elseif ($split) {
+        Add-Reason 'split_release' ("the stack host's two services run different commits: $split. A release stopped between them " +
+            "or one was deployed alone; nothing deploys over it")
     } elseif ($promotedOk -and (Test-ShaMatch $promoted $RunningSha)) {
         Add-Reason 'already_running' "production already runs $(Get-Short $promoted)"
     } else {
@@ -1099,8 +1153,9 @@ function Get-AutoDeployStackRollback {
 }
 
 function Get-StackState {
-    # What the deploy is judged by afterwards: both containers healthy and
-    # the backend running the sha that was asked for.
+    # What the deploy is judged by afterwards on this host: both containers
+    # healthy and the backend running the sha that was asked for. The stack
+    # host's is Get-StackDeployStackState (StackDeployClient.ps1).
     param([string]$Backend = 'mykronos-backend', [string]$Frontend = 'mykronos-frontend')
     $b = (docker inspect -f '{{.State.Health.Status}}' $Backend 2>$null)
     $f = (docker inspect -f '{{.State.Health.Status}}' $Frontend 2>$null)
@@ -1112,6 +1167,9 @@ function Get-StackState {
 }
 
 function Test-StackOn {
-    param($State, [string]$Sha)
-    return ($State.Backend -eq 'healthy' -and $State.Frontend -eq 'healthy' -and (Test-ShaMatch $State.Sha $Sha))
+    # -RemoteTarget [TheHub #63477]: the frontend's commit is required too. A
+    # state that does not carry one is then not on $Sha.
+    param($State, [string]$Sha, [bool]$RemoteTarget = $false)
+    return ($State.Backend -eq 'healthy' -and $State.Frontend -eq 'healthy' -and (Test-ShaMatch $State.Sha $Sha) -and
+        (-not $RemoteTarget -or (Test-ShaMatch $State.FrontendSha $Sha)))
 }

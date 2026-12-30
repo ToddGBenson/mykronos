@@ -1095,7 +1095,7 @@ Describe 'Auto Deploy on the stack-deploy target (TheHub #63477)' {
             FrontendHex = ('4' * 64); BackendSha = $script:Prev; FrontendSha = $script:Prev }
     }
     It 'does not ask this host''s Vault or Docker VM: nothing runs here' {
-        $in = Get-GreenInput; $in.VaultSealed = $null; $in.VmFreeMB = $null; $in.RemoteTarget = $true
+        $in = Get-GreenInput; $in.VaultSealed = $null; $in.VmFreeMB = $null; $in.RemoteTarget = $true; $in.FrontendSha = $script:Prev
         $d = Get-AutoDeployDecision @in
         $d.Action | Should -Be 'Deploy'
         $d.Checks | Should -Contain 'vault_not_here'
@@ -1128,6 +1128,66 @@ Describe 'Auto Deploy on the stack-deploy target (TheHub #63477)' {
             $n.Result | Should -Be 'not_attempted' -Because $k
             $n.Counted | Should -BeFalse -Because $k
         }
+    }
+    It 'says split_release, never already_running or ready, when the two services run different commits: <Why>' -TestCases @(
+        @{ Why = 'the backend is on the promoted one'; Back = 'H'; Front = 'Prev' }
+        @{ Why = 'the frontend is on the promoted one'; Back = 'Prev'; Front = 'H' }
+        @{ Why = 'neither is'; Back = 'Prev'; Front = 'Newer' }
+    ) {
+        param($Back, $Front)
+        $at = @{ H = $script:H; Prev = $script:Prev; Newer = $script:Newer }
+        $in = Get-GreenInput; $in.RemoteTarget = $true; $in.RunningSha = $at[$Back]; $in.FrontendSha = $at[$Front]
+        $d = Get-AutoDeployDecision @in
+        $d.Reason | Should -Be 'split_release'
+        $d.Execute | Should -BeFalse
+        $d.Detail | Should -Match $at[$Back]
+        $d.Detail | Should -Match $at[$Front]
+        @($d.Reasons | ForEach-Object { $_.Code }) | Should -Not -Contain 'already_running'
+        # Counted for the stuck alert: it is not a wait.
+        (Step-AutoDeployStreak -Previous ([pscustomobject]@{ Reason = 'split_release'; Count = 5; Alerted = $false }) -Reason $d.Reason).Alert | Should -BeTrue
+    }
+    It 'does not know what runs without the frontend''s commit, and is already there only when both are' {
+        $in = Get-GreenInput; $in.RemoteTarget = $true; $in.RunningSha = $script:H; $in.FrontendSha = $null
+        $d = Get-AutoDeployDecision @in
+        $d.Reason | Should -Be 'running_unread'
+        $d.Detail | Should -Match 'mykronos-frontend'
+        $in.FrontendSha = $script:H
+        (Get-AutoDeployDecision @in).Reason | Should -Be 'already_running'
+    }
+    It 'asks nothing about the frontend''s commit on the local target' {
+        $in = Get-GreenInput; $in.RunningSha = $script:H; $in.FrontendSha = $script:Prev
+        (Get-AutoDeployDecision @in).Reason | Should -Be 'already_running'
+        Test-StackOn ([pscustomobject]@{ Backend = 'healthy'; Frontend = 'healthy'; Sha = $script:H }) $script:H | Should -BeTrue
+    }
+    It 'is on a commit only when both services are; a state without the frontend''s is not' {
+        $s = [pscustomobject]@{ Backend = 'healthy'; Frontend = 'healthy'; Sha = $script:H; FrontendSha = $script:H }
+        Test-StackOn $s $script:H -RemoteTarget $true | Should -BeTrue
+        $s.FrontendSha = $script:Prev
+        Test-StackOn $s $script:H -RemoteTarget $true | Should -BeFalse
+        Test-StackOn $s $script:Prev -RemoteTarget $true | Should -BeFalse
+        Test-StackOn ([pscustomobject]@{ Backend = 'healthy'; Frontend = 'healthy'; Sha = $script:H }) $script:H -RemoteTarget $true | Should -BeFalse
+    }
+    It 'never calls a split a success, whatever deploy.ps1 said (<Said>, exit <Code>)' -TestCases @(
+        @{ Said = $null; Code = 1 }, @{ Said = $null; Code = 0 }, @{ Said = 'error'; Code = 1 }, @{ Said = 'held'; Code = 0 }
+        @{ Said = 'switched_back'; Code = 1 }, @{ Said = 'switch_back_failed'; Code = 1 }, @{ Said = 'superseded'; Code = 1 }
+    ) {
+        param($Said, $Code)
+        $line = $(if ($Said) { [pscustomobject]@{ outcome = $Said; target = 'stack-deploy' } } else { $null })
+        $split = Get-StackSplit -Backend $script:H -Frontend $script:Prev
+        # Healthy on both counts, as a reader of the backend alone would say.
+        $o = Get-AutoDeployOutcome -Code $Code -DeployResult $line -Split $split -HealthyOnNew $true -HealthyOnPrevious $true -PreviousKnown $true -RemoteTarget $true
+        $o.Result | Should -Be 'failed'
+        $o.Reason | Should -Be 'split_release'
+        $o.Counted | Should -BeTrue
+        $o.Rollback | Should -BeFalse
+        $o.Why | Should -Match "backend $script:H, frontend $script:Prev"
+    }
+    It 'leaves a refusal and a run that is still going as they were, split or not' {
+        $split = Get-StackSplit -Backend $script:H -Frontend $script:Prev
+        (Get-AutoDeployOutcome -Code 1 -PreMoveRefusal 'stack_busy' -Split $split -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true).Result | Should -Be 'not_attempted'
+        (Get-AutoDeployOutcome -Code 124 -Split $split -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true).Result | Should -Be 'timeout'
+        Get-StackSplit -Backend $script:H -Frontend $script:H | Should -BeNullOrEmpty
+        Get-StackSplit -Backend $script:H -Frontend $null | Should -BeNullOrEmpty
     }
     It 'reads the way back and the rollback supply from the stack host''s status' {
         $t = [pscustomobject]@{ Kind = 'stack-deploy'; Remote = $true }

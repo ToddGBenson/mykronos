@@ -37,6 +37,13 @@
     host's deploy tool, the ratchet's token from the caller's own file, and
     Vault, Docker, its VM and backend/.env here are not read at all. There
     is no -Restore there either (StackDeployClient.ps1 says what replaces it).
+    What runs there is two commits, the backend's and the frontend's, and
+    both must be the same one: when they differ (split_release) nothing
+    deploys, and in Live one incident names both commits, from the first
+    tick that finds the host idle that way (a host running a call may be
+    mid-release). A deploy lock held here does not silence it: a run that
+    was cut off leaves its lock behind. AutoDeploy.ps1 says why no tick
+    deploys over a split.
 
     -Mode DryRun (THE DEFAULT) stops after the decision: nothing is run,
     nothing is written to the Hub, the attempts memo is not touched.
@@ -242,6 +249,16 @@ function Open-DeployIncident {
     }
 }
 
+function Open-SplitIncident([string]$Backend, [string]$Frontend, [string]$Detail) {
+    # [TheHub #63477] One incident per pair of commits, whichever sees it: the
+    # run that left the split, a later tick, or the stuck alert.
+    return (Open-DeployIncident -Ref "mykronos-auto-deploy:split:$(Get-Short $Backend):$(Get-Short $Frontend)" `
+            -Title "MyKronos runs two commits: backend $(Get-Short $Backend), frontend $(Get-Short $Frontend)" -Detail (
+            "$Detail Nothing deploys until both services run one commit. Backend: $Backend. Frontend: $Frontend. " +
+            "At the stack host, read 'status' for both, then deploy the one that is behind at the other's pair, or the newer " +
+            "one back at the older's; a service that runs something other than its pin (drift) has to be settled first."))
+}
+
 function Invoke-DeployScript {
     # deploy.ps1 in a child pwsh. -NonInteractive: if anything in it ever
     # prompts, the child fails instead of waiting for a keyboard nobody is at.
@@ -264,9 +281,10 @@ function Invoke-DeployScript {
     return $proc.ExitCode
 }
 
-function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha) {
+function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha, [scriptblock]$Incident = $null) {
     # Reads streak.json, counts this tick, and on the tick the same blocking
     # reason reaches -StuckTicks says so once (JSONL always; the Hub in Live).
+    # -Incident opens the reason's own incident instead of the general one.
     $prev = $null
     try {
         if (Test-Path -LiteralPath $streakFile) { $prev = Get-Content -LiteralPath $streakFile -Raw | ConvertFrom-Json }
@@ -280,15 +298,15 @@ function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha) {
     $minutes = $streak.Count * 10
     $text = "MyKronos auto-deploy stuck: $Reason for $($streak.Count) ticks (~$minutes min)"
     $hub = 'not sent (DryRun)'
-    $incident = $null
+    $opened = $null
     if ($Mode -eq 'Live') {
         $hub = Send-HostJobRun -Ok $false -ErrorText "$text. $Detail" -Summary @{ phase = 'stuck'; reason = $Reason; ticks = $streak.Count; sha = (Get-Short $Sha) }
-        $incident = Open-DeployIncident -Ref "mykronos-auto-deploy:stuck:$Reason" -Title $text -Detail (
-            "Every tick for about $minutes minutes has skipped with '$Reason': $Detail " +
-            "The watcher keeps skipping until the cause is cleared. Read decisions.jsonl in $StateDir.")
+        $said = "Every tick for about $minutes minutes has skipped with '$Reason': $Detail " +
+            "The watcher keeps skipping until the cause is cleared. Read decisions.jsonl in $StateDir."
+        $opened = $(if ($Incident) { & $Incident $said } else { Open-DeployIncident -Ref "mykronos-auto-deploy:stuck:$Reason" -Title $text -Detail $said })
     }
     Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'stuck'; mode = $Mode; reason = $Reason; sha = $Sha
-        ticks = $streak.Count; detail = $Detail; hub = $hub; incident = $incident }
+        ticks = $streak.Count; detail = $Detail; hub = $hub; incident = $opened }
     Write-Host "STUCK $Reason for $($streak.Count) ticks" -ForegroundColor Red
 }
 
@@ -345,11 +363,22 @@ if ($remote) {
 $promote = Get-PromotedSha
 $mainHead = Get-MainHead -RepoRoot $repoRoot
 $stackWayBack = $null
+$frontendRunning = $null
+$stackNow = $null
 if ($remote) {
     # One read of both services: the pair each runs and is pinned to (the way
-    # back and the rollback supply) and the backend's stamp (the running sha).
+    # back and the rollback supply) and both stamps (what runs). With no way
+    # back to name (busy, drift, a stamp missing) both are read again, for the
+    # commits alone: what runs is never the backend's word for the two.
     $stackWayBack = Get-StackDeployWayBack -Target $stackTarget
-    $running = $(if ($stackWayBack) { $stackWayBack.BackendSha } else { Get-StackDeployRunningSha -Target $stackTarget -Quiet })
+    if ($stackWayBack) {
+        $running = $stackWayBack.BackendSha
+        $frontendRunning = $stackWayBack.FrontendSha
+    } else {
+        $stackNow = Get-StackDeployStackState -Target $stackTarget
+        $running = $stackNow.Sha
+        $frontendRunning = $stackNow.FrontendSha
+    }
     $rollbackSupply = Get-AutoDeployStackRollback -StackWayBack $stackWayBack -Running $running
 } else {
 $running = Get-RunningSha
@@ -398,7 +427,8 @@ try {
 $decision = Get-AutoDeployDecision -PromotedSha $promote.Sha -MainHead $mainHead -RunningSha $running `
     -LockHeld $lockHeld -OtherDeployRunning $otherHeld -VaultSealed $sealed -VmFreeMB $vmFree `
     -WindowsFreeMB $winFree -NowUtc $tickStart -Attempts $attempts -RollbackAvailable $rollbackSupply.Available `
-    -Ratchet $ratchet -Fast (-not $NoFast) -FastVerdict $fastVerdict -WayBack $wayBack -Mode $Mode -RemoteTarget $remote
+    -Ratchet $ratchet -Fast (-not $NoFast) -FastVerdict $fastVerdict -WayBack $wayBack -Mode $Mode -RemoteTarget $remote `
+    -FrontendSha $frontendRunning
 
 $inputs = [ordered]@{
     target = $stackTarget.Kind
@@ -414,6 +444,7 @@ $inputs = [ordered]@{
     lock_held = $lockHeld; thehub_lock_held = $otherHeld; vault_sealed = $sealed
     vm_free_mb = $vmFree; windows_free_mb = $winFree
 }
+if ($remote) { $inputs['running_frontend_sha'] = $frontendRunning }
 Write-AutoDeployJsonl -Path $jsonl -Entry @{
     event = 'decision'; mode = $Mode; action = $decision.Action; reason = $decision.Reason
     detail = $decision.Detail; reasons = @($decision.Reasons | ForEach-Object { $_.Code })
@@ -422,7 +453,25 @@ Write-AutoDeployJsonl -Path $jsonl -Entry @{
 $prefix = $(if ($Mode -eq 'DryRun') { 'DRYRUN ' } else { '' })
 foreach ($r in $decision.Reasons) { Write-Host "${prefix}skip $($r.Code): $($r.Detail)" }
 Write-Host "${prefix}decision=$($decision.Action) reason=$($decision.Reason) sha=$(Get-Short $decision.Sha)"
-Invoke-StreakTick -Reason $decision.Reason -Detail $decision.Detail -Sha $decision.Sha
+$splitNow = $(if ($remote) { Get-StackSplit -Backend $running -Frontend $frontendRunning } else { $null })
+$splitIncident = $(if ($splitNow) { { param([string]$Said) Open-SplitIncident -Backend $running -Frontend $frontendRunning -Detail $Said } } else { $null })
+Invoke-StreakTick -Reason $decision.Reason -Detail $decision.Detail -Sha $decision.Sha -Incident $splitIncident
+if ($splitNow) {
+    # Said on the first tick that finds the host idle that way, whatever the
+    # headline is. While a call runs there a release may be under way; if it
+    # never ends, the stuck alert above opens the same incident.
+    $told = $(if ($stackNow -and 'busy' -in @($stackNow.Backend, $stackNow.Frontend)) { 'not opened yet: the stack host is running a call' }
+        elseif ($Mode -ne 'Live') { 'not sent (DryRun)' }
+        else {
+            & $splitIncident ("Seen by a tick, promoted $(Get-Short $promote.Sha)$(if ($stackNow) { ", backend=$($stackNow.Backend) frontend=$($stackNow.Frontend)" })." +
+                $(if ($lockHeld) { " A deploy lock is held here by $(Format-MykronosDeployLockOwner (Read-MykronosDeployLockOwner -Path $lockPath)): " +
+                        'a run that was cut off leaves it, and a person clears it once nothing runs ' +
+                        '(a release between its two services this very minute looks the same).' } else { '' }))
+        })
+    Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'split'; mode = $Mode; reason = 'split_release'; sha = $decision.Sha
+        detail = $splitNow; incident = $told }
+    Write-Host "SPLIT $splitNow ($told)" -ForegroundColor Red
+}
 
 if ($decision.Action -ne 'Deploy') { exit 3 }
 if (-not $decision.Execute) { exit 0 }
@@ -480,8 +529,10 @@ try {
     if (-not $deployResult) {
         Write-Host "no result line: deploy.ps1 printed no DEPLOY-RESULT line in $deployLog; the outcome is inferred from health." -ForegroundColor Yellow
     }
-    $outcome = Get-AutoDeployOutcome -Code $code -PreMoveRefusal $preMove -DeployResult $deployResult -HealthyOnNew (Test-StackOn $after $sha) `
-        -HealthyOnPrevious ([bool]$previous -and (Test-StackOn $after $previous)) `
+    $splitAfter = $(if ($remote) { Get-StackSplit -Backend $after.Sha -Frontend $after.FrontendSha } else { $null })
+    $outcome = Get-AutoDeployOutcome -Code $code -PreMoveRefusal $preMove -DeployResult $deployResult -Split $splitAfter `
+        -HealthyOnNew (Test-StackOn $after $sha -RemoteTarget $remote) `
+        -HealthyOnPrevious ([bool]$previous -and (Test-StackOn $after $previous -RemoteTarget $remote)) `
         -PreviousKnown ([bool]$previousTag) -Simulate ([bool]$SimulateFailedHealth) `
         -RemoteTarget ($remote -or ($deployResult -and "$($deployResult.target)" -eq 'stack-deploy'))
     $result = $outcome.Result
@@ -494,7 +545,7 @@ try {
     } elseif ($result -eq 'failed' -and $remote) {
         # [TheHub #63477] No -Restore on the stack host: deploy.ps1 switched
         # back itself, and what it could not put back needs a person.
-        $rollback = $(if ($deployResult -and "$($deployResult.outcome)" -eq 'switched_back') { 'done by deploy.ps1 on the stack host (switched_back)' }
+        $rollback = $(if ($deployResult -and "$($deployResult.outcome)" -eq 'switched_back' -and -not $splitAfter) { 'done by deploy.ps1 on the stack host (switched_back)' }
             else { 'not here: the stack-deploy target has no -Restore; a person reads status on the stack host' })
     } elseif ($result -eq 'failed' -and -not $outcome.Rollback) {
         $rollback = 'impossible (no previous tag was recorded)'
@@ -540,12 +591,14 @@ try {
                 "MyKronos auto-deploy of $s12 succeeded with a warning (exit $code)"
             } elseif ($outcome.Reason) { "MyKronos auto-deploy of $s12 not attempted: $($outcome.Reason)"
             } else { "MyKronos auto-deploy of $s12 $result" })
-        $incident = Open-DeployIncident -Ref "mykronos-auto-deploy:$sha" -Title $title -Severity $sev -Detail (
-            "Watch-AutoDeploy.ps1 ran deploy.ps1 -Tag $sha -Registry $Registry. result=$result exit=$code ($($outcome.Why)) " +
-            "backend=$($after.Backend) frontend=$($after.Frontend) running=$(Get-Short $after.Sha) rollback=$rollback. " +
-            "Output: $deployLog" + $(if ($rollbackLog) { "; rollback output: $rollbackLog." } else { '.' }) + " $retry")
+        $said = "Watch-AutoDeploy.ps1 ran deploy.ps1 -Tag $sha -Registry $Registry. result=$result exit=$code ($($outcome.Why)) " +
+            "backend=$($after.Backend) frontend=$($after.Frontend) running=$(Get-Short $after.Sha)" +
+            $(if ($remote) { " frontend_running=$(Get-Short $after.FrontendSha)" } else { '' }) + " rollback=$rollback. " +
+            "Output: $deployLog" + $(if ($rollbackLog) { "; rollback output: $rollbackLog." } else { '.' })
+        $incident = $(if ($outcome.Reason -eq 'split_release') { Open-SplitIncident -Backend $after.Sha -Frontend $after.FrontendSha -Detail $said }
+            else { Open-DeployIncident -Ref "mykronos-auto-deploy:$sha" -Title $title -Severity $sev -Detail "$said $retry" })
     }
-    Write-AutoDeployJsonl -Path $jsonl -Entry @{
+    $entry = @{
         event = 'deploy'; mode = $Mode; sha = $sha; previous = $previous; previous_tag = $previousTag; result = $result
         exit = $code; why = $outcome.Why; counted = $outcome.Counted; attempted = $outcome.Counted; reason = $outcome.Reason
         result_line = $resultLine
@@ -554,6 +607,8 @@ try {
         started_at = (Get-Stamp $startUtc); finished_at = (Get-Stamp $endUtc)
         duration_ms = $durationMs; log = $deployLog; rollback_log = $rollbackLog; hub = $hub; incident = $incident
     }
+    if ($remote) { $entry['frontend_running_after'] = $after.FrontendSha }
+    Write-AutoDeployJsonl -Path $jsonl -Entry $entry
     Write-Host "RESULT $s12 $result exit=$code rollback=$rollback ($([int]($durationMs / 1000)) s)"
     $exitCode = $(if ($ok) { 0 } elseif ($timedOut) { 124 } elseif ($code -eq 75) { 75 } else { 1 })
 } finally {

@@ -20,7 +20,8 @@
     Its world is a JSON file named by STACK_DEPLOY_STUB_STATE:
       alias        the one alias it answers to (anything else: exit 255, as ssh)
       services     per service: pinned, running (hex64), sha (of what runs),
-                   health, last (the nested object, or absent)
+                   health, last (the nested object, or absent), and drift to
+                   claim one that is not what the two digests say
       busy         the host's lock is held (a deploy then answers busy)
       in_progress  what status reports while busy, or absent
       script       "<verb> <svc>" -> a queue of answers, used in order, else
@@ -37,6 +38,8 @@
                      drop           the session drops after the call ended
                      unsent         the session drops before the host ran it
                      superseded_by  a hex64 that runs now (someone else's)
+                     then_runs      a hex64 someone put there after the call
+                                    ended and wrote its `last`
                      lines, exit    printed or used as given
                    and for status:
                      set            fields of the line to replace
@@ -120,7 +123,7 @@ if ($verb -ceq 'status') {
         $line['running_digest'] = $s['running']
         $line['running_sha'] = $s['sha']
         $line['health'] = $s['health']
-        $line['drift'] = -not ($s['pinned'] -and $s['pinned'] -ceq $s['running'])
+        $line['drift'] = $(if ($s.ContainsKey('drift')) { $s['drift'] } else { -not ($s['pinned'] -and $s['pinned'] -ceq $s['running']) })
         $line['busy'] = $busy
         $line['in_progress'] = $(if ($busy) { $state['in_progress'] } else { $null })
         if ($s['last']) {
@@ -155,6 +158,7 @@ if ($verb -ceq 'deploy' -and ($outcome -in @('ok', 'noop') -or $answer['apply'])
 if ($outcome -cne 'busy') {
     $s['last'] = [ordered]@{ id = $id; verb = $verb; outcome = $outcome; digest = $hex; sha = $sha; step = $step; kind = $kind; at = $now }
 }
+if ($answer['then_runs']) { $s['running'] = $answer['then_runs']; $s['sha'] = ('e' * 40) }
 Save-State
 if ($answer['drop']) { exit 255 }
 $code = $(if ($answer.ContainsKey('exit')) { [int]$answer['exit'] } else { $exitFor[$outcome] })
