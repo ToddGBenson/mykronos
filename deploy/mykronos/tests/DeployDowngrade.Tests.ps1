@@ -68,11 +68,12 @@ BeforeAll {
     # [TheHub #62970] The publish record the pull is bound to, from a stand-in.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\DeployVerdict.ps1') -Destination (Join-Path $deployDir 'DeployVerdict.ps1')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PublishedConcourse.ps1') -Destination (Join-Path $deployDir 'ConcourseRead.ps1')
-    # [TheHub #63477] The deploy target's reader; its operator config is a
-    # TestDrive file that does not exist, so the target is local.
+    # [TheHub #63477] The deploy target's reader. It and the registry setting
+    # ([TheHub #63474]) read a TestDrive operator file, never the real one; it
+    # does not exist, so the target is local.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\StackDeployClient.ps1') -Destination (Join-Path $deployDir 'StackDeployClient.ps1')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\OperatorEndpoint.ps1') -Destination (Join-Path $script:Tree 'deploy\OperatorEndpoint.ps1')
-    $script:NoConfig = Join-Path $script:Base 'no-endpoints.psd1'
+    $script:OperatorConfig = Join-Path $script:Base 'endpoints.psd1'
     $script:LockDir = Join-Path $script:Base 'deploy.lock'
     $script:Deploy = Join-Path $deployDir 'deploy.ps1'
     $script:Ledger = Join-Path $deployDir 'deploy-risk-log.jsonl'
@@ -128,7 +129,7 @@ exit 1
             $env:STUB_SWITCH_FILE = $script:SwitchFile
             $env:MYKRONOS_DEPLOY_LOCK_DIR = $script:LockDir
             $env:MYKRONOS_DEPLOY_LOCK_TOKEN = $null
-            $env:MYKRONOS_OPERATOR_CONFIG = $script:NoConfig
+            $env:MYKRONOS_OPERATOR_CONFIG = $script:OperatorConfig
             & $script:Pwsh -NoProfile -NonInteractive -File $script:Deploy @DeployArgs *> $log
             $code = $LASTEXITCODE
         } finally {

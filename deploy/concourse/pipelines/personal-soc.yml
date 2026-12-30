@@ -196,6 +196,9 @@ resources:
     icon: radar
     source:
       endpoint: ((minio-endpoint))
+      # Path style, said outright: given a host name rather than an IP, the
+      # resource puts the bucket in the host name, and no such name resolves.
+      use_path_style: true
       bucket: ((netassess-bucket))
       regexp: runs/netassess-(.*).zip
       access_key_id: ((minio-access-key))

@@ -104,8 +104,9 @@ def deploy(
     shutil.copy(SCRIPT.parent / "DeployVerdict.ps1",
                 tree / "deploy" / "mykronos" / "DeployVerdict.ps1")
     shutil.copy(PUBLISHED_CONCOURSE, tree / "deploy" / "mykronos" / "ConcourseRead.ps1")
-    # [TheHub #63477] The deploy target's reader, and the operator config it
-    # reads: a file that does not exist, so the target is local.
+    # [TheHub #63477] The deploy target's reader. It and the registry setting
+    # ([TheHub #63474]) read a scratch operator file, never the real one; it
+    # does not exist, so the target is local.
     shutil.copy(SCRIPT.parent / "StackDeployClient.ps1",
                 tree / "deploy" / "mykronos" / "StackDeployClient.ps1")
     shutil.copy(SCRIPT.parent.parent / "OperatorEndpoint.ps1",
@@ -122,7 +123,7 @@ def deploy(
     no_start = "" if start else "-NoStart"
     program = f"""
 $env:MYKRONOS_DEPLOY_LOCK_DIR = '{tmp_path / "deploy.lock"}'
-$env:MYKRONOS_OPERATOR_CONFIG = '{tmp_path / "no-endpoints.psd1"}'
+$env:MYKRONOS_OPERATOR_CONFIG = '{tmp_path / "endpoints.psd1"}'
 $global:Answers = @(Get-Content -Raw '{fixture}' | ConvertFrom-Json)
 $global:Asked = 0
 function Invoke-RestMethod {{

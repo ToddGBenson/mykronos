@@ -120,6 +120,10 @@ HOST_CHECK_TASKS = {
     # (75, 2, 137); a verdict goes on in `checked/` to report-inventory,
     # which uploads and declares no infra.
     ("thehub.yml", "api-inventory", "check-inventory"),
+    # TheHub #63480: deploy-tool scans the digest it pushed. It installs
+    # nothing, and writes infra/reason only when trivy exits other than 0
+    # (clean) or 3 (a fixable CRITICAL): the image was not judged.
+    ("thehub.yml", "deploy-tool", "scan-image"),
     *(
         ("thehub.yml", job, "linux-verdict")
         for job in ("pr-gates", "gate-smoke", "container-tiers", "unit")

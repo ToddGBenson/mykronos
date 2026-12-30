@@ -180,7 +180,6 @@ param(
     # remains.
     [int]$DeployTimeoutMinutes = 25,
 
-    [string]$Registry = "192.168.65.254:5000",
     [string]$ProwlerVersion = "5.5.0",
     [string]$TimeZone = "America/Phoenix",
 
@@ -501,6 +500,19 @@ if ($fromFile) {
     Write-Host "  Move them:  .\Import-EnvSecretsToVault.ps1 -Pipeline $Pipeline" -ForegroundColor DarkGray
 }
 
+# Two values that are not secrets and still come only from Vault (TheHub
+# #63537): this repository is public, and where `registry` and `minio-endpoint`
+# point is not for it. So there is no fallback here to write into the vars
+# file, and a missing one is said, not refused: the config applied below is the
+# same either way, and resolves as soon as the value is in Vault.
+$notInVault = @(@("registry", "minio-endpoint") | Where-Object { -not (Test-VaultSecret -Name $_) })
+if ($notInVault) {
+    Write-Host "NOT readable in Vault, and nothing else supplies them: $($notInVault -join ', ')" -ForegroundColor Red
+    Write-Host "  Every step and resource check that names one will error until they are." -ForegroundColor Red
+    Write-Host "  Set one:   .\vault-secret.ps1 set <name> -Scope team" -ForegroundColor DarkGray
+    Write-Host "  Sealed?    .\vault-unseal.ps1" -ForegroundColor DarkGray
+}
+
 $varsFile = Join-Path ([System.IO.Path]::GetTempPath()) "thehub-vars-$(Get-Random).yml"
 $tempConfig = $null
 try {
@@ -557,7 +569,6 @@ try {
         # The job announces the override on every blocked commit either way.
         "thehub-oracle-blocking: '$OracleBlocking'",
         "github-token: $ghToken",
-        "registry: $Registry",
         "prowler-version: $ProwlerVersion",
         "scan-timezone: $TimeZone",
         "thehub-demo-url: $DemoUrl",
@@ -580,10 +591,6 @@ try {
         "thehub-url: $TheHubUrl",
         # The job links in TheHub's failure reports (TheHub #63313).
         "concourse-url: $ConcourseLinkUrl",
-        # Host IP, not a Docker name: garden task containers resolve through the
-        # public servers set in compose and have never heard of `minio`. Same
-        # address, and the same reason, as the other two set-pipeline scripts.
-        "minio-endpoint: http://192.168.65.254:9000",
         "azure-client-id: $azureClientId",
         "azure-client-secret: $azureClientSecret",
         "azure-tenant-id: $azureTenantId",

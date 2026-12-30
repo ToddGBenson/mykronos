@@ -193,6 +193,11 @@ def _vars_in(node: object) -> set[str]:
     return set(re.findall(r"\(\(([A-Za-z0-9_.-]+)\)\)", yaml.safe_dump(node, width=10_000)))
 
 
+#: Addresses of this host's services that Vault holds instead of vars/thehub.yml
+#: (TheHub #63537). Still this host's view, so still not for a task on linux-3.
+IN_VAULT = frozenset({"registry", "minio-endpoint"})
+
+
 def _committed_vars() -> dict[str, Any]:
     loaded: dict[str, Any] = yaml.safe_load(VARS.read_text(encoding="utf-8"))
     return loaded
@@ -206,10 +211,11 @@ def test_no_address_from_this_hosts_vars_reaches_linux_3() -> None:
         hosts_view = sorted(
             name
             for name in _vars_in(task)
-            if name in committed and re.search(r"://|:\d+$", str(committed[name]))
+            if name in IN_VAULT
+            or (name in committed and re.search(r"://|:\d+$", str(committed[name])))
         )
         assert not hosts_view, (
-            f"{task['task']} runs on linux-3 but reads {hosts_view} from vars/thehub.yml, "
+            f"{task['task']} runs on linux-3 but reads {hosts_view}, "
             "an address as THIS host reaches it; linux-3 cannot route to it (dast-staging #86)"
         )
 

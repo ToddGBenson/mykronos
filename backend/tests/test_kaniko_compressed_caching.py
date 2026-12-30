@@ -43,6 +43,9 @@ _COMMENT = re.compile(r"(^|\s)#.*$")
 # so a reader that finds nothing cannot pass by having nothing to check.
 KNOWN = {
     ("thehub.yml", "build", "kaniko"),
+    # TheHub #63480: build deploy-tool/ and push estate/stack-deploy, on the
+    # same worker as `build`, so under the same snapshot memory.
+    ("thehub.yml", "deploy-tool", "kaniko"),
     ("thehub.yml", "image-refresh", "build"),
     ("mykronos.yml", "image-refresh", "build"),
     ("mykronos.yml", "publish-frontend", "kaniko"),

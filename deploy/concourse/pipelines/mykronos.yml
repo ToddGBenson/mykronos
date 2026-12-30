@@ -49,6 +49,22 @@ groups:
   - name: pipeline
     jobs: [set-pipeline]
 
+# [TheHub #63494] `tags: [linux]` on a resource places its CHECK on the remote
+# `linux` workers, and with it the fetch of its type's image for that check
+# (the type below is custom). Every get and put of it keeps its own step's
+# tags (atc/builds/planner.go). A check also gates build start (Concourse
+# 8.3.4): a build of a job that gets an unpinned resource without `passed:`
+# starts only once that resource's check has run since the build was created.
+# A check on a remote worker that is off freezes, and those builds stay
+# pending with nothing reported. So every such check stays here (R9) until the
+# web node runs on the remote host and has held.
+# No resource here is tagged: every image check gates a build.
+# deploy/concourse/STEP-PLACEMENT.md classifies every step and check of this
+# pipeline, and scripts/step_placement.py writes it;
+# backend/tests/test_step_placement.py fails when a tag here contradicts it.
+# The resource TYPE below stays untagged: a type's tags come before a step's
+# for the fetch of its image (atc FetchImagePlan), so tagging it would send
+# that fetch, for every registry-image step and check here, to a remote worker.
 resource_types:
   - name: registry-image
     type: registry-image
@@ -165,6 +181,9 @@ resources:
     icon: package-variant-closed
     source:
       endpoint: ((minio-endpoint))
+      # Path style, said outright: given a host name rather than an IP, the
+      # resource puts the bucket in the host name, and no such name resolves.
+      use_path_style: true
       bucket: mykronos-artifacts
       regexp: wheels/mykronos-(.*)-py3-none-any.whl
       access_key_id: ((minio-access-key))
@@ -178,6 +197,7 @@ resources:
     icon: file-document-outline
     source:
       endpoint: ((minio-endpoint))
+      use_path_style: true
       bucket: mykronos-sboms
       regexp: sbom-(.*).cdx.json
       access_key_id: ((minio-access-key))
@@ -737,12 +757,10 @@ jobs:
   # stopped the revert loop rather than any deliberate design.
   #
   # A self-applying pipeline can lock itself out. The path to it here runs
-  # through `var_files`: `wheel` and `sbom` take their credentials from Vault
-  # but their endpoint from ((minio-endpoint)), and every scanning lane
-  # installs the uploader at ((mykronos-ref)). Delete a var from that file and
-  # the things that read it stop, this job can stop with them, and the only way
-  # back in is a hand `fly set-pipeline` from a machine with a working
-  # Concourse token.
+  # through `var_files`: every scanning lane installs the uploader at
+  # ((mykronos-ref)). Delete a var from that file and the things that read it
+  # stop, this job can stop with them, and the only way back in is a hand
+  # `fly set-pipeline` from a machine with a working Concourse token.
   #
   # Main IS the definition; that is the point, not a defect. To try a pipeline
   # change on a branch, set it under a DIFFERENT pipeline name, or pause this
@@ -756,9 +774,11 @@ jobs:
   # same pipeline; it would apply a different one. `vars/mykronos.yml` is that
   # file's non-secret half, committed so this job can supply it.
   #
-  # This is the only one of the three where that half is the whole. All six
-  # vars the script writes are addresses and pins; all four of its credentials
-  # already go through Vault (`Add-Secret`), as do the two Slack values. So
+  # This is the only one of the three where that half is the whole. Every var
+  # the script always writes is an address or a pin; its credentials already go
+  # through Vault, as do the two Slack values, and `registry` and
+  # `minio-endpoint`, which are not secrets but are not for a public file
+  # either (TheHub #63537; vars/README.md). So
   # nothing is lost by applying this job here, which is not true of thehub.yml
   # or personal-soc.yml -- see the same comment in those files before applying
   # them.

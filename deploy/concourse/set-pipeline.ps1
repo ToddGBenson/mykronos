@@ -182,6 +182,19 @@ if (Test-VaultSecret -Name "slack-bot-token" -Scope "team") {
     Write-Host "Slack credential not readable in Vault: every notifier will skip." -ForegroundColor Yellow
 }
 
+# Two values that are not secrets and still come only from Vault (TheHub
+# #63537): this repository is public, and where `registry` and `minio-endpoint`
+# point is not for it. So there is no fallback here to write into the vars
+# file, and a missing one is said, not refused: the config applied below is the
+# same either way, and resolves as soon as the value is in Vault.
+$notInVault = @(@("registry", "minio-endpoint") | Where-Object { -not (Test-VaultSecret -Name $_) })
+if ($notInVault) {
+    Write-Host "NOT readable in Vault, and nothing else supplies them: $($notInVault -join ', ')" -ForegroundColor Red
+    Write-Host "  Every step and resource check that names one will error until they are." -ForegroundColor Red
+    Write-Host "  Set one:   .\vault-secret.ps1 set <name> -Scope team" -ForegroundColor DarkGray
+    Write-Host "  Sealed?    .\vault-unseal.ps1" -ForegroundColor DarkGray
+}
+
 $user = Read-EnvValue $stackEnv "CONCOURSE_LOCAL_USER"
 $password = Read-EnvValue $stackEnv "CONCOURSE_LOCAL_PASSWORD"
 
@@ -266,17 +279,10 @@ try {
         # The detector benchmark corpus the `bench` job grades (spec 23 §1.6,
         # TheHub #60742). It must be onboarded with synthetic: true.
         "bench-repo: ToddGBenson/mykronos-bench",
-        # MinIO is on the compose network, so the task container reaches it by
-        # service name rather than through the host.
-        "minio-endpoint: http://192.168.65.254:9000",
-        # Host IP for the same reason MinIO uses one: garden task containers
-        # cannot resolve Docker service names.
-        "registry: 192.168.65.254:5000",
         # The demo environment, rebuilt on the host by
         # deploy/demo/Invoke-DemoRebuild.ps1 because dockerd will not start
-        # inside a task on this worker. Reached by host IP for the same
-        # reason MinIO and the registry are: a garden task container cannot
-        # resolve a Docker service name.
+        # inside a task on this worker. Reached by host IP because a garden
+        # task container cannot resolve a Docker service name.
         "demo-host: 192.168.65.254"
         # slack-webhook-url used to be written here. It is not any more: the
         # notifier posts through chat.postMessage with a bot token in an

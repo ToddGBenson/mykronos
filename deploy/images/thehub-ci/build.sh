@@ -151,6 +151,7 @@ thehub-ci pushed. Pin these, and nothing else, in one pin-only commit:
   deploy/concourse/pipelines/thehub.yml (anchor thehub_ci):
     THEHUB_CI_DIGEST: "$DIGEST"
     THEHUB_CI_REQUIREMENTS_SHA256: "$SHA256"
+  deploy/concourse/pipelines/thehub.yml (anchor thehub_ci_image): the same tag and digest
   deploy/concourse/docker-compose.yml (thehub-ci): the same digest after the tag
 Built from TheHub develop $DEVELOP and the recipe at mykronos $MK_HEAD
 (deploy/images/thehub-ci clean against it).

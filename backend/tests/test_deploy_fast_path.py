@@ -178,6 +178,7 @@ def deploy(
     pulled_id_unreadable: bool = False, superseded_at: int = 0, tag_throws: bool = False,
     tag_moved: bool = False, ledger_lines: list[dict[str, Any]] | None = None,
     stack: dict[str, Any] | None = None, platform_url: str | None = None,
+    registry_setting: str | None = None,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -202,6 +203,8 @@ def deploy(
     the world StackDeployStub.ps1 answers `ssh` from (see that file). Without
     it the config is a file that does not exist, so the target is local and
     the host's own operator config is never read.
+    `registry_setting` [TheHub #63474] is the operator file's `Registry`;
+    the run reads a scratch operator file, never the operator's own.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
@@ -213,15 +216,19 @@ def deploy(
     shutil.copy(HERE.parent / "OperatorEndpoint.ps1", tree / "deploy" / "OperatorEndpoint.ps1")
     operator_config = tmp_path / "endpoints.psd1"
     operator_config.unlink(missing_ok=True)
+    config: list[str] = []
+    if registry_setting is not None:
+        config.append(f"    Registry = '{registry_setting}'")
     stack_state = tmp_path / "stack-world.json"
     if stack is not None:
         stub = tmp_path / "StackDeployStub.ps1"
         shutil.copy(HERE / "tests" / "StackDeployStub.ps1", stub)
         stack_state.write_text(json.dumps(stack), encoding="utf-8")
-        operator_config.write_text(
-            "@{\n    MykronosDeployTarget = 'stack-deploy'\n"
-            f"    MykronosStackDeployAlias = '{stack['alias']}'\n"
-            f"    MykronosStackDeploySsh = '{stub}'\n}}\n", encoding="utf-8")
+        config += ["    MykronosDeployTarget = 'stack-deploy'",
+                   f"    MykronosStackDeployAlias = '{stack['alias']}'",
+                   f"    MykronosStackDeploySsh = '{stub}'"]
+    if config:
+        operator_config.write_text("\n".join(["@{", *config, "}", ""]), encoding="utf-8")
     world_path = tmp_path / "world.json"
     world_path.write_text(json.dumps(w), encoding="utf-8")
     reads = tmp_path / "reads.txt"
@@ -561,6 +568,30 @@ class TestAGreenVerdictSwapsAtOnceAndWatches:
         assert r["code"] == 0, r["output"]
         assert f"pull localhost:5000/mykronos-backend@{BACK}" in r["docker"]
         assert not any("ghcr.io" in c for c in r["docker"])
+
+    def test_without_a_registry_it_pulls_from_the_operators_registry_setting(
+        self, tmp_path: Path,
+    ) -> None:
+        """[TheHub #63474] G9b: after runbook step 2 the images are in another
+        host's registry; -Fast takes it from the operator's one setting."""
+        r = deploy(tmp_path, world(), start=False, registry=None,
+                   registry_setting="registry.example.test")
+
+        assert r["code"] == 0, r["output"]
+        assert [c for c in r["docker"] if c.startswith("pull ")] == [
+            f"pull registry.example.test/mykronos-backend@{BACK}",
+            f"pull registry.example.test/mykronos-frontend@{FRONT}",
+        ]
+
+    def test_an_unfit_registry_setting_refuses_before_anything_moves(self, tmp_path: Path) -> None:
+        """A scheme, a credential or a path is not a registry; the value is
+        never printed (it might carry a credential)."""
+        r = deploy(tmp_path, world(), start=False, registry=None,
+                   registry_setting="https://ci:s3cret@registry.example.test")
+
+        assert "DEPLOY-PRE-MOVE-REFUSAL kind=registry_setting" in r["output"], r["output"]
+        assert moved(r["docker"]) == []
+        assert "s3cret" not in r["output"]
 
     def test_no_start_pulls_by_digest_and_changes_nothing_running(self, tmp_path: Path) -> None:
         r = deploy(tmp_path, world(), start=False)
