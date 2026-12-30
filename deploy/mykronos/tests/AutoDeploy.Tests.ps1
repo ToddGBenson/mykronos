@@ -1146,6 +1146,8 @@ Describe 'Auto Deploy on the stack-deploy target (TheHub #63477)' {
         $script:WatchPs1S | Should -Match '\$callerEnv = Get-StackDeployCallerFile -Target \$stackTarget'
         $script:WatchPs1S | Should -Match '\$ratchet = ConvertTo-UnrecordedRatchet -Answer \$ratchet'
         $script:WatchPs1S | Should -Match '-Mode \$Mode -RemoteTarget \$remote'
+        # Two services, each with its own watch, and maybe a way back: longer than here.
+        $script:WatchPs1S | Should -Match "ContainsKey\('DeployTimeoutMin'\)\) \{ \`$DeployTimeoutMin = 150 \}"
         $script:WatchPs1S | Should -Match '\$after = \$\(if \(\$remote\) \{ Get-StackDeployStackState -Target \$stackTarget \} else \{ Get-StackState \}\)'
         $script:WatchPs1S | Should -Match "-RemoteTarget \(\`$remote -or \(\`$deployResult -and `"\`$\(\`$deployResult\.target\)`" -eq 'stack-deploy'\)\)"
         $script:WatchPs1S.IndexOf('$stackTarget = Get-MykronosDeployTarget') | Should -BeLessThan $script:WatchPs1S.IndexOf('$promote = Get-PromotedSha')

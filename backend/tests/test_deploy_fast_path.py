@@ -306,7 +306,8 @@ function Invoke-RestMethod {{
   }}
   if ($Uri -notlike '*deploy-gate*') {{ return [pscustomobject]@{{ found = $false }} }}
   Add-Content -Path '{asked}' -Value $Uri
-  Add-Content -Path '{asked_how}' -Value "$(if ($Method) {{ $Method }} else {{ 'Get' }}) $($Headers.Authorization)"
+  $how = $(if ($Method) {{ $Method }} else {{ 'Get' }})
+  Add-Content -Path '{asked_how}' -Value "$how $($Headers.Authorization)"
   $i = [Math]::Min($global:Asked, $global:Answers.Count - 1)
   $global:Asked++
   return $global:Answers[$i]

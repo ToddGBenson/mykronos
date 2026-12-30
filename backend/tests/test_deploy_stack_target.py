@@ -240,7 +240,8 @@ class TestAnyOtherNonOkFailsClosed:
 
     def test_someone_elses_digest_mid_watch_is_superseded(self, tmp_path: Path) -> None:
         s = stack({"deploy mykronos-backend": [
-            {"outcome": "error", "step": "watch", "kind": "superseded", "superseded_by": "8" * 64}]})
+            {"outcome": "error", "step": "watch", "kind": "superseded",
+             "superseded_by": "8" * 64}]})
         r = on_stack(tmp_path, world(), stack=s)
 
         assert r["code"] == 3, r["output"]
