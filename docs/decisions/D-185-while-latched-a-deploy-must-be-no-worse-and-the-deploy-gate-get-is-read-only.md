@@ -51,6 +51,23 @@ through.
    records the commit's decision with `POST /api/oracle/evaluate`, which
    latches as before (D-183 point 8), and `promote` moves tags.
 
+**Proposed 2026-12-30, not decided (TheHub #63477): a caller that cannot
+record.** When MyKronos production runs on the stack host, the caller holds no
+admin token (it runs unattended, and the token opens far more than this
+route), so point 6 does not hold there: `deploy.ps1` with the `stack-deploy`
+target asks the GET with the viewer token. The GET judges as the POST does but
+records no rise, so small rises would never add up: after a deploy that lowers
+the score, each later one could spend the whole tolerance. The caller
+therefore spends none. An allow whose score rises at all is a refusal on that
+target (`rise_unrecorded`); with no rise the two answers are the same whatever
+total the ledger holds, because that total only counts against a rise. So
+that target is never looser than point 5, and stricter by the tolerance. What
+it gives up: a deploy with a rise of 0.5 or less needs a person's `-Force`,
+the release notes (`POST /api/releases`, the same token) are not written by
+the deploy, and the creep ledger's last confirmed commit does not move. The
+local target is unchanged. The alternative is a credential that can record a
+deploy and nothing else, which point 5 rules out today.
+
 **Why.** A latch that refuses unchanged deploys turns every deploy into an
 override, and an override recorded every time records nothing. "No worse"
 keeps what the ratchet is for, that a deploy may not raise the risk of what

@@ -32,6 +32,35 @@
                                   profile holds none, such as the Auto Deploy
                                   task's own account. Absent: ssh's default,
                                   the account's own user config.
+        MykronosStackDeployCallerFile
+                                  the few values this caller needs of its own
+                                  (below): a file only the account that
+                                  deploys can read.
+
+    THE CALLER'S OWN FILE (Get-StackDeployCallerFile). The backend's settings
+    file left with the backend, so on this target deploy.ps1 and Auto Deploy
+    read backend/.env never. What they need is here, NAME=value lines, the
+    least credential each call takes, and nothing else is accepted:
+
+        MYKRONOS_VIEWER_TOKEN     reads the deploy ratchet and a commit's risk
+                                  decision. It can write nothing.
+        MYKRONOS_LEDGER_KEY       64 lower-case hex, random: signs this host's
+                                  own `deploying` ledger line. It opens nothing
+                                  on the platform.
+        MYKRONOS_DEPLOY_RECORDER  optional: the script that tells the backlog
+                                  what shipped, as backend/.env names it.
+
+    The admin token is refused if it is found there: the task that reads the
+    file runs unattended. Two things need that token and so are not done from
+    here: recording an allowed score rise in the platform's creep ledger
+    (ConvertTo-UnrecordedRatchet: a deploy with a rise is refused instead)
+    and writing the release notes.
+
+    IF THE LEDGER KEY CHANGES, lines signed with the old one no longer
+    verify. Only `-Restore` verifies a line, and it is refused on this
+    target, so no deploy here depends on an old line. A line this target
+    wrote never verifies on the local target either: a `-Restore` there after
+    a move back refuses (restore_refused) instead of acting on it.
 
     THE GRAMMAR (the tool's forced command takes exactly this, and so does
     this client, before anything is sent):
@@ -127,6 +156,9 @@ $script:StackDeploySettleTries = 110
 $script:StackDeploySettleWaitSeconds = 30
 # How many idle reads in a row must agree before "no record of it" is believed.
 $script:StackDeployIdleReads = 3
+# What the caller's own file may hold, and must.
+$script:StackDeployCallerKeys = @('MYKRONOS_VIEWER_TOKEN', 'MYKRONOS_LEDGER_KEY', 'MYKRONOS_DEPLOY_RECORDER')
+$script:StackDeployCallerNeeds = @{ MYKRONOS_VIEWER_TOKEN = '^\S{8,}$'; MYKRONOS_LEDGER_KEY = '^[0-9a-f]{64}$' }
 
 function Get-MykronosDeployTarget {
     <#
@@ -154,7 +186,7 @@ function Get-MykronosDeployTarget {
             "'stack-deploy' (the stack host's deploy tool); nothing deploys on a target this script does not know.")
     }
     if ($kind -ceq 'local') {
-        return [pscustomobject]@{ Kind = 'local'; Remote = $false; Alias = $null; Ssh = $null; SshConfig = $null
+        return [pscustomobject]@{ Kind = 'local'; Remote = $false; Alias = $null; Ssh = $null; SshConfig = $null; CallerFile = $null
             PlatformUrl = $script:StackDeployLocalPlatformUrl; Healthz = $null; Source = $Path }
     }
     $alias = ''
@@ -179,8 +211,87 @@ function Get-MykronosDeployTarget {
             throw "MykronosStackDeploySshConfig in $Path ($sshConfig) is not an ssh config file that exists."
         }
     }
-    return [pscustomobject]@{ Kind = 'stack-deploy'; Remote = $true; Alias = $alias; Ssh = $ssh; SshConfig = $sshConfig
+    # Read here, judged by Get-StackDeployCallerFile: a refusal of its own.
+    $callerFile = $(if ($data.ContainsKey('MykronosStackDeployCallerFile')) { "$($data['MykronosStackDeployCallerFile'])".Trim() } else { '' })
+    return [pscustomobject]@{ Kind = 'stack-deploy'; Remote = $true; Alias = $alias; Ssh = $ssh; SshConfig = $sshConfig; CallerFile = $callerFile
         PlatformUrl = $script:StackDeployPlatformUrl; Healthz = $script:StackDeployHealthz; Source = $Path }
+}
+
+function Get-StackDeployCallerFile {
+    <#
+    .SYNOPSIS
+      The path of the caller's own file (see the header), once it is there,
+      readable and holds exactly what it may. Throws on any doubt, naming the
+      setting or the value's NAME and never a value.
+    #>
+    param([Parameter(Mandatory = $true)][object]$Target)
+    $path = "$($Target.CallerFile)"
+    if (-not $path) {
+        throw ("MykronosStackDeployCallerFile is not set in $($Target.Source). The stack-deploy target reads its own values " +
+            "from the file it names (MYKRONOS_VIEWER_TOKEN, MYKRONOS_LEDGER_KEY), never from backend/.env.")
+    }
+    if ($path -match '[<>]' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "The file MykronosStackDeployCallerFile names in $($Target.Source) does not exist, or this account may not see it."
+    }
+    try {
+        $lines = @(Get-Content -LiteralPath $path -ErrorAction Stop)
+    } catch {
+        throw "The file MykronosStackDeployCallerFile names in $($Target.Source) cannot be read by this account ($($_.Exception.GetType().Name))."
+    }
+    $found = @{}
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = "$($lines[$i])"
+        if (-not $line.Trim() -or $line.TrimStart().StartsWith('#')) { continue }
+        # The line itself is never printed: it may be a token without a name.
+        if ($line -cnotmatch '^([A-Z][A-Z0-9_]*)=(.*)$') { throw "Line $($i + 1) of the caller's own file is not NAME=value." }
+        $name = $Matches[1]
+        $value = $Matches[2].Trim()
+        if ($script:StackDeployCallerKeys -cnotcontains $name) {
+            throw ("The caller's own file holds $name. It may hold $($script:StackDeployCallerKeys -join ', ') and nothing else: " +
+                "an unattended deploy is not given a credential it does not need.")
+        }
+        if ($found.ContainsKey($name)) { throw "The caller's own file names $name twice." }
+        $found[$name] = $value
+    }
+    foreach ($name in @($script:StackDeployCallerNeeds.Keys | Sort-Object)) {
+        if (-not $found.ContainsKey($name) -or $found[$name] -cnotmatch $script:StackDeployCallerNeeds[$name]) {
+            throw "The caller's own file has no usable $name$(if ($name -ceq 'MYKRONOS_LEDGER_KEY') { ' (64 lower-case hex)' })."
+        }
+    }
+    return $path
+}
+
+function ConvertTo-UnrecordedRatchet {
+    <#
+    .SYNOPSIS
+      PURE. The deploy ratchet's answer, as a caller that cannot record may
+      read it. The platform lets deploys raise the score by a small total and
+      adds up what each one spent (D-183, D-185), but only when it is asked
+      with the admin token's POST. Asked with the viewer token's GET it
+      judges the same and writes nothing, so rises read here would never add
+      up. An allow is therefore kept only when the score does not rise at
+      all: for that case the two answers are the same whatever the ledger
+      says. Any rise, or a score that is not there, is a refusal
+      (`rise_unrecorded`). Every refusal passes through unchanged.
+    #>
+    param([AllowNull()][object]$Answer)
+    if ($null -eq $Answer -or $Answer.allow -isnot [bool] -or -not $Answer.allow) { return $Answer }
+    $from = $Answer.baseline_score
+    $to = $Answer.candidate_score
+    $why = $null
+    if ($null -eq $from -or $null -eq $to -or $from -is [string] -or $to -is [string]) {
+        $why = 'the answer carries no pair of scores to show that the score does not rise'
+    } elseif ([double]$to -gt [double]$from) {
+        $why = "the score rises from $from to $to"
+    }
+    if (-not $why) { return $Answer }
+    $copy = $Answer | Select-Object -Property *
+    $copy.allow = $false
+    $copy.verdict = 'refuse'
+    $copy.reasons = @($Answer.reasons) + @([pscustomobject]@{ code = 'rise_unrecorded'
+            message = "The platform would allow this within its tolerance, but ${why}, and the stack-deploy target holds no credential " +
+            'that records a rise in the creep ledger, so it spends none of the tolerance. A person ships it with -Force and a reason.' })
+    return $copy
 }
 
 function ConvertTo-StackDeployHex {

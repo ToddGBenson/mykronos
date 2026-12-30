@@ -285,9 +285,16 @@ Describe 'a pre-move refusal is not an attempt; a post-move failure is (61644)' 
         $tree = Join-Path $TestDrive 'tree61644'
         New-Item -ItemType Directory -Path (Join-Path $tree 'deploy\mykronos') -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\deploy.ps1') -Destination (Join-Path $tree 'deploy\mykronos\deploy.ps1')
+        # [TheHub #63477] The target is read first, and here it is local: the
+        # config is a file that does not exist, never the operator's own.
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\StackDeployClient.ps1') -Destination (Join-Path $tree 'deploy\mykronos')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\OperatorEndpoint.ps1') -Destination (Join-Path $tree 'deploy')
+        $savedConfig = $env:MYKRONOS_OPERATOR_CONFIG
+        $env:MYKRONOS_OPERATOR_CONFIG = Join-Path $TestDrive 'no-such-endpoints.psd1'
         $log = Join-Path $TestDrive 'child61644.log'
         $pw = (Get-Process -Id $PID).Path
-        & $pw -NoProfile -NonInteractive -File (Join-Path $tree 'deploy\mykronos\deploy.ps1') -Tag $script:H *> $log
+        try { & $pw -NoProfile -NonInteractive -File (Join-Path $tree 'deploy\mykronos\deploy.ps1') -Tag $script:H *> $log }
+        finally { $env:MYKRONOS_OPERATOR_CONFIG = $savedConfig }
         $code = $LASTEXITCODE
         $code | Should -Not -Be 0
         Get-PreMoveRefusal -Code $code -Lines @(Get-Content -LiteralPath $log) | Should -Be 'env_missing'
@@ -1116,7 +1123,7 @@ Describe 'Auto Deploy on the stack-deploy target (TheHub #63477)' {
         $held = Get-AutoDeployOutcome -Code 0 -DeployResult ([pscustomobject]@{ outcome = 'held'; target = 'stack-deploy' }) `
             -HealthyOnNew $true -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true
         $held.Result | Should -Be 'success'
-        foreach ($k in @('stack_refused', 'stack_busy', 'stack_unreachable', 'target_invalid')) {
+        foreach ($k in @('stack_refused', 'stack_busy', 'stack_unreachable', 'target_invalid', 'caller_file')) {
             $n = Get-AutoDeployOutcome -Code 1 -PreMoveRefusal $k -HealthyOnNew $false -HealthyOnPrevious $true -PreviousKnown $true -RemoteTarget $true
             $n.Result | Should -Be 'not_attempted' -Because $k
             $n.Counted | Should -BeFalse -Because $k
@@ -1135,7 +1142,9 @@ Describe 'Auto Deploy on the stack-deploy target (TheHub #63477)' {
         $script:WatchPs1S | Should -Match "\. \(Join-Path \`$here 'StackDeployClient\.ps1'\)"
         $script:WatchPs1S | Should -Match '\$stackTarget = Get-MykronosDeployTarget'
         $script:WatchPs1S | Should -Match '\$stackWayBack = Get-StackDeployWayBack -Target \$stackTarget'
-        $script:WatchPs1S | Should -Match "-EnvPath \(Join-Path \`$repoRoot 'backend\\\.env'\) -PlatformUrl \`$stackTarget\.PlatformUrl"
+        $script:WatchPs1S | Should -Match '-EnvPath \$callerEnv -PlatformUrl \$stackTarget\.PlatformUrl'
+        $script:WatchPs1S | Should -Match '\$callerEnv = Get-StackDeployCallerFile -Target \$stackTarget'
+        $script:WatchPs1S | Should -Match '\$ratchet = ConvertTo-UnrecordedRatchet -Answer \$ratchet'
         $script:WatchPs1S | Should -Match '-Mode \$Mode -RemoteTarget \$remote'
         $script:WatchPs1S | Should -Match '\$after = \$\(if \(\$remote\) \{ Get-StackDeployStackState -Target \$stackTarget \} else \{ Get-StackState \}\)'
         $script:WatchPs1S | Should -Match "-RemoteTarget \(\`$remote -or \(\`$deployResult -and `"\`$\(\`$deployResult\.target\)`" -eq 'stack-deploy'\)\)"

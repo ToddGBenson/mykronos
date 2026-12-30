@@ -47,6 +47,11 @@ HAND_ID = "sha256:" + "9" * 64
 OTHER = "362d21d0" + "a" * 32
 RULE = "=" * 50
 API = "/api/v1/teams/main/pipelines/mykronos/resources/source/versions"
+# [TheHub #63477] The caller-only file of the stack-deploy target, as an
+# operator writes it: the viewer token and the key that signs the ledger.
+VIEWER = "viewer-for-tests"
+LEDGER_KEY = "0123456789abcdef" * 4
+CALLER = f"MYKRONOS_VIEWER_TOKEN={VIEWER}\nMYKRONOS_LEDGER_KEY={LEDGER_KEY}\n"
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not on PATH")
 
@@ -179,6 +184,7 @@ def deploy(
     tag_moved: bool = False, ledger_lines: list[dict[str, Any]] | None = None,
     stack: dict[str, Any] | None = None, platform_url: str | None = None,
     registry_setting: str | None = None,
+    caller: str | None = CALLER, watch: bool = False,
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -205,13 +211,17 @@ def deploy(
     the host's own operator config is never read.
     `registry_setting` [TheHub #63474] is the operator file's `Registry`;
     the run reads a scratch operator file, never the operator's own.
+    `caller` [TheHub #63477] is what the caller-only file of the stack-deploy
+    target holds; None configures no such file. On that target there is no
+    backend/.env at all, and every docker call fails: neither is there.
+    `watch` runs Watch-AutoDeploy.ps1 (a dry run) in the same tree instead.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
     mk.mkdir(parents=True, exist_ok=True)
     (tree / "backend").mkdir(exist_ok=True)
     for name in ("deploy.ps1", "DeployLock.ps1", "DeployVerdict.ps1", "DeployWatch.ps1",
-                 "StackDeployClient.ps1"):
+                 "StackDeployClient.ps1", "AutoDeploy.ps1", "Watch-AutoDeploy.ps1"):
         shutil.copy(HERE / name, mk / name)
     shutil.copy(HERE.parent / "OperatorEndpoint.ps1", tree / "deploy" / "OperatorEndpoint.ps1")
     operator_config = tmp_path / "endpoints.psd1"
@@ -227,6 +237,10 @@ def deploy(
         config += ["    MykronosDeployTarget = 'stack-deploy'",
                    f"    MykronosStackDeployAlias = '{stack['alias']}'",
                    f"    MykronosStackDeploySsh = '{stub}'"]
+        if caller is not None:
+            caller_file = tmp_path / "caller.env"
+            caller_file.write_text(caller, encoding="utf-8")
+            config.append(f"    MykronosStackDeployCallerFile = '{caller_file}'")
     if config:
         operator_config.write_text("\n".join(["@{", *config, "}", ""]), encoding="utf-8")
     world_path = tmp_path / "world.json"
@@ -237,7 +251,10 @@ def deploy(
         STUB_CONCOURSE.replace("{world}", str(world_path)).replace("{reads}", str(reads)),
         encoding="utf-8",
     )
-    (tree / "backend" / ".env").write_text("MYKRONOS_VIEWER_TOKEN=t\n", encoding="utf-8")
+    env_file = tree / "backend" / ".env"
+    env_file.unlink(missing_ok=True)
+    if stack is None:
+        env_file.write_text("MYKRONOS_VIEWER_TOKEN=t\n", encoding="utf-8")
     ledger_file = mk / "deploy-risk-log.jsonl"
     ledger_file.unlink(missing_ok=True)
     if ledger_lines:
@@ -251,12 +268,20 @@ def deploy(
     calls.unlink(missing_ok=True)
     asked = tmp_path / "asked.txt"
     asked.unlink(missing_ok=True)
+    asked_how = tmp_path / "asked-how.txt"
+    asked_how.unlink(missing_ok=True)
     notes = tmp_path / "release-notes.txt"
     notes.unlink(missing_ok=True)
     args = " ".join(f"'{a}'" if " " in a else a for a in extra)
     flags = ("-Fast " if fast else "") + ("" if start else "-NoStart ")
     flags += f"-Registry {registry} " if registry else ""
     flags += f"-PlatformUrl {platform_url} " if platform_url else ""
+    run = f"'{mk / 'deploy.ps1'}' -Tag {tag} {flags}{args}"
+    if watch:
+        run = (f"'{mk / 'Watch-AutoDeploy.ps1'}' -Mode DryRun -StateDir '{tmp_path / 'watch'}' "
+               f"-HubTokenFile '{tmp_path / 'none'}' -TheHubLockDir '{tmp_path / 'none'}'")
+    decisions = tmp_path / "watch" / "decisions.jsonl"
+    decisions.unlink(missing_ok=True)
     web = tmp_path / "web.txt"
     web.unlink(missing_ok=True)
     ps_bool = {True: "$true", False: "$false"}
@@ -281,6 +306,7 @@ function Invoke-RestMethod {{
   }}
   if ($Uri -notlike '*deploy-gate*') {{ return [pscustomobject]@{{ found = $false }} }}
   Add-Content -Path '{asked}' -Value $Uri
+  Add-Content -Path '{asked_how}' -Value "$(if ($Method) {{ $Method }} else {{ 'Get' }}) $($Headers.Authorization)"
   $i = [Math]::Min($global:Asked, $global:Answers.Count - 1)
   $global:Asked++
   return $global:Answers[$i]
@@ -303,6 +329,7 @@ function docker {{
   $a = $args -join ' '
   Add-Content -Path '{calls}' -Value $a
   $global:LASTEXITCODE = 0
+  if ({ps_bool[stack is not None]}) {{ $global:LASTEXITCODE = 1; return }}
   # TheHub #63054: a container's .Image is the image id of what compose ran.
   if ($a -like 'inspect -f {{{{.Image}}}} mykronos-backend') {{
     if ({ps_bool[no_way_back]}) {{ $global:LASTEXITCODE = 1; return }}
@@ -375,6 +402,9 @@ function docker {{
 # ancestor). Every other git call fails, as before.
 function git {{
   $joined = $args -join ' '
+  if ($joined -like '*ls-remote origin refs/heads/main') {{
+    $global:LASTEXITCODE = 0; return "{SHA}`trefs/heads/main"
+  }}
   if ($joined -match 'rev-parse --verify --quiet ([0-9a-f]+)\\^\\{{commit\\}}') {{
     $global:LASTEXITCODE = 0; return $Matches[1].PadRight(40, '0')
   }}
@@ -390,7 +420,7 @@ function Start-Sleep {{
   }}
 }}
 try {{
-  & '{mk / "deploy.ps1"}' -Tag {tag} {flags}{args} *>&1 |
+  & {run} *>&1 |
     ForEach-Object {{ "$_" }}
   "EXIT-STAMP $global:Current"
   exit 0
@@ -417,6 +447,7 @@ try {{
         "code": out.returncode, "output": output, "ledger": ledger, "docker": lines(calls),
         "reads": lines(reads), "asked": lines(asked), "notes": lines(notes),
         "running_after": stamp[-1] if stamp else None, "web": lines(web),
+        "asked_how": lines(asked_how), "decisions": [json.loads(x) for x in lines(decisions)],
         "stack": (json.loads(stack_state.read_text(encoding="utf-8-sig"))
                   if stack is not None else None),
     }

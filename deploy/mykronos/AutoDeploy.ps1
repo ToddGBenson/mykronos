@@ -70,12 +70,20 @@
                             the watcher runs -NoFast: deploy.ps1 deploys
                             there with -Fast only
 
+    Four more are the watcher's own, written before the rules are asked and
+    counted for the stuck alert like them: attempts_unread, registry_setting,
+    target_invalid (the deploy target cannot be read) and caller_file (the
+    stack-deploy target's own file is missing or holds what it may not).
+
     THE STACK HOST (TheHub #63477). With -RemoteTarget the running sha, the
     way back and the rollback supply come from the host's deploy tool
     (`status`, StackDeployClient.ps1), and the two rules about THIS host's
     Docker (Vault's seal, the Docker VM's memory) do not apply: nothing runs
     here. Nor does the -Restore rollback: deploy.ps1 switches the stack host
     back itself, and what it cannot put back needs a person (the incident).
+    No collector asks this host's Docker, Vault or backend/.env there; the
+    ratchet is asked with the caller's own viewer token, and an allow that
+    raises the score reads as ratchet_refused (rise_unrecorded).
 
     PRE-MOVE REFUSAL VS ATTEMPT (TheHub #61644). deploy.ps1 has two kinds
     of failure and the one-attempt-per-sha memo must not confuse them:
@@ -85,7 +93,7 @@
                           scored it, the deploy lock was held, a pull failed
                           (both images are pulled before either is tagged),
                           an override could not be recorded, backend/.env is
-                          missing. It prints ONE machine-readable line,
+                          missing, the stack host refused it. It prints ONE machine-readable line,
                             DEPLOY-PRE-MOVE-REFUSAL kind=<kind>
                           and then throws as it always has (exit 1; 75 for
                           the lock, the code TheHub's deploy.sh uses).

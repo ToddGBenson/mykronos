@@ -49,4 +49,9 @@
     # MykronosStackDeployAlias = '<ssh config alias>'
     # MykronosStackDeploySshConfig = '<path to the ssh config that defines the alias>'
     # MykronosStackDeploySsh = 'C:\Windows\System32\OpenSSH\ssh.exe'
+    # What this target needs of its own, because backend/.env left with the
+    # backend: a file only the deploying account can read, NAME=value lines,
+    # MYKRONOS_VIEWER_TOKEN and MYKRONOS_LEDGER_KEY (64 random lower-case hex)
+    # and, if used, MYKRONOS_DEPLOY_RECORDER. The admin token is refused in it.
+    # MykronosStackDeployCallerFile = '<path to that file>'
 }

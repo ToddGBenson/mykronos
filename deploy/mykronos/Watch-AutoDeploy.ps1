@@ -31,6 +31,13 @@
          one Hub incident. A lock left by a killed run, a sealed Vault or an
          unreadable Docker is then not a silent skip forever.
 
+    THE STACK HOST (TheHub #63477). When the operator's config sets
+    MykronosDeployTarget = 'stack-deploy', nothing of MyKronos runs on this
+    host: what runs, the way back and the state after a deploy come from the
+    host's deploy tool, the ratchet's token from the caller's own file, and
+    Vault, Docker, its VM and backend/.env here are not read at all. There
+    is no -Restore there either (StackDeployClient.ps1 says what replaces it).
+
     -Mode DryRun (THE DEFAULT) stops after the decision: nothing is run,
     nothing is written to the Hub, the attempts memo is not touched.
 
@@ -128,6 +135,7 @@ param(
     [string]$HubTokenFile = '',
     # [TheHub #63474] Empty is the operator's one registry setting.
     [string]$Registry = '',
+    # On the stack-deploy target the default is 150 (see below).
     [ValidateRange(10, 600)][int]$DeployTimeoutMin = 90,
     [ValidateRange(2, 1000)][int]$StuckTicks = 6,
     [string]$TheHubLockDir = '',
@@ -314,6 +322,26 @@ try {
     exit 3
 }
 $remote = [bool]$stackTarget.Remote
+# What the ratchet is asked with: backend/.env, or on the stack host the
+# caller's own file (Get-StackDeployCallerFile), which is all deploy.ps1 has
+# there too. One it cannot use is a recorded skip, before anything is asked.
+$callerEnv = Join-Path $repoRoot 'backend\.env'
+if ($remote) {
+    try {
+        $callerEnv = Get-StackDeployCallerFile -Target $stackTarget
+    } catch {
+        $why = "the stack-deploy target's own values: $($_.Exception.Message)"
+        Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'decision'; mode = $Mode; action = 'Skip'; reason = 'caller_file'; detail = $why }
+        Write-Host "SKIP caller_file: $why" -ForegroundColor Yellow
+        Invoke-StreakTick -Reason 'caller_file' -Detail $why -Sha $null
+        exit 3
+    }
+    # Two services one after the other, each watched for 15 minutes by the
+    # host, and a lost answer read back for up to 55: 90 minutes could end
+    # the wait in the middle of a deploy that is going well. Below the task's
+    # own 4-hour limit.
+    if (-not $PSBoundParameters.ContainsKey('DeployTimeoutMin')) { $DeployTimeoutMin = 150 }
+}
 $promote = Get-PromotedSha
 $mainHead = Get-MainHead -RepoRoot $repoRoot
 $stackWayBack = $null
@@ -330,7 +358,10 @@ $rollbackSupply = Get-RollbackImage -Sha $running -Registry $Registry
 # D-183: the ratchet's answer about the promoted sha over the running one,
 # asked where production runs (the target's platform).
 $ratchet = Get-RatchetAnswer -Sha $promote.Sha -Deployed $running `
-    -EnvPath (Join-Path $repoRoot 'backend\.env') -PlatformUrl $stackTarget.PlatformUrl
+    -EnvPath $callerEnv -PlatformUrl $stackTarget.PlatformUrl
+# deploy.ps1 refuses a rise nobody records there; so does this, rather than
+# start a run every tick that ends in that refusal.
+if ($remote) { $ratchet = ConvertTo-UnrecordedRatchet -Answer $ratchet }
 # [TheHub #62774] What deploy.ps1 -Fast would refuse before anything moves:
 # no clean stored verdict, or no way back. Asked by its own readers, read-only,
 # on every tick whose promoted sha differs from what runs. That is not rare: a
