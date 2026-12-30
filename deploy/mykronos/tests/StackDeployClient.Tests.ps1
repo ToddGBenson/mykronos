@@ -3,7 +3,9 @@
 # DEPLOY-RESULT / STACK-STATUS parse with its exit codes, and the release
 # (check both, deploy backend then frontend, the compensating switch-back).
 # Everything runs against StackDeployStub.ps1, a stand-in for `ssh <alias>`
-# that keeps the tool's grammar and output contract; no ssh, no network.
+# that answers in the tool's real shapes; no ssh, no network. The two example
+# lines below are the ones in TheHub's docs/runbooks/stack-deploy.md, so the
+# stub and the parser are held to the tool's words, not to each other's.
 # Run from the repository root:
 #   pwsh -NoProfile -c "Invoke-Pester deploy/mykronos/tests"
 
@@ -11,7 +13,8 @@ BeforeAll {
     . (Join-Path $PSScriptRoot '..\StackDeployClient.ps1')
     $script:StackDeployBusyWaitSeconds = 0
     $script:StackDeploySettleWaitSeconds = 0
-    $script:StackDeploySettleTries = 3
+    $script:StackDeploySettleTries = 5
+    $script:StackDeployStatusWaitSeconds = 0
 
     $script:Stub = Join-Path $PSScriptRoot 'StackDeployStub.ps1'
     $script:Sha = 'fcdfff150ad0ad8dd16d43be60b70a04982fab3c'
@@ -32,15 +35,18 @@ BeforeAll {
 
     function New-World {
         # The stack host before a deploy: each service on its previous pair.
-        param([hashtable]$Script = @{}, [hashtable]$Change = @{})
+        param([hashtable]$Script = @{}, [hashtable]$Change = @{}, [bool]$Busy = $false, [AllowNull()][object]$InProgress = $null)
         $state = @{
-            alias    = 'stack-test'
-            services = @{
-                'mykronos-backend'  = @{ pinned = $script:OldB; running = $script:OldB; sha = $script:PrevB; health = 'healthy'; busy = $false; last_id = 'x'; last_outcome = 'ok' }
-                'mykronos-frontend' = @{ pinned = $script:OldF; running = $script:OldF; sha = $script:PrevF; health = 'healthy'; busy = $false; last_id = 'y'; last_outcome = 'ok' }
+            alias       = 'stack-test'
+            services    = @{
+                'mykronos-backend'  = @{ pinned = $script:OldB; running = $script:OldB; sha = $script:PrevB; health = 'healthy'
+                    last = @{ id = 'x'; verb = 'deploy'; outcome = 'ok'; digest = $script:OldB; sha = $script:PrevB; step = $null; kind = $null; at = '2026-12-29T00:00:00Z' } }
+                'mykronos-frontend' = @{ pinned = $script:OldF; running = $script:OldF; sha = $script:PrevF; health = 'healthy'; last = $null }
             }
-            script   = $Script
-            calls    = @()
+            busy        = $Busy
+            in_progress = $InProgress
+            script      = $Script
+            calls       = @()
         }
         foreach ($k in $Change.Keys) { foreach ($f in $Change[$k].Keys) { $state.services[$k][$f] = $Change[$k][$f] } }
         $script:StatePath = Join-Path $TestDrive ("stub-{0}.json" -f [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -60,10 +66,39 @@ BeforeAll {
     function Get-WayBack([object]$Target) { return (Get-StackDeployWayBack -Target $Target) }
 
     function Format-Reply([hashtable]$Fields, [string]$Marker = 'DEPLOY-RESULT') {
-        $o = [ordered]@{ v = 1; id = 'i'; outcome = 'ok'; svc = 'mykronos-backend'; digest = $script:NewB; sha = $script:Sha; step = $null; kind = $null }
+        $o = [ordered]@{ v = 1; id = 'i'; outcome = 'ok'; svc = 'mykronos-backend'; digest = $script:NewB; sha = $script:Sha; prior_digest = $script:OldB
+            step = $null; kind = $null; migrations_applied = 0; dump = $null
+            timings = [ordered]@{ pull_s = 4.1; premigrate_s = $null; swap_s = 6.0; healthy_s = 41.2; watch_s = 885.3 } }
         foreach ($k in $Fields.Keys) { $o[$k] = $Fields[$k] }
         return "$Marker $($o | ConvertTo-Json -Compress)"
     }
+
+    function Format-Layer([string]$Outcome, [string]$Kind, [string]$Layer = 'wrapper') {
+        # What the wrapper (or the forced command) prints before the tool runs.
+        return ('DEPLOY-RESULT {"v":1,"id":null,"outcome":"' + $Outcome + '","svc":null,"digest":null,"sha":null,"prior_digest":null,"step":"' +
+            $Layer + '","kind":"' + $Kind + '","migrations_applied":0,"dump":null,"timings":{}}')
+    }
+
+    # STACK-STATUS v1's keys, in the tool's order (its own test pins them).
+    $script:StatusKeys = @('v', 'id', 'svc', 'pinned_digest', 'running_digest', 'running_sha', 'running_dirty',
+        'health', 'drift', 'busy', 'in_progress', 'last')
+    function Format-Status([hashtable]$Fields = @{}, [string[]]$Without = @()) {
+        $o = [ordered]@{ v = 1; id = 's1'; svc = 'mykronos-backend'; pinned_digest = $script:OldB; running_digest = $script:OldB
+            running_sha = $script:PrevB; running_dirty = $null; health = 'healthy'; drift = $false; busy = $false; in_progress = $null
+            last = [ordered]@{ id = 'd1'; verb = 'deploy'; outcome = 'ok'; digest = $script:OldB; sha = $script:PrevB; step = $null; kind = $null; at = '2026-12-29T00:00:00Z' } }
+        foreach ($k in $Fields.Keys) { $o[$k] = $Fields[$k] }
+        foreach ($k in $Without) { $o.Remove($k) }
+        return "STACK-STATUS $($o | ConvertTo-Json -Compress -Depth 4)"
+    }
+    function Get-StatusOf([string]$Line, [int]$Code = 0) {
+        # One status whose answer is exactly this line and exit code.
+        return (Get-StackDeployStatus -Target (New-World -Script @{ 'status mykronos-backend' = @(@{ lines = @($Line); exit = $Code }) }) -Service mykronos-backend)
+    }
+    function Invoke-Release([object]$Target, [object]$WayBack, [scriptblock]$Smoke = $script:Ok) {
+        if (-not $WayBack) { $WayBack = Get-WayBack $Target }
+        return (Invoke-StackDeployRelease -Target $Target -Sha $script:Sha -BackendDigest $script:NewB -FrontendDigest $script:NewF -WayBack $WayBack -Smoke $Smoke)
+    }
+    function Get-DeployCall { return @(Get-CallCommand | Where-Object { $_ -like 'deploy *' }) }
 }
 
 AfterAll {
@@ -209,20 +244,50 @@ Describe 'what comes back is read by the contract (ADR 2.4)' {
         $r.Known | Should -Be $Known
         $r.ExitCode | Should -Be $Code
     }
-    It 'reads a tool error as unknown for deploy (it may have moved) and unreachable for check' {
-        $line = Format-Reply @{ outcome = 'error'; step = 'swap' }
-        (ConvertFrom-StackDeployReply -Verb deploy -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 1 -Lines @($line)).Outcome | Should -Be 'unknown'
-        (ConvertFrom-StackDeployReply -Verb check -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 1 -Lines @($line)).Outcome | Should -Be 'unreachable'
+    It 'reads the tool''s own error <Kind> on a deploy as <Outcome>' -TestCases @(
+        @{ Kind = 'log_unwritable'; Step = 'log'; Outcome = 'error'; Known = $true }        # nothing was done
+        @{ Kind = 'superseded'; Step = 'watch'; Outcome = 'superseded'; Known = $true }     # someone else's digest runs
+        @{ Kind = 'internal'; Step = 'internal'; Outcome = 'unknown'; Known = $false }      # said to be before the swap; status says
+    ) {
+        param($Kind, $Step, $Outcome, $Known)
+        $line = Format-Reply @{ outcome = 'error'; step = $Step; kind = $Kind }
+        $r = ConvertFrom-StackDeployReply -Verb deploy -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 1 -Lines @($line)
+        $r.Outcome | Should -Be $Outcome
+        $r.Known | Should -Be $Known
+        $r.Kind | Should -Be $Kind
+        # A check changes nothing, whatever broke in it.
+        (ConvertFrom-StackDeployReply -Verb check -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 1 -Lines @($line)).Outcome | Should -Be 'error'
     }
-    It 'reads exit 2 as a refusal of bad input, whatever was printed' {
-        $r = ConvertFrom-StackDeployReply -Verb check -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 2 -Lines @()
+    It 'reads the <Layer>''s own line, which names no service: <Kind> (exit <Code>) is <Outcome>' -TestCases @(
+        @{ Layer = 'wrapper'; Kind = 'busy'; Says = 'busy'; Code = 75; Outcome = 'busy'; Known = $true }
+        @{ Layer = 'wrapper'; Kind = 'key_scope'; Says = 'refused'; Code = 3; Outcome = 'refused'; Known = $true }
+        @{ Layer = 'ssh'; Kind = 'key_not_forced_in_key_file'; Says = 'refused'; Code = 3; Outcome = 'refused'; Known = $true }
+        @{ Layer = 'ssh'; Kind = 'bad_digest'; Says = 'refused'; Code = 2; Outcome = 'refused'; Known = $true }
+        @{ Layer = 'wrapper'; Kind = 'no_pin'; Says = 'error'; Code = 1; Outcome = 'error'; Known = $true }
+        @{ Layer = 'wrapper'; Kind = 'no_secrets_copy'; Says = 'error'; Code = 1; Outcome = 'error'; Known = $true }
+        @{ Layer = 'wrapper'; Kind = 'docker_run_failed'; Says = 'error'; Code = 1; Outcome = 'error'; Known = $true }
+        # These two end after the tool may have started: only status knows.
+        @{ Layer = 'wrapper'; Kind = 'docker_client_ended'; Says = 'error'; Code = 137; Outcome = 'unknown'; Known = $false }
+        @{ Layer = 'wrapper'; Kind = 'wrapper_ended'; Says = 'error'; Code = 1; Outcome = 'unknown'; Known = $false }
+    ) {
+        param($Layer, $Kind, $Says, $Code, $Outcome, $Known)
+        $r = ConvertFrom-StackDeployReply -Verb deploy -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode $Code -Lines @(Format-Layer $Says $Kind $Layer)
+        $r.Outcome | Should -Be $Outcome
+        $r.Known | Should -Be $Known
+        $r.Kind | Should -Be $Kind
+    }
+    It 'reads the tool''s bad_input (exit 2), and does not call an exit 2 with no line a refusal' {
+        $line = Format-Reply @{ outcome = 'refused'; step = 'input'; kind = 'bad_input'; svc = $null; digest = $null; sha = $null; prior_digest = $null }
+        $r = ConvertFrom-StackDeployReply -Verb check -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 2 -Lines @($line)
         $r.Outcome | Should -Be 'refused'
         $r.Kind | Should -Be 'bad_input'
+        # A shell that breaks exits 2 too: "nothing was touched" needs the line.
+        (ConvertFrom-StackDeployReply -Verb deploy -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 2 -Lines @()).Outcome | Should -Be 'unknown'
     }
-    It 'reads ssh''s own exit 255 as a lost session: unknown, unreachable or error by verb' {
+    It 'reads ssh''s own exit 255 as a lost session: unknown for a deploy, unreachable for a read' {
         (ConvertFrom-StackDeployReply -Verb deploy -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 255 -Lines @()).Outcome | Should -Be 'unknown'
         (ConvertFrom-StackDeployReply -Verb check -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 255 -Lines @()).Outcome | Should -Be 'unreachable'
-        (ConvertFrom-StackDeployReply -Verb status -Service mykronos-backend -ExitCode 255 -Lines @()).Outcome | Should -Be 'error'
+        (ConvertFrom-StackDeployReply -Verb status -Service mykronos-backend -ExitCode 255 -Lines @()).Outcome | Should -Be 'unreachable'
     }
     It 'fails closed on <Why>' -TestCases @(
         @{ Why = 'no line'; Code = 0; Lines = @('done') }
@@ -237,6 +302,10 @@ Describe 'what comes back is read by the contract (ADR 2.4)' {
         @{ Why = 'an ok for another service'; Code = 0; Lines = @('OTHERSVC') }
         @{ Why = 'a STACK-STATUS line in place of the result'; Code = 0; Lines = @('STATUS') }
         @{ Why = 'an indented marker'; Code = 0; Lines = @('INDENTED') }
+        @{ Why = 'an ok that names no service'; Code = 0; Lines = @('NOSVC') }
+        @{ Why = 'a line without its kind'; Code = 3; Lines = @('NOKIND') }
+        @{ Why = 'a refusal of another digest'; Code = 3; Lines = @('OTHERREFUSED') }
+        @{ Why = 'the tool''s line and then the wrapper''s'; Code = 137; Lines = @('LINE', 'ENDED') }
     ) {
         param($Code, $Lines)
         $map = @{
@@ -249,6 +318,10 @@ Describe 'what comes back is read by the contract (ADR 2.4)' {
             OTHERSVC    = (Format-Reply @{ svc = 'thehub-backend' })
             STATUS      = (Format-Reply @{} 'STACK-STATUS')
             INDENTED    = ('  ' + (Format-Reply @{}))
+            NOSVC       = (Format-Reply @{ svc = $null })
+            NOKIND      = ('DEPLOY-RESULT {"v":1,"id":"i","outcome":"refused","svc":"mykronos-backend","digest":null,"sha":null}')
+            OTHERREFUSED = (Format-Reply @{ outcome = 'refused'; kind = 'stamp'; digest = ('9' * 64) })
+            ENDED       = (Format-Layer 'error' 'docker_client_ended')
         }
         $lines = @($Lines | ForEach-Object { if ($map.ContainsKey($_)) { $map[$_] } else { $_ } })
         $r = ConvertFrom-StackDeployReply -Verb deploy -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode $Code -Lines $lines
@@ -259,7 +332,7 @@ Describe 'what comes back is read by the contract (ADR 2.4)' {
         (ConvertFrom-StackDeployReply -Verb deploy -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha -ExitCode 0 `
             -Lines @(Format-Reply @{ digest = "sha256:$script:NewB" })).Outcome | Should -Be 'ok'
     }
-    It 'reads STACK-STATUS into the pin, the running digest, the stamp, health and the last outcome' {
+    It 'reads STACK-STATUS into the pin, the running digest, the stamp, health, drift, the lock and the last call' {
         $t = New-World
         $s = Get-StackDeployStatus -Target $t -Service mykronos-backend
         $s.Ok | Should -BeTrue
@@ -267,9 +340,94 @@ Describe 'what comes back is read by the contract (ADR 2.4)' {
         $s.RunningHex | Should -Be $script:OldB
         $s.RunningSha | Should -Be $script:PrevB
         $s.Health | Should -Be 'healthy'
+        $s.Drift | Should -BeFalse
         $s.Busy | Should -BeFalse
-        $s.LastOutcome | Should -Be 'ok'
+        $s.Last.Verb | Should -Be 'deploy'
+        $s.Last.Outcome | Should -Be 'ok'
+        $s.Last.Digest | Should -Be $script:OldB
+        $s.Last.Sha | Should -Be $script:PrevB
+        (Get-StackDeployStatus -Target $t -Service mykronos-frontend).Last | Should -BeNullOrEmpty
         Get-StackDeployRunningSha -Target $t -Service mykronos-frontend | Should -Be $script:PrevF
+    }
+    It 'the stub speaks the tool''s words: the runbook''s keys in order, a check overwrites last, a wrapper line has no timings' {
+        $t = New-World -Script @{ 'check mykronos-frontend' = @(@{ wrapper = 'no_pin' }) }
+        $raw = & $t.Ssh -o BatchMode=yes -o StrictHostKeyChecking=yes stack-test 'status mykronos-backend'
+        $o = ("$raw" -replace '^STACK-STATUS ', '') | ConvertFrom-Json -AsHashtable
+        @($o.Keys) | Should -Be $script:StatusKeys
+        @($o['last'].Keys) | Should -Be @('id', 'verb', 'outcome', 'digest', 'sha', 'step', 'kind', 'at')
+        $r = Invoke-StackDeploy -Target $t -Verb check -Service mykronos-backend -Digest $script:NewB -Sha $script:Sha
+        @($r.Result.PSObject.Properties.Name) | Should -Be @('v', 'id', 'outcome', 'svc', 'digest', 'sha', 'prior_digest', 'step', 'kind', 'migrations_applied', 'dump', 'timings')
+        $last = (Get-StackDeployStatus -Target $t -Service mykronos-backend).Last
+        $last.Verb | Should -Be 'check'
+        $last.Digest | Should -Be $script:NewB
+        $w = Invoke-StackDeploy -Target $t -Verb check -Service mykronos-frontend -Digest $script:NewF -Sha $script:Sha
+        $w.Kind | Should -Be 'no_pin'
+        @($w.Result.timings.PSObject.Properties).Count | Should -Be 0
+    }
+    It 'reads the runbook''s own STACK-STATUS example' {
+        $line = 'STACK-STATUS {"v":1,"id":"20261219T050000Z-3fa9c2","svc":"mykronos-backend","pinned_digest":"' + $script:OldB + '","running_digest":"' + $script:OldB +
+            '","running_sha":"' + $script:PrevB + '","running_dirty":"clean","health":"healthy","drift":false,"busy":false,"in_progress":null,"last":{"id":"a","verb":"deploy","outcome":"ok","digest":"' +
+            $script:OldB + '","sha":"' + $script:PrevB + '","step":null,"kind":null,"at":"2026-12-19T05:00:00Z"}}'
+        $s = Get-StatusOf $line
+        $s.Ok | Should -BeTrue
+        $s.Last.Outcome | Should -Be 'ok'
+    }
+    It 'does not read a status that lacks <Key>: a key it was never told is not null' -TestCases @(
+        @('v', 'id', 'svc', 'pinned_digest', 'running_digest', 'running_sha', 'running_dirty', 'health', 'drift', 'busy', 'in_progress', 'last') | ForEach-Object { @{ Key = $_ } }
+    ) {
+        param($Key)
+        (Get-StatusOf (Format-Status)).Ok | Should -BeTrue
+        $s = Get-StatusOf (Format-Status -Without $Key)
+        $s.Ok | Should -BeFalse
+        $s.Busy | Should -BeNullOrEmpty
+    }
+    It 'does not read the shape this client was first written for (last_id, last_outcome)' {
+        $s = Get-StatusOf ('STACK-STATUS {"v":1,"svc":"mykronos-backend","pinned_digest":"sha256:' + $script:OldB + '","running_digest":"' + $script:OldB +
+            '","running_sha":"' + $script:PrevB + '","health":"healthy","busy":false,"last_id":"x","last_outcome":"ok"}')
+        $s.Ok | Should -BeFalse
+    }
+    It 'reads busy from `busy` only: true with in_progress null is busy, false with in_progress left over is not' {
+        $s = Get-StatusOf (Format-Status @{ busy = $true; in_progress = $null })
+        $s.Ok | Should -BeTrue
+        $s.Busy | Should -BeTrue
+        $s.InProgress | Should -BeNullOrEmpty
+        (Get-StatusOf (Format-Status @{ busy = $false; in_progress = @{ id = 'q'; svc = 'mykronos-backend'; verb = 'deploy'; started = 'x' } })).Busy | Should -BeFalse
+    }
+    It 'reads a status that failed on the host (busy null, exit 1) as unread, never as idle' {
+        $null_ = 'STACK-STATUS {"v":1,"id":"s","svc":"mykronos-backend","pinned_digest":null,"running_digest":null,"running_sha":null,"running_dirty":null,"health":null,"drift":null,"busy":null,"in_progress":null,"last":null}'
+        foreach ($code in @(1, 0)) {
+            $s = Get-StatusOf $null_ $code
+            $s.Ok | Should -BeFalse
+            $s.Busy | Should -Be $null
+            ($s.Busy -eq $false) | Should -BeFalse
+        }
+    }
+    It 'names the reason when status is answered with a DEPLOY-RESULT line: <Kind>' -TestCases @(
+        @{ Kind = 'key_scope'; Says = 'refused'; Code = 3 }
+        @{ Kind = 'bad_input'; Says = 'refused'; Code = 2 }
+        @{ Kind = 'no_pin'; Says = 'error'; Code = 1 }
+    ) {
+        param($Kind, $Says, $Code)
+        $s = Get-StatusOf (Format-Layer $Says $Kind) $Code
+        $s.Ok | Should -BeFalse
+        $s.Kind | Should -Be $Kind
+        $s.Detail | Should -Match $Kind
+        $s.RunningSha | Should -BeNullOrEmpty
+        @(Get-CallCommand).Count | Should -Be 1
+    }
+    It 'asks again when another status holds the wrapper''s one name (75), a bounded number of times' {
+        Mock Start-Sleep { }
+        $busy = @{ wrapper = 'busy'; outcome = 'busy' }
+        $t = New-World -Script @{ 'status mykronos-backend' = @($busy, $busy) }
+        $s = Get-StackDeployStatus -Target $t -Service mykronos-backend
+        $s.Ok | Should -BeTrue
+        $s.Busy | Should -BeFalse
+        @(Get-CallCommand).Count | Should -Be 3
+        $t = New-World -Script @{ 'status mykronos-backend' = @(1..50 | ForEach-Object { $busy }) }
+        $s = Get-StackDeployStatus -Target $t -Service mykronos-backend
+        $s.Ok | Should -BeFalse
+        $s.Kind | Should -Be 'busy'
+        @(Get-CallCommand).Count | Should -BeLessThan 10
     }
     It 'never echoes the tool''s line as it came (deploy.ps1''s own DEPLOY-RESULT is the one the watcher reads)' {
         $t = New-World
@@ -290,6 +448,21 @@ Describe 'the way back is the pair each service runs and is pinned to' {
     }
     It 'is none on drift (the running digest is not the pin)' {
         Get-WayBack (New-World -Change @{ 'mykronos-frontend' = @{ running = ('5' * 64) } }) | Should -BeNullOrEmpty
+    }
+    It 'is none while the host runs a call: the pair it would name may be mid-swap' {
+        Get-WayBack (New-World -Busy $true) | Should -BeNullOrEmpty
+    }
+    It 'says why there is none: <Kind>' -TestCases @(
+        @{ Kind = 'busy'; World = @{ Busy = $true } }
+        @{ Kind = 'drift'; World = @{ Change = @{ 'mykronos-backend' = @{ running = ('5' * 64) } } } }
+        @{ Kind = 'no_stamp'; World = @{ Change = @{ 'mykronos-backend' = @{ sha = $null } } } }
+        @{ Kind = 'unread'; World = @{ Script = @{ 'status mykronos-backend' = @(@{ failed = $true }) } } }
+    ) {
+        param($Kind, $World)
+        $why = @{}
+        Get-StackDeployWayBack -Target (New-World @World) -Why $why | Should -BeNullOrEmpty
+        $why.Kind | Should -Be $Kind
+        $why.Detail | Should -Not -BeNullOrEmpty
     }
     It 'is none when a service reports no stamp' {
         Get-WayBack (New-World -Change @{ 'mykronos-backend' = @{ sha = '' } }) | Should -BeNullOrEmpty
@@ -405,11 +578,121 @@ Describe 'the release: check both, deploy backend then frontend, switch back on 
         $r.Outcome | Should -Be 'switched_back'
         (Get-World).services['mykronos-backend'].pinned | Should -Be $script:OldB
     }
-    It 'never reads a dropped session as success while the host still reports a transaction' {
-        $t = New-World -Script @{ 'deploy mykronos-backend' = @(@{ outcome = 'ok'; drop = $true }) } -Change @{ 'mykronos-backend' = @{ busy = $true } }
-        $r = Invoke-StackDeployRelease -Target $t -Sha $script:Sha -BackendDigest $script:NewB -FrontendDigest $script:NewF -WayBack (Get-WayBack $t) -Smoke $script:Ok
+    It 'never reads a dropped session as success while the host still reports a call, named or not' -TestCases @(
+        @{ Progress = $null }
+        @{ Progress = @{ id = 'q'; svc = 'mykronos-backend'; verb = 'deploy'; started = '2026-12-30T00:00:00Z' } }
+    ) {
+        param($Progress)
+        $busy = @{ set = @{ busy = $true; in_progress = $Progress } }
+        $t = New-World
+        $w = Get-WayBack $t
+        $t = New-World -Script @{ 'deploy mykronos-backend' = @(@{ drop = $true }); 'status mykronos-backend' = @(1..50 | ForEach-Object { $busy }) }
+        $r = Invoke-Release $t $w
         $r.Outcome | Should -Be 'switch_back_failed'
-        @(Get-CallCommand | Where-Object { $_ -like 'deploy mykronos-frontend *' }).Count | Should -Be 0
+        $r.Kind | Should -Be 'backend:unknown'
+        @(Get-DeployCall).Count | Should -Be 1
+    }
+    It 'waits out a lost deploy''s watch, through reads that fail, and takes its own last as the answer' {
+        $t = New-World
+        $w = Get-WayBack $t
+        $t = New-World -Script @{
+            'deploy mykronos-backend' = @(@{ drop = $true })
+            'status mykronos-backend' = @(@{ set = @{ busy = $true } }, @{ failed = $true }, @{ exit = 255; lines = @() }, @{ set = @{ busy = $true } })
+        }
+        $script:StackDeploySettleTries = 6
+        try { $r = Invoke-Release $t $w } finally { $script:StackDeploySettleTries = 5 }
+        $r.Outcome | Should -Be 'held'
+        @(Get-CallCommand | Where-Object { $_ -eq 'status mykronos-backend' }).Count | Should -Be 5
+    }
+    It 'reads a torn status again instead of deciding on it (the pin was read before the rename)' {
+        $t = New-World
+        $w = Get-WayBack $t
+        $t = New-World -Script @{ 'deploy mykronos-backend' = @(@{ drop = $true }); 'status mykronos-backend' = @(@{ set = @{ pinned_digest = $script:OldB; drift = $true } }) }
+        (Invoke-Release $t $w).Outcome | Should -Be 'held'
+    }
+    It 'is a pre-move refusal when the session dropped before the host ran anything: last is this run''s own check' {
+        $t = New-World -Script @{ 'deploy mykronos-backend' = @(@{ unsent = $true }) }
+        $r = Invoke-Release $t
+        $r.Outcome | Should -Be 'unreachable'
+        $r.Kind | Should -Be 'backend:not_started'
+        @(Get-DeployCall).Count | Should -Be 1
+        # Not on the first idle read: the host may not have started it yet.
+        @(Get-CallCommand | Where-Object { $_ -eq 'status mykronos-backend' }).Count | Should -BeGreaterOrEqual 4
+    }
+    It 'puts the backend back when the frontend''s deploy never started' {
+        $t = New-World -Script @{ 'deploy mykronos-frontend' = @(@{ unsent = $true }) }
+        $r = Invoke-Release $t
+        $r.Outcome | Should -Be 'switched_back'
+        (Get-World).services['mykronos-backend'].pinned | Should -Be $script:OldB
+    }
+    It 'reads a lost refusal as the refusal it was' {
+        $t = New-World -Script @{ 'deploy mykronos-backend' = @(@{ outcome = 'refused'; step = 'compose'; kind = 'secrets_absent'; drop = $true }) }
+        $r = Invoke-Release $t
+        $r.Outcome | Should -Be 'refused'
+        $r.Kind | Should -Be 'backend:secrets_absent'
+    }
+    It 'never takes <Whose> last for this deploy''s, even with the digest it asked for running' -TestCases @(
+        @{ Whose = 'a check''s'; Change = @{ verb = 'check' } }
+        @{ Whose = 'another digest''s'; Change = @{ digest = ('9' * 64) } }
+        @{ Whose = 'another commit''s'; Change = @{ sha = ('e' * 40) } }
+    ) {
+        param($Change)
+        $t = New-World
+        $w = Get-WayBack $t
+        $last = @{ id = 'z'; verb = 'deploy'; outcome = 'ok'; digest = $script:NewB; sha = $script:Sha; step = $null; kind = $null; at = '2026-12-30T00:00:00Z' }
+        foreach ($k in $Change.Keys) { $last[$k] = $Change[$k] }
+        $t = New-World -Script @{ 'deploy mykronos-backend' = @(@{ drop = $true }); 'status mykronos-backend' = @(1..9 | ForEach-Object { @{ set = @{ last = $last } } }) }
+        $r = Invoke-Release $t $w
+        $r.Outcome | Should -Be 'switch_back_failed'
+        $r.Kind | Should -Be 'backend:unknown'
+        @(Get-DeployCall).Count | Should -Be 1
+    }
+    It 'says drift, and moves nothing more, when the tool was killed mid-watch (<Svc>)' -TestCases @(@{ Svc = 'mykronos-backend'; Calls = 1 }, @{ Svc = 'mykronos-frontend'; Calls = 2 }) {
+        param($Svc, $Calls)
+        $t = New-World -Script @{ "deploy $Svc" = @(@{ killed = $true }) }
+        $r = Invoke-Release $t
+        $r.Outcome | Should -Be 'switch_back_failed'
+        $r.SwitchBackOk | Should -BeFalse
+        $r.Detail | Should -Match 'drift'
+        # The new frontend may be the one that runs: putting the backend back
+        # would be a guess, and a mixed pair if it is wrong.
+        @(Get-DeployCall).Count | Should -Be $Calls
+    }
+    It 'is superseded when someone else''s digest runs mid-watch, and deploys nothing after it (<Svc>)' -TestCases @(@{ Svc = 'mykronos-backend'; Calls = 1 }, @{ Svc = 'mykronos-frontend'; Calls = 2 }) {
+        param($Svc, $Calls)
+        foreach ($drop in @($false, $true)) {
+            $t = New-World -Script @{ "deploy $Svc" = @(@{ outcome = 'error'; step = 'watch'; kind = 'superseded'; superseded_by = ('8' * 64); drop = $drop }) }
+            $r = Invoke-Release $t
+            $r.Outcome | Should -Be 'superseded'
+            @(Get-DeployCall).Count | Should -Be $Calls
+        }
+    }
+    It 'is a pre-move refusal when the wrapper cannot start the tool for the backend, and a switch-back for the frontend' {
+        $t = New-World -Script @{ 'deploy mykronos-backend' = @(@{ wrapper = 'no_secrets_copy' }) }
+        $r = Invoke-Release $t
+        $r.Outcome | Should -Be 'unreachable'
+        $r.Kind | Should -Be 'backend:no_secrets_copy'
+        $t = New-World -Script @{ 'deploy mykronos-frontend' = @(@{ wrapper = 'no_secrets_copy' }) }
+        $r = Invoke-Release $t
+        $r.Outcome | Should -Be 'switched_back'
+        $r.Kind | Should -Be 'frontend:no_secrets_copy'
+        (Get-World).services['mykronos-backend'].pinned | Should -Be $script:OldB
+    }
+    It 'reads the wrapper''s busy as busy: before anything moved a refusal, after it a wait' {
+        $busy = @{ wrapper = 'busy'; outcome = 'busy' }
+        (Invoke-Release (New-World -Script @{ 'check mykronos-backend' = @($busy) })).Outcome | Should -Be 'busy'
+        $r = Invoke-Release (New-World -Script @{ 'deploy mykronos-frontend' = @($busy, $busy) })
+        $r.Outcome | Should -Be 'held'
+        @(Get-CallCommand | Where-Object { $_ -like 'deploy mykronos-frontend *' }).Count | Should -Be 3
+    }
+    It 'moves nothing when the host''s own way back is not the one read before the check' {
+        $t = New-World
+        $w = Get-WayBack $t
+        $t = New-World -Change @{ 'mykronos-frontend' = @{ pinned = ('6' * 64); running = ('6' * 64) } }
+        $r = Invoke-Release $t $w
+        $r.Outcome | Should -Be 'refused'
+        $r.Kind | Should -Be 'mykronos-frontend:way_back_moved'
+        @(Get-DeployCall).Count | Should -Be 0
     }
     It 'puts the backend back when the health URL fails after it' {
         $t = New-World
@@ -435,6 +718,27 @@ Describe 'the release: check both, deploy backend then frontend, switch back on 
         $r = Test-StackDeploySmoke
         $r.Ok | Should -BeTrue
         Should -Invoke Invoke-WebRequest -Times 1 -ParameterFilter { $Uri -eq 'https://mykronos.toddbenson.net/healthz' }
+    }
+}
+
+Describe 'the state a finished deploy is judged by (the watcher)' {
+    It 'is each service''s health and the backend''s commit when the host is idle on its pins' {
+        $s = Get-StackDeployStackState -Target (New-World)
+        $s.Backend | Should -Be 'healthy'
+        $s.Frontend | Should -Be 'healthy'
+        $s.Sha | Should -Be $script:PrevB
+    }
+    It 'is not healthy while the host still runs a call, or runs what is not pinned: <Why>' -TestCases @(
+        @{ Why = 'busy'; World = @{ Busy = $true } }
+        @{ Why = 'drift'; World = @{ Change = @{ 'mykronos-backend' = @{ running = ('5' * 64) }; 'mykronos-frontend' = @{ running = ('5' * 64) } } } }
+        @{ Why = 'unread'; World = @{ Script = @{ 'status mykronos-backend' = @(@{ failed = $true }); 'status mykronos-frontend' = @(@{ failed = $true }) } } }
+    ) {
+        param($Why, $World)
+        # A new sha that is still being watched is healthy and may yet be
+        # rolled back: it must not read as a finished deploy.
+        $s = Get-StackDeployStackState -Target (New-World @World)
+        $s.Backend | Should -Be $Why
+        $s.Frontend | Should -Be $Why
     }
 }
 
