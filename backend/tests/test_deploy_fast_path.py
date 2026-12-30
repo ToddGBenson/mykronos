@@ -50,7 +50,7 @@ API = "/api/v1/teams/main/pipelines/mykronos/resources/source/versions"
 # [TheHub #63477] The caller-only file of the stack-deploy target, as an
 # operator writes it: the viewer token and the key that signs the ledger.
 VIEWER = "viewer-for-tests"
-LEDGER_KEY = "0123456789abcdef" * 4
+LEDGER_KEY = "5a" * 32
 CALLER = f"MYKRONOS_VIEWER_TOKEN={VIEWER}\nMYKRONOS_LEDGER_KEY={LEDGER_KEY}\n"
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not on PATH")
