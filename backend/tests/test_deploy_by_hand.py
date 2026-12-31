@@ -172,7 +172,7 @@ class TestForce:
         assert said["outcome"] == "held"
         # What `Past` plays is what a real run writes, for the task to keep.
         as_played = Past()
-        as_played.run(SHA, task=True)
+        as_played.ship(SHA, task=True)
         played = as_played.tried[0]["releases"][0]
         assert [s.keys() for s in said["steps"]] == [s.keys() for s in played["steps"]]
         assert said["before"] == played["before"]
@@ -362,9 +362,9 @@ class Past:
         for svc in SERVICES:
             self.call(svc, "deploy", tag)
 
-    def run(self, tag: str, back: bool = False, task: bool = False, refused: bool = False,
-            cut: int | None = None, late: int = 0, sign: bool = True,
-            between: Callable[[], Any] | None = None) -> None:
+    def ship(self, tag: str, back: bool = False, task: bool = False, refused: bool = False,
+             cut: int | None = None, late: int = 0, sign: bool = True,
+             between: Callable[[], Any] | None = None) -> None:
         """A deploy or a BACK from this PC, or the task's deploy. `refused`: at
         the first check. `cut`: this call was sent and the window closed; the
         host finished it, `late` minutes after it was sent. `between` happens
@@ -409,7 +409,7 @@ class Past:
 def ran(tag: str = SHA, **kw: Any) -> Past:
     """`tag` over X, by hand, and nothing since."""
     past = Past()
-    past.run(tag, **kw)
+    past.ship(tag, **kw)
     return past
 
 
@@ -471,7 +471,7 @@ class TestBack:
     def test_the_tasks_newer_deploy_goes_back_by_the_publish_record(self, tmp_path: Path) -> None:
         state = tmp_path / "attempts.json"
         past = ran()
-        past.run(OTHER, task=True)
+        past.ship(OTHER, task=True)
         state.write_text(json.dumps(past.tried))
         r = hand(tmp_path, f"{self.CLI} -TaskState '{state}'", "y", stack=past.host,
                  ledger_lines=past.ledger)
@@ -483,7 +483,7 @@ class TestBack:
 
     def test_a_back_stopped_halfway_can_be_finished(self, tmp_path: Path) -> None:
         past = ran()
-        past.run(RUNNING, back=True, cut=2)
+        past.ship(RUNNING, back=True, cut=2)
         r = hand(tmp_path, self.CLI, "y", stack=past.host, ledger_lines=past.ledger)
 
         assert r["code"] == 0, r["output"]
@@ -521,27 +521,27 @@ class TestBack:
 
     @pytest.mark.parametrize(("past", "to"), [
         # What the review showed going to the wrong commit (its cases 2, 3 and 9).
-        (lambda p: (p.run(A), p.console(B), p.console(A)), None),
-        (lambda p: (p.run(C), p.run(B, refused=True), p.run(D), p.console(B)), None),
-        (lambda p: (p.run(A), p.run(B, task=True), p.run(C, task=True), p.console(A)), None),
+        (lambda p: (p.ship(A), p.console(B), p.console(A)), None),
+        (lambda p: (p.ship(C), p.ship(B, refused=True), p.ship(D), p.console(B)), None),
+        (lambda p: (p.ship(A), p.ship(B, task=True), p.ship(C, task=True), p.console(A)), None),
         # Its others: these were right and stay right.
-        (lambda p: (p.run(A), p.console(B)), None),
-        (lambda p: (p.run(C), p.run(B, refused=True), p.run(D)), C),
-        (lambda p: (p.run(A), p.run(X, back=True)), "goes back once"),
-        (lambda p: (p.run(A), p.run(X, back=True, refused=True)), X),
-        (lambda p: (p.run(A), p.run(X, back=True, cut=2)), X),
-        (lambda p: (p.run(A), p.run(B, cut=2)), A),
-        (lambda p: (p.run(A), p.run(B, cut=3)), A),
+        (lambda p: (p.ship(A), p.console(B)), None),
+        (lambda p: (p.ship(C), p.ship(B, refused=True), p.ship(D)), C),
+        (lambda p: (p.ship(A), p.ship(X, back=True)), "goes back once"),
+        (lambda p: (p.ship(A), p.ship(X, back=True, refused=True)), X),
+        (lambda p: (p.ship(A), p.ship(X, back=True, cut=2)), X),
+        (lambda p: (p.ship(A), p.ship(B, cut=2)), A),
+        (lambda p: (p.ship(A), p.ship(B, cut=3)), A),
         # The first BACK on a new host: nothing on record was sent to it.
         (lambda p: p.console(A), None),
-        (lambda p: (p.run(A), [e.pop("target", None) for e in p.ledger]), None),
+        (lambda p: (p.ship(A), [e.pop("target", None) for e in p.ledger]), None),
         # The tool keeps its newest call only, so a check hides what it covers.
-        (lambda p: (p.run(A), p.call(SERVICES[1], "check", D)), None),
-        (lambda p: (p.run(A), drift(p)), "changed by hand"),
-        (lambda p: p.run(A, between=lambda: p.call(SERVICES[1], "deploy", D)), "something else"),
-        (lambda p: p.run(A, cut=3, late=60), None),
+        (lambda p: (p.ship(A), p.call(SERVICES[1], "check", D)), None),
+        (lambda p: (p.ship(A), drift(p)), "changed by hand"),
+        (lambda p: p.ship(A, between=lambda: p.call(SERVICES[1], "deploy", D)), "something else"),
+        (lambda p: p.ship(A, cut=3, late=60), None),
         # A deploy over two different commits replaced no pair.
-        (lambda p: (p.call(SERVICES[0], "deploy", B), p.run(A)), "two different commits"),
+        (lambda p: (p.call(SERVICES[0], "deploy", B), p.ship(A)), "two different commits"),
     ], ids=["console-away-and-back", "held-then-console", "task-unread-then-console",
             "console-over-it", "a-refused-one-between", "back-once", "back-moved-nothing",
             "back-halfway", "deploy-halfway", "deploy-cut-at-its-end", "nothing-on-record",
@@ -566,19 +566,20 @@ class TestBack:
 
     def test_the_watcher_keeps_what_its_deploy_sent(self, tmp_path: Path) -> None:
         past = Past()
-        past.run(SHA, task=True)
+        past.ship(SHA, task=True)
         sent = past.tried[0]["releases"][0]
         r = on_stack(tmp_path, promoted_world(), live_run=a_run(SERVICES, 0, "held", sent=sent))
         memo = tmp_path / "watch" / "attempts.json"
 
-        assert json.loads(memo.read_text(encoding="utf-8"))[0].get("releases") == [sent], r["output"]
+        kept = json.loads(memo.read_text(encoding="utf-8"))[0].get("releases")
+        assert kept == [sent], r["output"]
         r = hand(tmp_path, f"-Action Check -TaskState '{memo}'", stack=past.host)
         assert "BACK would refuse" in r["output"] and "publish record" in r["output"], r["output"]
 
     def test_the_tasks_refused_tries_do_not_hide_what_ran_before(self, tmp_path: Path) -> None:
         past = ran()
-        past.run(B, task=True, refused=True)
-        past.run(B, task=True, refused=True)
+        past.ship(B, task=True, refused=True)
+        past.ship(B, task=True, refused=True)
         state = tmp_path / "attempts.json"
         state.write_text(json.dumps(past.tried))
         r = hand(tmp_path, f"-Action Check -TaskState '{state}'", stack=past.host,
