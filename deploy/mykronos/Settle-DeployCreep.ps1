@@ -22,7 +22,7 @@
     help once the answer is `evaluation_failed`: the recorded question needs
     the same measurement. Only D-183 point 15's reset does then.
 
-    THE ADMIN TOKEN comes as a SecureString from the caller (-Credential) or
+    THE ADMIN TOKEN comes as a SecureString from the caller (-AccessToken) or
     is typed here, hidden. It is never a plain parameter, an environment
     variable or a file, and is never printed. .NET cannot wipe a string: the
     copy a web call needs lives in this process until it ends, so the caller
@@ -50,7 +50,7 @@
 param(
     [switch]$Check,
     [switch]$DryRun,
-    [securestring]$Credential
+    [securestring]$AccessToken
 )
 $ErrorActionPreference = 'Stop'
 $DebugPreference = 'SilentlyContinue'   # pwsh -Debug prints a web call's headers
@@ -68,7 +68,7 @@ function Invoke-GateQuestion([string]$Method, [string]$Commit, [string]$Deployed
     if ($Deployed) { $q += "&deployed=$Deployed" }
     try {
         $a = Invoke-RestMethod -Method $Method -Uri "$url/api/oracle/deploy-gate?$q" -TimeoutSec 90 `
-            -Headers @{ Authorization = "Bearer $([Net.NetworkCredential]::new('', $Credential).Password)" }
+            -Headers @{ Authorization = "Bearer $([Net.NetworkCredential]::new('', $AccessToken).Password)" }
     } catch {
         return [pscustomobject]@{ unanswered = $_.Exception.Message }
     }
@@ -99,10 +99,10 @@ if ($DryRun) {
     Write-Host '  4. GET it again and compare the confirmed commit. Nothing is deployed.'
     exit 0
 }
-if (-not $Credential) {
-    $Credential = Read-Host -AsSecureString -Prompt $(if ($Check) { 'A MyKronos token that may read (hidden)' } else { 'MyKronos admin token (hidden)' })
+if (-not $AccessToken) {
+    $AccessToken = Read-Host -AsSecureString -Prompt $(if ($Check) { 'A MyKronos token that may read (hidden)' } else { 'MyKronos admin token (hidden)' })
 }
-if (-not $Credential -or $Credential.Length -eq 0) { Write-Host 'No token was given. Nothing was asked.'; exit 3 }
+if (-not $AccessToken -or $AccessToken.Length -eq 0) { Write-Host 'No token was given. Nothing was asked.'; exit 3 }
 
 $lock = $null
 $code = 3
@@ -168,6 +168,6 @@ try {
     exit $code
 } finally {
     if ($lock) { Exit-MykronosDeployLock $lock }
-    if ($Credential) { $Credential.Dispose() }
-    $Credential = $null
+    if ($AccessToken) { $AccessToken.Dispose() }
+    $AccessToken = $null
 }

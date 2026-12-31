@@ -7,7 +7,7 @@ BeforeAll {
     $script:Run = '0e9a8886' + '0' * 32
     $script:Old = '11c9b4a4' + 'b' * 32
     $script:Token = 'not-a-real-token-63619'
-    function New-Answer([string]$Confirmed, [string[]]$Codes = @('not_raised'), [hashtable]$More = @{}) {
+    function Get-Answer([string]$Confirmed, [string[]]$Codes = @('not_raised'), [hashtable]$More = @{}) {
         $a = @{ deployed_sha = $script:Run; confirmed_sha = $Confirmed; accepted_creep = 0.54; tolerance = 0.5; candidate_score = 316.48
             reasons = @($Codes | ForEach-Object { @{ code = $_; message = "because $_" } }) }
         foreach ($k in $More.Keys) { $a[$k] = $More[$k] }
@@ -15,7 +15,7 @@ BeforeAll {
     }
     function Invoke-Settle {
         # Answers in order; a string is a call that throws with that text.
-        param([object[]]$Answers, [string]$Cli = '-Credential $t', [string]$Says = 'y', [switch]$HeldLock, [switch]$OldBackend)
+        param([object[]]$Answers, [string]$Cli = '-AccessToken $t', [string]$Says = 'y', [switch]$HeldLock, [switch]$OldBackend)
         $w = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
         $mk = Join-Path $w 'deploy\mykronos'
         $null = New-Item -ItemType Directory -Force -Path $mk
@@ -45,7 +45,7 @@ exit `$LASTEXITCODE
 
 Describe 'SETTLE' {
     It 'records the running commit about itself, under the one lock, and reads the confirmed commit back' {
-        $r = Invoke-Settle @((New-Answer $Old @('no_decision')), (New-Answer $Old), (New-Answer $Run), (New-Answer $Run))
+        $r = Invoke-Settle @((Get-Answer $Old @('no_decision')), (Get-Answer $Old), (Get-Answer $Run), (Get-Answer $Run))
         $r.Code | Should -Be 0 -Because $r.Out
         @($r.Asked | ForEach-Object { ($_ -split ' ')[0] }) | Should -Be @('Get', 'Get', 'Post', 'Get')
         $r.Asked[2] | Should -Match "commit=$Run&deployed=$Run True lock=True"
@@ -57,7 +57,7 @@ Describe 'SETTLE' {
         "$($r.Out) $($r.Ledger | ConvertTo-Json)" | Should -Not -Match $Token
     }
     It 'takes the token hidden when none is passed' {
-        $r = Invoke-Settle @((New-Answer $Old), (New-Answer $Old), (New-Answer $Run), (New-Answer $Run)) -Cli ''
+        $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old), (Get-Answer $Run), (Get-Answer $Run)) -Cli ''
         $r.Code | Should -Be 0 -Because $r.Out
         $r.Typed[0] | Should -Match 'admin token.*\|True'
         $r.Out | Should -Not -Match $Token
@@ -67,7 +67,7 @@ Describe 'SETTLE' {
         @{ why = 'the gate cannot evaluate'; Second = @('evaluation_failed'); Says = 'y'; Say = 'point 15' }
         @{ why = 'the operator says no'; Second = @('not_raised'); Says = 'n'; Say = 'Not recorded' }
     ) {
-        $r = Invoke-Settle @((New-Answer $Old), (New-Answer $Old $Second)) -Says $Says
+        $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old $Second)) -Says $Says
         $r.Code | Should -Be 3
         $r.Out | Should -Match $Say
         $r.Asked | Should -Not -Match '^Post'
@@ -77,24 +77,24 @@ Describe 'SETTLE' {
         $r = Invoke-Settle @('503 evaluation_timed_out')
         $r.Code | Should -Be 3
         $r.Out | Should -Match 'COULD NOT ASK'
-        $r = Invoke-Settle @((New-Answer $Old), 'timed out')
+        $r = Invoke-Settle @((Get-Answer $Old), 'timed out')
         $r.Code | Should -Be 3
         $r.Asked | Should -Not -Match '^Post'
     }
     It 'does not call a lost answer settled unless the commit reads back' {
-        (Invoke-Settle @((New-Answer $Old), (New-Answer $Old), 'timed out', (New-Answer $Run))).Code | Should -Be 0
-        $r = Invoke-Settle @((New-Answer $Old), (New-Answer $Old), 'timed out', (New-Answer $Old))
+        (Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old), 'timed out', (Get-Answer $Run))).Code | Should -Be 0
+        $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old), 'timed out', (Get-Answer $Old))
         $r.Code | Should -Be 4
         $r.Ledger[0].ok | Should -BeFalse
-        (Invoke-Settle @((New-Answer $Old), (New-Answer $Old), (New-Answer $Run), 'timed out')).Code | Should -Be 4
+        (Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old), (Get-Answer $Run), 'timed out')).Code | Should -Be 4
     }
     It 'says so when the backend is too old to report the confirmed commit' {
-        $r = Invoke-Settle @((New-Answer $Old), (New-Answer $Old), (New-Answer $Run), (New-Answer $Run)) -OldBackend
+        $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old), (Get-Answer $Run), (Get-Answer $Run)) -OldBackend
         $r.Code | Should -Be 2
         $r.Out | Should -Match 'NOT READ BACK'
     }
     It 'has nothing to do when the running commit is confirmed' {
-        $r = Invoke-Settle @((New-Answer $Run), (New-Answer $Run))
+        $r = Invoke-Settle @((Get-Answer $Run), (Get-Answer $Run))
         $r.Code | Should -Be 0
         $r.Asked | Should -Not -Match '^Post'
     }
@@ -105,7 +105,7 @@ Describe 'SETTLE' {
         $r.LockLeft | Should -BeTrue
     }
     It 'only reads with -Check, also while a deploy runs' {
-        $r = Invoke-Settle @((New-Answer $Old), (New-Answer $Old)) -Cli '-Check -Credential $t' -HeldLock
+        $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old)) -Cli '-Check -AccessToken $t' -HeldLock
         $r.Code | Should -Be 0 -Because $r.Out
         $r.Out | Should -Match "confirmed commit  $Old"
         $r.Asked | Should -Not -Match '^Post'
