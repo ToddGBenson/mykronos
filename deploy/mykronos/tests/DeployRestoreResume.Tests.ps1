@@ -41,7 +41,7 @@ BeforeAll {
     $mk = Join-Path $script:Base 'tree/deploy/mykronos'
     New-Item -ItemType Directory -Path $mk -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $script:Base 'tree/backend') -Force | Out-Null
-    foreach ($f in @('deploy.ps1', 'DeployLock.ps1', 'DeployWatch.ps1', 'DeployVerdict.ps1')) {
+    foreach ($f in @('deploy.ps1', 'DeployLock.ps1', 'DeployWatch.ps1', 'DeployVerdict.ps1', 'StackDeployClient.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../$f") -Destination (Join-Path $mk $f)
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PublishedConcourse.ps1') -Destination (Join-Path $mk 'ConcourseRead.ps1')

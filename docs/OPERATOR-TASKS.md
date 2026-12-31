@@ -645,6 +645,43 @@ A hand `deploy.ps1` run is still fine and needs no disarming: it takes the same
 lock (`%LOCALAPPDATA%\Temp\mykronos-deploy.lock`), so the two cannot overlap,
 and a second one exits 75 with nothing pulled.
 
+### On the stack host: when the two services run different commits
+
+With `MykronosDeployTarget = 'stack-deploy'` (TheHub #63477) a release is two
+calls, the backend and then the frontend, so a run that is cut off between
+them leaves two commits running, both healthy. The watcher reads both. When
+they differ it skips with `split_release`, writes a `split` line to the JSONL
+and, in Live, opens one Hub incident that names both commits
+(`source_ref mykronos-auto-deploy:split:<backend>:<frontend>`). It never
+deploys over a split, not even a newer commit: the ratchet would compare with
+only one of the two, and the way back would be the split itself.
+
+To end it, at the stack host:
+
+1. Read `status` for both services. A service that runs something other than
+   its pin (`"drift":true`) has to be settled first: the tool refuses to deploy
+   it.
+2. Choose the commit both should run. To go forward, that is the newer one, and
+   the service to deploy is the one that is behind. If the newer release is what
+   failed, go back: the older commit, and the service that is ahead.
+3. Take its own digest for that commit. Each service has its own image, so the
+   other service's digest is the wrong one: the tool refuses it
+   (`not_in_registry`) and changes nothing.
+   - Its `status` has it as `last.digest`, when `last.sha` is that commit and
+     `last.outcome` is not `refused` or `error`. A release checks both services
+     before it deploys either, so after a release that was cut off the service
+     that is behind has it there.
+   - Otherwise read it in Concourse. That is the case when no call for that
+     commit reached the service, when a later call took its place in `last`, and
+     mostly when you go back. The service's publish job for that commit
+     (`publish-backend` or `publish-frontend`) printed it once:
+     `pushed ...:<commit> at sha256:<digest>`.
+4. Deploy the service at that digest (the 64 characters, without `sha256:`) and
+   that commit (all 40 characters).
+
+A deploy lock left here by a run that was cut off has to be removed too, once
+nothing runs. The next tick goes on by itself.
+
 ### When a deploy fails
 
 The watcher judges the result itself: both containers healthy and the

@@ -68,7 +68,10 @@ BeforeAll {
     # [TheHub #62970] The publish record the pull is bound to, from a stand-in.
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\DeployVerdict.ps1') -Destination (Join-Path $deployDir 'DeployVerdict.ps1')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PublishedConcourse.ps1') -Destination (Join-Path $deployDir 'ConcourseRead.ps1')
-    # [TheHub #63474] deploy.ps1 reads the registry setting; a TestDrive operator file, never the real one.
+    # [TheHub #63477] The deploy target's reader. It and the registry setting
+    # ([TheHub #63474]) read a TestDrive operator file, never the real one; it
+    # does not exist, so the target is local.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\StackDeployClient.ps1') -Destination (Join-Path $deployDir 'StackDeployClient.ps1')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\OperatorEndpoint.ps1') -Destination (Join-Path $script:Tree 'deploy\OperatorEndpoint.ps1')
     $script:OperatorConfig = Join-Path $script:Base 'endpoints.psd1'
     $script:LockDir = Join-Path $script:Base 'deploy.lock'

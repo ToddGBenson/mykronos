@@ -37,4 +37,21 @@
     # overrides it for one run; no environment variable names it, though
     # MYKRONOS_OPERATOR_CONFIG chooses which file this is, for every key.
     # Registry = 'registry.example.test'
+
+    # Where deploy.ps1 -Fast deploys MyKronos (TheHub #63477), read by
+    # deploy/mykronos/StackDeployClient.ps1 from this FILE only, never the
+    # environment. Absent, the target is 'local': this host's Docker, as
+    # before. 'stack-deploy' is the stack host's deploy tool, over an ssh
+    # alias whose host, user, key and pinned host key live in that ssh config
+    # (MykronosStackDeploySshConfig, or ssh's default user config).
+    # The ssh client defaults to Windows' own OpenSSH.
+    # MykronosDeployTarget = 'stack-deploy'
+    # MykronosStackDeployAlias = '<ssh config alias>'
+    # MykronosStackDeploySshConfig = '<path to the ssh config that defines the alias>'
+    # MykronosStackDeploySsh = 'C:\Windows\System32\OpenSSH\ssh.exe'
+    # What this target needs of its own, because backend/.env left with the
+    # backend: a file only the deploying account can read, NAME=value lines,
+    # MYKRONOS_VIEWER_TOKEN and MYKRONOS_LEDGER_KEY (64 random lower-case hex)
+    # and, if used, MYKRONOS_DEPLOY_RECORDER. The admin token is refused in it.
+    # MykronosStackDeployCallerFile = '<path to that file>'
 }

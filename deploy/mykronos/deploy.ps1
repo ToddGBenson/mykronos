@@ -108,6 +108,33 @@
     and no scripted way back exists yet (TheHub #63292 tracks an explicit
     -Digest escape hatch).
 
+    THE STACK HOST (TheHub #63477, G9e). When the operator's private
+    config sets MykronosDeployTarget = 'stack-deploy' (StackDeployClient.ps1),
+    production runs on the stack host and only -Fast deploys there; every
+    path that would run this host's Docker refuses (`usage`). The verdict,
+    the ratchet (asked at https://mykronos.toddbenson.net), the downgrade
+    check and the ledger stay here. The running commits and the way back come
+    from the host's deploy tool (`status`), over an ssh alias. After the
+    lock the tool checks both services (a refusal is `stack_refused`,
+    `stack_busy` or `stack_unreachable`, before anything moved), deploys the
+    backend, then the frontend, by the verdict's digests, and watches each;
+    the public /healthz must answer after each. A frontend that fails puts
+    the backend back on the pair it ran before: `switched_back`, or
+    `switch_back_failed` when that does not complete or when nobody can say
+    which frontend runs; `superseded` when someone else replaced a digest
+    during its watch. DEPLOY-RESULT then also carries
+    "target":"stack-deploy" and every call's outcome ("steps").
+
+    Nothing on this host is read for it: no docker, no Vault, no registry
+    and no backend/.env, which moved with the backend. The few values a run
+    needs come from a file of the caller's own
+    (MykronosStackDeployCallerFile; missing or wrong is `caller_file`): the
+    viewer token, and the key that signs the `deploying` ledger line. It
+    holds no admin token, so the ratchet is asked with the read-only GET and
+    a deploy that raises the score at all is refused (`rise_unrecorded`;
+    D-185, operator decision 2026-12-31), and the release notes are not
+    written from here.
+
     SCOPE. D-125 retired the GHCR `:latest`. A SECOND promote exists in the
     Concourse `mykronos.yml` pipeline and still retags `:latest` on the LAN
     registry (the hub host, port 5000); nothing here pulls a tag from it.
@@ -135,6 +162,10 @@
     that answers {"allow": true} would otherwise ship anything with no
     -Force and no override in the ledger. The parameter stays so the value is
     visible and recorded (`asked` on every ledger line), not so it can move.
+    [TheHub #63477] When the operator's MykronosDeployTarget is
+    stack-deploy, production runs on the stack host and answers at
+    https://mykronos.toddbenson.net, the second and only other value
+    accepted; it is then the default, and each target takes only its own.
 
 .PARAMETER GateWaitMinutes
     How long to wait for the risk gate to score the sha when it has not yet
@@ -271,8 +302,8 @@ param(
     # A throw rather than ValidateScript's ErrorMessage, which Windows
     # PowerShell 5.1 does not parse.
     [ValidateScript({
-        if ($_ -ceq 'http://127.0.0.1:8100') { $true }
-        else { throw "-PlatformUrl must be http://127.0.0.1:8100, the production backend this script deploys (D-183). The ratchet's answer is the gate; it is not asked anywhere else." }
+        if ($_ -ceq 'http://127.0.0.1:8100' -or $_ -ceq 'https://mykronos.toddbenson.net') { $true }
+        else { throw "-PlatformUrl must be http://127.0.0.1:8100, the production backend this script deploys (D-183), or https://mykronos.toddbenson.net for the stack-deploy target (TheHub #63477). The ratchet's answer is the gate; it is not asked anywhere else." }
     })]
     [string]$PlatformUrl = "http://127.0.0.1:8100",
     # How long to wait for the gate to answer about $Tag (#735). 0 = ask once.
@@ -331,10 +362,20 @@ function Write-DeployResult {
     param([Parameter(Mandatory = $true)][string]$Outcome, [string]$Kind, [AllowNull()][object]$SwitchBackOk = $null)
     if (-not $Fast -or $script:deployResultWritten) { return }
     $script:deployResultWritten = $true
-    # Read here, not with Get-RunningBuildSha: the first refusal (env_missing)
-    # comes before that function is defined. Never throws.
+    # Read here, not with Get-RunningBuildSha: the first refusals come before
+    # that function is defined. Never throws.
     $stamps = @{ "mykronos-backend" = $null; "mykronos-frontend" = $null }
+    # [TheHub #63477] On the stack host the stamps are `status`'s, and the
+    # line names the target and every call the tool answered. With no target
+    # read (target_invalid) nobody knows where to look, so they stay null:
+    # this host's containers may not be production's.
+    $remote = ($stackTarget -and $stackTarget.Remote)
     foreach ($name in @("mykronos-backend", "mykronos-frontend")) {
+        if (-not $stackTarget) { continue }
+        if ($remote) {
+            try { $stamps[$name] = Get-StackDeployRunningSha -Target $stackTarget -Service $name -Quiet } catch { $stamps[$name] = $null }
+            continue
+        }
         try {
             $envLines = docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $name 2>$null
             if ($LASTEXITCODE -eq 0) {
@@ -346,7 +387,11 @@ function Write-DeployResult {
     }
     $result = [ordered]@{ outcome = $Outcome; tag = $Tag; kind = $(if ($Kind) { $Kind } else { $null })
         running_sha = $stamps["mykronos-backend"]; frontend_sha = $stamps["mykronos-frontend"]; switch_back_ok = $SwitchBackOk }
-    Write-Host ("DEPLOY-RESULT " + ($result | ConvertTo-Json -Compress))
+    if ($remote) {
+        $result["target"] = "stack-deploy"
+        $result["steps"] = @($stackSteps)
+    }
+    Write-Host ("DEPLOY-RESULT " + ($result | ConvertTo-Json -Compress -Depth 4))
 }
 # Any throw that reaches the script without a line of its own (a failing
 # re-tag, an unexpected error): `error`, then the same throw as before.
@@ -365,8 +410,49 @@ function Stop-BeforeMove {
     throw $Message
 }
 
+# [TheHub #63477] WHERE THIS DEPLOY GOES: MykronosDeployTarget in the
+# operator's private config (StackDeployClient.ps1). `local`, the default, is
+# this host's Docker, as before. `stack-deploy` is the stack host: only -Fast
+# goes there, and nothing below pulls, tags or starts anything on this host.
+# Unreadable or unknown refuses: the target decides where production runs.
+$stackTarget = $null
+$stackSteps = @()
+try {
+    . (Join-Path $here "StackDeployClient.ps1")
+    $stackTarget = Get-MykronosDeployTarget
+} catch {
+    Stop-BeforeMove -Kind "target_invalid" -Message "The deploy target could not be read: $($_.Exception.Message)"
+}
+if ($stackTarget.Remote) {
+    if (-not $Fast -or $Restore -or $NoStart -or $MigrateFrom) {
+        Stop-BeforeMove -Kind "usage" -Message ("MykronosDeployTarget is stack-deploy ($($stackTarget.Source)): MyKronos production " +
+            "runs on the stack host, and only -Fast deploys there. -Restore, -NoStart, -MigrateFrom and a deploy without -Fast " +
+            "would run this host's Docker, so they are refused. A rollback is a -Fast deploy of the previous sha.")
+    }
+    if (-not $PSBoundParameters.ContainsKey("PlatformUrl")) { $PlatformUrl = $stackTarget.PlatformUrl }
+}
+if ($PlatformUrl -cne $stackTarget.PlatformUrl) {
+    Stop-BeforeMove -Kind "usage" -Message ("-PlatformUrl $PlatformUrl is not the production platform of the $($stackTarget.Kind) " +
+        "target ($($stackTarget.PlatformUrl)); the ratchet is asked only where production runs (D-183).")
+}
+
+# WHOSE VALUES THIS RUN READS ($callerEnv, by name). Local: backend/.env, the
+# running backend's own file, which compose is also given. [TheHub #63477]
+# stack-deploy: that file moved with the backend, so the caller has one of its
+# own with the least credential each call needs (Get-StackDeployCallerFile).
 $backendEnv = Join-Path $here "..\..\backend\.env"
-if (-not (Test-Path $backendEnv)) { Stop-BeforeMove -Kind "env_missing" -Message "Missing $backendEnv" }
+if ($stackTarget.Remote) {
+    try {
+        $callerEnv = Get-StackDeployCallerFile -Target $stackTarget
+    } catch {
+        Stop-BeforeMove -Kind "caller_file" -Message "The stack-deploy target's own values: $($_.Exception.Message)"
+    }
+    $callerEnvName = "the caller's own file"
+} else {
+    if (-not (Test-Path $backendEnv)) { Stop-BeforeMove -Kind "env_missing" -Message "Missing $backendEnv" }
+    $callerEnv = $backendEnv
+    $callerEnvName = "backend/.env"
+}
 
 # [TheHub #63474] WHICH REGISTRY: -Registry for one run, else the operator's
 # setting, else today's localhost:5000. Read once, before the gate is asked or
@@ -379,7 +465,11 @@ try {
     Stop-BeforeMove -Kind "registry_setting" -Message "The registry setting: $($_.Exception.Message)"
 }
 $Registry = $registryEndpoint.Registry
-Write-Host "Registry: $Registry (from $($registryEndpoint.Source))"
+if ($stackTarget.Remote) {
+    Write-Host "Registry: not used from here. The stack host pulls the verdict's digests from its own registry." -ForegroundColor DarkGray
+} else {
+    Write-Host "Registry: $Registry (from $($registryEndpoint.Source))"
+}
 
 function Read-EnvValue {
     param([string]$Path, [string]$Key)
@@ -395,6 +485,8 @@ function Get-RunningBuildSha {
     # it delivered. See the confirmation step below for why the stamp and
     # not /healthz.
     param([switch]$Quiet)
+    # [TheHub #63477] On the stack host, the stamp `status` reports.
+    if ($stackTarget -and $stackTarget.Remote) { return (Get-StackDeployRunningSha -Target $stackTarget -Service "mykronos-backend" -Quiet:$Quiet) }
     try {
         $stamp = docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mykronos-backend 2>$null
         if ($LASTEXITCODE -ne 0) { throw "docker inspect failed" }
@@ -437,6 +529,11 @@ function Get-RunningShaForDowngrade {
     # $Inspected (the check under the lock: the earlier read may be stale).
     # Sha $null only when neither read a sha.
     param([string]$Inspected, [switch]$Fresh)
+    # [TheHub #63477] On the stack host, `status` is the one read there is.
+    if ($stackTarget -and $stackTarget.Remote) {
+        $sha = $(if (-not $Fresh -and $Inspected -cmatch '^[0-9a-f]{40}$') { $Inspected } else { Get-RunningBuildSha -Quiet })
+        return @{ Sha = $sha; Source = $(if ($sha) { "stack-deploy status" } else { $null }) }
+    }
     $exec = Read-RunningShaForDowngrade
     if ($exec) { return @{ Sha = $exec; Source = "docker exec" } }
     if ($Fresh) { $Inspected = Get-RunningBuildSha -Quiet }
@@ -521,15 +618,16 @@ function Invoke-DeployRecorder {
     # and the new running commit in this checkout and posts the stories they
     # name.
     #
-    # The recorder is NAMED IN backend/.env, not here: it lives outside this
+    # The recorder is NAMED IN backend/.env (on the stack-deploy target, in
+    # the caller's own file), not here: it lives outside this
     # repository and carries its own credential, so this script holds neither
     # an address nor a secret for it. A .py path runs under python; anything
     # else is invoked directly. Absent, misnamed or failing, it warns and the
     # deploy stands: the deploy happened whatever the record says.
     param([string]$Sha, [string]$PreviousSha)
-    $recorder = Read-EnvValue $backendEnv "MYKRONOS_DEPLOY_RECORDER"
+    $recorder = Read-EnvValue $callerEnv "MYKRONOS_DEPLOY_RECORDER"
     if (-not $recorder) {
-        Write-Host "No MYKRONOS_DEPLOY_RECORDER in backend/.env: the stories this deploy shipped stay at their gate until moved by hand." -ForegroundColor DarkGray
+        Write-Host "No MYKRONOS_DEPLOY_RECORDER in ${callerEnvName}: the stories this deploy shipped stay at their gate until moved by hand." -ForegroundColor DarkGray
         return
     }
     if (-not (Test-Path $recorder)) {
@@ -560,6 +658,13 @@ function Invoke-ReleaseNote {
     # -Restore; the backend also refuses a rollback and a sha it is not
     # running. Never fatal: the deploy happened whatever the notes say.
     param([string]$Sha, [string]$PreviousSha, $Answer)
+    if ($stackTarget.Remote) {
+        # [TheHub #63477] POST /api/releases takes the admin token only, and
+        # this target holds none. Said, not tried with a token it refuses.
+        Write-Host ("Release notes: not written from here. They need the admin token, which the stack-deploy target does not hold; " +
+            "write them with it: POST $PlatformUrl/api/releases, sha $Sha, previous_sha $PreviousSha.") -ForegroundColor Yellow
+        return
+    }
     if ($Sha -notmatch '^[0-9a-f]{40}$' -or $PreviousSha -notmatch '^[0-9a-f]{40}$') {
         Write-Host "No release notes: the previous or new build stamp is not a full sha." -ForegroundColor DarkGray
         return
@@ -645,7 +750,8 @@ function Write-RiskLedger {
 
 function Get-LedgerMac {
     # HMAC-SHA256 of a ledger line's load-bearing fields, keyed with this
-    # host's platform token (D-183 restore). Lower-case hex.
+    # host's platform token (D-183 restore) or, on the stack-deploy target,
+    # the caller's own MYKRONOS_LEDGER_KEY (TheHub #63477). Lower-case hex.
     param([string]$Key, [string]$Text)
     $hmac = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($Key))
     try {
@@ -772,7 +878,7 @@ function Get-RiskVerdict {
     if (-not $Token) {
         return @{
             State = "unasked"
-            Reason = "backend/.env carries neither MYKRONOS_ADMIN_TOKEN nor MYKRONOS_VIEWER_TOKEN, so there was no credential to ask with."
+            Reason = "$callerEnvName carries neither MYKRONOS_ADMIN_TOKEN nor MYKRONOS_VIEWER_TOKEN, so there was no credential to ask with."
         }
     }
 
@@ -839,7 +945,10 @@ function Get-RatchetVerdict {
         THE DEPLOY RATCHET (D-183). Asks POST /api/oracle/deploy-gate whether
         $Sha may replace $Deployed, which also records the question in the
         creep ledger (TheHub #62760: the GET is read-only, and needs the admin
-        token), and returns one of four states:
+        token), and returns one of four states. On the stack-deploy target
+        (TheHub #63477) no admin token is held, so it asks the GET, which
+        judges the same and records nothing, and a deploy that raises the
+        score at all is refused there (ConvertTo-UnrecordedRatchet):
           allow    - the platform answered allow: true, verdict "allow"
           refused  - it answered, and refused (score raised, an introduced
                      critical or high, a disputed baseline)
@@ -858,13 +967,13 @@ function Get-RatchetVerdict {
     if (-not $Token) {
         return @{
             State = "unasked"
-            Reason = "backend/.env carries neither MYKRONOS_ADMIN_TOKEN nor MYKRONOS_VIEWER_TOKEN, so there was no credential to ask with."
+            Reason = "$callerEnvName carries neither MYKRONOS_ADMIN_TOKEN nor MYKRONOS_VIEWER_TOKEN, so there was no credential to ask with."
         }
     }
     $query = "repo=$([uri]::EscapeDataString($Repo))&commit=$Sha"
     if ($Deployed) { $query += "&deployed=$Deployed" }
     try {
-        $answer = Invoke-RestMethod -Method Post `
+        $answer = Invoke-RestMethod -Method $(if ($stackTarget.Remote) { "Get" } else { "Post" }) `
             -Uri "$BaseUrl/api/oracle/deploy-gate?$query" `
             -Headers @{ Authorization = "Bearer $Token" } `
             -TimeoutSec 60
@@ -878,6 +987,7 @@ function Get-RatchetVerdict {
             Reason = "$BaseUrl answered, but not with a ratchet verdict. Is this backend new enough to serve /api/oracle/deploy-gate?"
         }
     }
+    if ($stackTarget.Remote) { $answer = ConvertTo-UnrecordedRatchet -Answer $answer }
     if ($answer.allow -is [bool] -and $answer.allow -and $answer.verdict -eq "allow") {
         return @{ State = "allow"; Answer = $answer }
     }
@@ -969,14 +1079,17 @@ if ($ForceReason -and -not $Force) {
     Write-Host "-ForceReason was given without -Force; it will only be recorded if the gate actually refuses." -ForegroundColor DarkGray
 }
 
-$riskToken = Read-EnvValue $backendEnv "MYKRONOS_ADMIN_TOKEN"
+$riskToken = Read-EnvValue $callerEnv "MYKRONOS_ADMIN_TOKEN"
 $riskTokenIsAdmin = [bool]$riskToken
-if (-not $riskToken) { $riskToken = Read-EnvValue $backendEnv "MYKRONOS_VIEWER_TOKEN" }
+if (-not $riskToken) { $riskToken = Read-EnvValue $callerEnv "MYKRONOS_VIEWER_TOKEN" }
+# What signs and verifies the ledger's `deploying` line: the platform token,
+# or on the stack-deploy target (TheHub #63477) a key made only for that.
+$ledgerKey = $(if ($stackTarget.Remote) { Read-EnvValue $callerEnv "MYKRONOS_LEDGER_KEY" } else { $riskToken })
 # The perimeter gate's token. Only the by-commit lookup is exempt from the
 # gate; recording an override is not, and without this header it answered
 # 401 - so every -Force since the gate was switched on landed in the local
 # ledger only, while the decision still read as un-overridden.
-$gateToken = Read-EnvValue $backendEnv "MYKRONOS_GATE_TOKEN"
+$gateToken = Read-EnvValue $callerEnv "MYKRONOS_GATE_TOKEN"
 
 # [TheHub #61046] What this deploy replaces, read before anything changes, so
 # the recorder can name the range of commits it shipped - and, since D-183,
@@ -1174,7 +1287,7 @@ if ($Restore) {
     # D-183, operator decision 2026-11-15: "Allow restore of the prior sha".
     # The ratchet is not asked: the backend that answers it may be the thing
     # that just failed. Only the sha the ledger says the last deploy replaced.
-    $target = Get-RestoreTarget -Tag $Tag -Key $riskToken -Running $runningAtGate
+    $target = Get-RestoreTarget -Tag $Tag -Key $ledgerKey -Running $runningAtGate
     if (-not $target.Ok) {
         Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "restore"; kind = "restore_refused";
             reason = $target.Reason; deployed = $runningAtGate } | Out-Null
@@ -1457,10 +1570,30 @@ if ($Fast) {
     # [TheHub #62424] The image ids the running containers use, kept for the
     # switch-back. Without them, or without the running stamp to confirm a
     # switch-back by, a fast deploy could not undo itself, so it does not start.
+    if ($stackTarget.Remote) {
+        # [TheHub #63477] On the stack host the way back is the pair each
+        # service runs and is pinned to, from `status`, and the previous sha
+        # is that pair's: one read, so the ledger, the switch-back and what
+        # runs cannot name two different deploys.
+        $whyNot = @{}
+        $switchBack = Get-StackDeployWayBack -Target $stackTarget -Why $whyNot
+        if (-not $switchBack) {
+            # A call running there now is a wait; anything else needs a look.
+            $noWay = $(if ($whyNot.Kind -eq "busy") { "stack_busy" } else { "no_way_back" })
+            $why = "$($whyNot.Kind): $($whyNot.Detail)"
+            Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = $noWay; path = "fast"; target = "stack-deploy"
+                reason = $why; deployed = $previousSha } | Out-Null
+            Stop-BeforeMove -Kind $noWay -Message ("The stack host names no pair to go back to ($why). Nothing was deployed. " +
+                "Drift is a service that runs something other than its pin: read 'status' for both, and settle it at the host first.")
+        }
+        $previousSha = $switchBack.BackendSha
+        $previousFrontendSha = $switchBack.FrontendSha
+    } else {
     $switchBack = Get-SwitchBackImage
     # [TheHub #63047, D2] The frontend's own stamp before the swap: the
     # switch-back confirms the frontend by it, not by the backend's sha.
     $previousFrontendSha = Get-ContainerStamp -Name "mykronos-frontend"
+    }
     if (-not $switchBack -or -not $previousSha) {
         $why = $(if (-not $switchBack) { "the running containers' image ids could not be read" } else { "the running backend reports no build sha to confirm a switch-back by" })
         Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "no_way_back"; path = "fast";
@@ -1484,11 +1617,11 @@ if ($Fast) {
 if (-not $Restore) {
     $deployingNonce = [guid]::NewGuid().ToString("N")
     $deployingMac = $null
-    if (-not $riskToken) {
+    if (-not $ledgerKey) {
         Write-Host ("No platform token in backend/.env: this deploy's ledger line cannot be signed, " +
             "so it cannot be restored with -Restore if it fails; a rollback will need -Force.") -ForegroundColor Yellow
     } else {
-        $deployingMac = Get-LedgerMac -Key $riskToken -Text (Get-DeployingMacText -DeployTag $Tag -Previous ([string]$previousSha) -Nonce $deployingNonce)
+        $deployingMac = Get-LedgerMac -Key $ledgerKey -Text (Get-DeployingMacText -DeployTag $Tag -Previous ([string]$previousSha) -Nonce $deployingNonce)
     }
     $deployingEntry = @{ event = "deploying"; tag = $Tag; previous = $previousSha;
         nonce = $deployingNonce; mac = $deployingMac }
@@ -1501,6 +1634,7 @@ if (-not $Restore) {
         $deployingEntry["verdict_build"] = $fastVerdict.Build
         $deployingEntry["switch_back_backend"] = $switchBack.Backend
         $deployingEntry["switch_back_frontend"] = $switchBack.Frontend
+        if ($stackTarget.Remote) { $deployingEntry["target"] = "stack-deploy" }
     } else {
         # [TheHub #62970] What this deploy pulls. Not under the MAC either.
         $deployingEntry["backend_digest"] = $published.Backend
@@ -1511,6 +1645,64 @@ if (-not $Restore) {
     if (-not $recorded) {
         Stop-BeforeMove -Kind "deploy_unrecorded" -Message "The deploy could not record what it replaces, so it could not be restored if it fails. Fix $riskLedger and re-run."
     }
+}
+
+# [TheHub #63477] THE STACK HOST'S SWAP. Its own block, ending in `return`,
+# so nothing after it (the pull, the App key, Vault, compose) runs for the
+# stack-deploy target. The tool checks both services (a refusal there moves
+# nothing), deploys the backend, then the frontend, each by the digest the
+# verdict names, and watches each itself. A frontend that fails puts the
+# backend back on the pair it ran before (Invoke-StackDeployRelease).
+if ($Fast -and $stackTarget.Remote) {
+    $swapAt = Get-Date
+    $toSwap = [int][math]::Floor(($swapAt - $calledAt).TotalSeconds)
+    Write-Host "DEPLOY-TIMING to_swap_s=$toSwap (from the call to the first stack-deploy check)" -ForegroundColor Cyan
+    Write-Host "Asking the stack host ($($stackTarget.Kind), ssh alias $($stackTarget.Alias)) to check, then deploy, backend then frontend..." -ForegroundColor Cyan
+    $release = Invoke-StackDeployRelease -Target $stackTarget -Sha $Tag -BackendDigest $fastVerdict.Backend `
+        -FrontendDigest $fastVerdict.Frontend -WayBack $switchBack
+    $stackSteps = @($release.Steps)
+    Write-RiskLedger @{ event = "stack_deploy"; tag = $Tag; path = "fast"; target = "stack-deploy"; outcome = $release.Outcome
+        kind = $release.Kind; detail = $release.Detail; steps = $stackSteps } | Out-Null
+    switch ($release.Outcome) {
+        "refused" { Stop-BeforeMove -Kind "stack_refused" -Message "The stack host refused $Tag before anything moved: $($release.Detail)" }
+        "busy" { Stop-BeforeMove -Kind "stack_busy" -Message "The stack host is running another deploy: $($release.Detail)" }
+        "unreachable" { Stop-BeforeMove -Kind "stack_unreachable" -Message "The stack host's deploy tool could not be asked: $($release.Detail)" }
+        "held" { }
+        "superseded" {
+            Write-RiskLedger @{ event = "superseded"; tag = $Tag; path = "fast"; target = "stack-deploy"; detail = $release.Detail } | Out-Null
+            if ($riskSummary) { Write-Host $riskSummary }
+            Write-DeployResult -Outcome "superseded" -Kind $release.Kind
+            throw ("WATCH SUPERSEDED on the stack host: $($release.Detail). Someone else replaced a digest during its watch; " +
+                "nothing more was deployed, switched back or recorded.")
+        }
+        "switched_back" {
+            Write-RiskLedger @{ event = "switch_back"; tag = $Tag; path = "fast"; target = "stack-deploy"; reason = $release.Kind
+                detail = $release.Detail; restored = $previousSha; ok = $true } | Out-Null
+            if ($riskSummary) { Write-Host $riskSummary }
+            Write-DeployResult -Outcome "switched_back" -Kind $release.Kind -SwitchBackOk $true
+            throw ("SWITCHED BACK on the stack host after $($release.Kind): $($release.Detail). $Tag is not running; " +
+                "the deploy-risk-log.jsonl line says why.")
+        }
+        default {
+            Write-RiskLedger @{ event = "switch_back"; tag = $Tag; path = "fast"; target = "stack-deploy"; reason = $release.Kind
+                detail = $release.Detail; restored = $previousSha; ok = $false } | Out-Null
+            if ($riskSummary) { Write-Host $riskSummary }
+            Write-DeployResult -Outcome "switch_back_failed" -Kind $release.Kind -SwitchBackOk $false
+            throw ("SWITCH-BACK FAILED on the stack host after $($release.Kind): $($release.Detail). A person is needed: " +
+                "read 'status' for both services. If each runs its pin, put $previousSha back with " +
+                "-Tag $previousSha -Fast -AllowDowngrade; if one does not (drift), the tool refuses it until that is settled at the host.")
+        }
+    }
+    $live = [int][math]::Floor(((Get-Date) - $swapAt).TotalSeconds)
+    Write-Host "DEPLOY-TIMING live_s=$live (the first check to both services deployed, watched and answering)" -ForegroundColor Cyan
+    Write-RiskLedger @{ event = "confirmed"; tag = $Tag; path = "fast"; target = "stack-deploy"; previous = $previousSha
+        to_swap_s = $toSwap; live_s = $live } | Out-Null
+    Write-Host "HELD on the stack host: $($release.Detail)." -ForegroundColor Green
+    Write-DeployResult -Outcome "held"
+    Complete-ConfirmedDeploy -Sha $Tag -PreviousSha $previousSha
+    Write-Host "Deployed $Tag by digest on the stack host: $($stackTarget.PlatformUrl). The briefing runs there, not from here." -ForegroundColor Green
+    if ($riskSummary) { Write-Host $riskSummary -ForegroundColor DarkGray }
+    return
 }
 
 if ($Fast) {

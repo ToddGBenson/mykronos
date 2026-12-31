@@ -104,8 +104,11 @@ def deploy(
     shutil.copy(SCRIPT.parent / "DeployVerdict.ps1",
                 tree / "deploy" / "mykronos" / "DeployVerdict.ps1")
     shutil.copy(PUBLISHED_CONCOURSE, tree / "deploy" / "mykronos" / "ConcourseRead.ps1")
-    # [TheHub #63474] deploy.ps1 reads the registry setting; a scratch
-    # operator file, never the real one.
+    # [TheHub #63477] The deploy target's reader. It and the registry setting
+    # ([TheHub #63474]) read a scratch operator file, never the real one; it
+    # does not exist, so the target is local.
+    shutil.copy(SCRIPT.parent / "StackDeployClient.ps1",
+                tree / "deploy" / "mykronos" / "StackDeployClient.ps1")
     shutil.copy(SCRIPT.parent.parent / "OperatorEndpoint.ps1",
                 tree / "deploy" / "OperatorEndpoint.ps1")
     (tree / "backend" / ".env").write_text(env, encoding="utf-8")

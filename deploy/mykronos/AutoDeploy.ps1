@@ -25,6 +25,10 @@
       main_ahead_of_promote main has a newer commit than the last promote:
                             wait for that commit's promote, do not ship the
                             older one over it
+      split_release         [TheHub #63477] the stack host's two services run
+                            different commits: no deploy starts over that.
+                            There the next two are about both services: either
+                            one's sha unread, or both on the promoted sha
       running_unread        the running image's sha could not be read, so
                             there would be nothing to roll back to
       already_running       production already runs the promoted sha
@@ -73,6 +77,48 @@
       windows_memory_unread
       windows_memory_low    below the Windows floor (1536 MB)
       quiet_hours           22:00-07:00 America/Phoenix (UTC-7 all year)
+      remote_needs_fast     [TheHub #63477] the deploy target is the stack
+                            host (MykronosDeployTarget = stack-deploy) and
+                            the watcher runs -NoFast: deploy.ps1 deploys
+                            there with -Fast only
+
+    Four more are the watcher's own, written before the rules are asked and
+    counted for the stuck alert like them: attempts_unread, registry_setting,
+    target_invalid (the deploy target cannot be read) and caller_file (the
+    stack-deploy target's own file is missing or holds what it may not).
+
+    THE STACK HOST (TheHub #63477). With -RemoteTarget the running sha, the
+    way back and the rollback supply come from the host's deploy tool
+    (`status`, StackDeployClient.ps1), and the two rules about THIS host's
+    Docker (Vault's seal, the Docker VM's memory) do not apply: nothing runs
+    here. Nor does the -Restore rollback: deploy.ps1 switches the stack host
+    back itself, and what it cannot put back needs a person (the incident).
+    No collector asks this host's Docker, Vault or backend/.env there; the
+    ratchet is asked with the caller's own viewer token, and an allow that
+    raises the score reads as ratchet_refused (rise_unrecorded).
+
+    TWO COMMITS (split_release). A release there is two calls, the backend's
+    deploy and then the frontend's, so a run that ends or is cut off between
+    them leaves the backend on the new commit and the frontend on the old
+    one, both healthy. "Runs" is therefore both commits everywhere on that
+    target: in the decision (-FrontendSha), in Test-StackOn and in
+    Get-AutoDeployOutcome (-Split). A split is never a success, never
+    already_running, and has an incident that names both commits, from the
+    run that left it or from the first later tick that sees it. NO TICK
+    DEPLOYS OVER ONE, not the same commit again and not a newer one, because:
+      - the ratchet compares the new commit with THE running one, and there
+        are two;
+      - the way back would be the split itself, so a deploy that failed
+        would put it back and say switched_back;
+      - whatever left it (a failed switch-back, a person at the host's
+        console) may still be why the next one fails, and a retry every ten
+        minutes is what the one attempt per sha is there to stop.
+    A person ends it at the host: the service that is behind is deployed at
+    the commit the other one runs, and at ITS OWN digest for that commit.
+    Each service has its own image, so the tool refuses the other service's
+    digest (not_in_registry); one that is off its pin it refuses whatever the
+    digest (drift). Where that digest is to be read: docs/OPERATOR-TASKS.md
+    and the incident. The next tick then goes on by itself.
 
     PRE-MOVE REFUSAL VS ATTEMPT (TheHub #61644). deploy.ps1 has two kinds
     of failure and the one-attempt-per-sha memo must not confuse them:
@@ -82,7 +128,7 @@
                           scored it, the deploy lock was held, a pull failed
                           (both images are pulled before either is tagged),
                           an override could not be recorded, backend/.env is
-                          missing. It prints ONE machine-readable line,
+                          missing, the stack host refused it. It prints ONE machine-readable line,
                             DEPLOY-PRE-MOVE-REFUSAL kind=<kind>
                           and then throws as it always has (exit 1; 75 for
                           the lock, the code TheHub's deploy.sh uses).
@@ -146,6 +192,15 @@ function Test-ShaMatch {
     $b = $B.Trim().ToLowerInvariant()
     if ($a -notmatch '^[0-9a-f]{7,40}$' -or $b -notmatch '^[0-9a-f]{7,40}$') { return $false }
     return ($a.StartsWith($b) -or $b.StartsWith($a))
+}
+
+function Get-StackSplit {
+    # PURE. [TheHub #63477] "backend <sha>, frontend <sha>" when the stack
+    # host's two services run different commits, else $null. A commit that
+    # was not read is not a split: it is running_unread, or not healthy.
+    param([AllowNull()][AllowEmptyString()][string]$Backend, [AllowNull()][AllowEmptyString()][string]$Frontend)
+    if (-not $Backend -or -not $Frontend -or (Test-ShaMatch $Backend $Frontend)) { return $null }
+    return "backend $Backend, frontend $Frontend"
 }
 
 function Test-QuietHour {
@@ -342,8 +397,14 @@ function Get-AutoDeployOutcome {
           PreMoveRefusal    Get-PreMoveRefusal's kind, or $null: deploy.ps1
                             refused before anything moved
           HealthyOnNew      both containers healthy and the backend on H
+                            (on the stack host: both services on H)
           HealthyOnPrevious both healthy and the backend still on the sha
-                            that ran before
+                            that ran before (there: both services)
+          Split             [TheHub #63477] Get-StackSplit's text when the
+                            stack host's two services run different commits
+                            afterwards, or $null. Then nothing else counts:
+                            the release is not whole, whatever deploy.ps1
+                            said it did and however healthy both are
           PreviousKnown     a rollback target was recorded
           Simulate          -SimulateFailedHealth: treat the new stack as
                             failed whatever it reports
@@ -357,7 +418,7 @@ function Get-AutoDeployOutcome {
                             what it left).
         Returns Result, Counted (does this spend the sha's one attempt),
         Rollback (should the watcher roll back), Reason (the refusal kind,
-        $null for an attempt) and Why.
+        split_release, or $null for any other attempt) and Why.
     #>
     param(
         [int]$Code,
@@ -366,9 +427,17 @@ function Get-AutoDeployOutcome {
         [bool]$HealthyOnNew,
         [bool]$HealthyOnPrevious,
         [bool]$PreviousKnown,
-        [bool]$Simulate = $false
+        [bool]$Simulate = $false,
+        # [TheHub #63477] The deploy went to the stack host: there is no
+        # -Restore there, so Rollback is never asked for; a person is.
+        [bool]$RemoteTarget = $false,
+        [AllowNull()][AllowEmptyString()][string]$Split = $null
     )
     function Format-Outcome([string]$Result, [bool]$Counted, [bool]$Rollback, [string]$Why, [string]$Reason = $null) {
+        if ($RemoteTarget -and $Rollback) {
+            $Rollback = $false
+            $Why = "$Why. The stack-deploy target has no -Restore here: deploy.ps1 already tried the way back, so a person is needed (the incident)"
+        }
         return [pscustomobject]@{ Result = $Result; Counted = $Counted; Rollback = $Rollback; Why = $Why
             Reason = $(if ($Reason) { $Reason } else { $null }) }
     }
@@ -384,6 +453,10 @@ function Get-AutoDeployOutcome {
                 "deploy.ps1 refused before anything moved ($PreMoveRefusal, exit $Code); production is unchanged") $PreMoveRefusal)
     }
     $said = $(if ($DeployResult) { "$($DeployResult.outcome)" } else { '' })
+    if ($Split) {
+        return (Format-Outcome 'failed' $true $false ("the stack host's two services run different commits: $Split " +
+                "(deploy.ps1 exited $Code$(if ($said) { ", saying $said" } else { ' with no result line' })). A person is needed") 'split_release')
+    }
     $on = $(if ($DeployResult -and $DeployResult.running_sha) { " (production runs $($DeployResult.running_sha))" } else { '' })
     $told = switch ($said) {
         'held' {
@@ -564,7 +637,14 @@ function Get-AutoDeployDecision {
         [int]$WindowsFloorMB = 1536,
         [int]$QuietStartHour = 22,
         [int]$QuietEndHour = 7,
-        [int]$UtcOffsetHours = -7
+        [int]$UtcOffsetHours = -7,
+        # [TheHub #63477] The deploy target is the stack host: this host's
+        # Vault and Docker VM are not what a deploy there depends on.
+        [bool]$RemoteTarget = $false,
+        # The commit its frontend runs; $RunningSha is the backend's. There
+        # "runs" is both, so an unread one is running_unread. Not used, and
+        # not asked for, on the local target.
+        [AllowNull()][AllowEmptyString()][string]$FrontendSha = $null
     )
 
     $reasons = New-Object System.Collections.Generic.List[object]
@@ -597,8 +677,15 @@ function Get-AutoDeployDecision {
     }
 
     # 2. Is it already there, and was it tried.
+    $split = $(if ($RemoteTarget) { Get-StackSplit -Backend $RunningSha -Frontend $FrontendSha } else { $null })
     if (-not $RunningSha) {
         Add-Reason 'running_unread' 'the running mykronos-backend reports no MYKRONOS_BUILD_SHA, so there is nothing to roll back to'
+    } elseif ($RemoteTarget -and -not $FrontendSha) {
+        Add-Reason 'running_unread' ("the stack host did not say which commit mykronos-frontend runs (the backend runs " +
+            "$(Get-Short $RunningSha)), so what runs there is not known")
+    } elseif ($split) {
+        Add-Reason 'split_release' ("the stack host's two services run different commits: $split. A release stopped between them " +
+            "or one was deployed alone; nothing deploys over it")
     } elseif ($promotedOk -and (Test-ShaMatch $promoted $RunningSha)) {
         Add-Reason 'already_running' "production already runs $(Get-Short $promoted)"
     } else {
@@ -690,7 +777,16 @@ function Get-AutoDeployDecision {
     if ($LockHeld) { Add-Reason 'lock_held' 'another MyKronos deploy holds the deploy lock' } else { $checks.Add('lock_free') }
     if ($OtherDeployRunning) { Add-Reason 'thehub_deploy_running' 'TheHub deploy.sh holds its lock; one deploy on the host at a time' } else { $checks.Add('no_thehub_deploy') }
 
-    if ($null -eq $VaultSealed) {
+    if ($RemoteTarget) {
+        # [TheHub #63477] Nothing runs on this host's Docker: its Vault and VM
+        # are not asked. Only deploy.ps1 -Fast deploys to the stack host.
+        $checks.Add('vault_not_here')
+        $checks.Add('vm_memory_not_here')
+        if (-not $Fast) {
+            Add-Reason 'remote_needs_fast' ('MykronosDeployTarget is stack-deploy and only deploy.ps1 -Fast deploys there; ' +
+                're-register the task without -NoFast')
+        }
+    } elseif ($null -eq $VaultSealed) {
         Add-Reason 'vault_unread' 'vault status could not be read from mykronos-vault'
     } elseif ([bool]$VaultSealed) {
         Add-Reason 'vault_sealed' 'Vault is sealed: run deploy/concourse/vault-unseal.ps1; a sealed Vault is a skip, not a half deploy'
@@ -698,7 +794,9 @@ function Get-AutoDeployDecision {
         $checks.Add('vault_unsealed')
     }
 
-    if ($null -eq $VmFreeMB) {
+    if ($RemoteTarget) {
+        # Counted above (vm_memory_not_here).
+    } elseif ($null -eq $VmFreeMB) {
         Add-Reason 'vm_memory_unread' 'MemAvailable in the Docker VM could not be read'
     } elseif ([int]$VmFreeMB -lt $VmFloorMB) {
         Add-Reason 'vm_memory_low' "Docker VM has $([int]$VmFreeMB) MB available, below the $VmFloorMB MB floor"
@@ -978,6 +1076,11 @@ function Get-AutoDeployWayBack {
     # Get-SwitchBackImage (DeployWatch.ps1, dot-sourced by the caller), reads
     # the image ids both running containers use; $false otherwise, the case
     # in which -Fast refuses with no_way_back. Read-only; never throws.
+    # [TheHub #63477] For the stack-deploy -Target, deploy.ps1's reader is
+    # Get-StackDeployWayBack (StackDeployClient.ps1); the caller passes what
+    # it read as -StackWayBack, so the host is asked once per tick.
+    param([AllowNull()][object]$Target = $null, [AllowNull()][object]$StackWayBack = $null)
+    if ($Target -and $Target.Remote) { return ($null -ne $StackWayBack) }
     try {
         return ($null -ne (Get-SwitchBackImage))
     } catch {
@@ -1145,9 +1248,28 @@ function Get-RollbackImage {
     return (Format-Answer $true $tag "both images present as :$tag")
 }
 
+function Get-AutoDeployStackRollback {
+    <#
+        [TheHub #63477] The rollback supply on the stack host, in
+        Get-RollbackImage's shape: Available when Get-StackDeployWayBack read
+        the pair each service runs and is pinned to (the tool can deploy it
+        again: it is in the host's registry, it runs now); $false on drift or
+        an unread status; $null with no running sha. Tag is the running sha.
+    #>
+    param([AllowNull()][object]$StackWayBack, [AllowNull()][AllowEmptyString()][string]$Running)
+    if (-not $Running) { return [pscustomobject]@{ Available = $null; Tag = $null; Detail = 'no running sha from the stack host' } }
+    if ($null -eq $StackWayBack) {
+        return [pscustomobject]@{ Available = $false; Tag = $null
+            Detail = 'the stack host did not report each service on its pinned pair (drift, or status unread)' }
+    }
+    return [pscustomobject]@{ Available = $true; Tag = $Running
+        Detail = "the stack host runs and pins backend $($StackWayBack.BackendSha.Substring(0, 12)), frontend $($StackWayBack.FrontendSha.Substring(0, 12))" }
+}
+
 function Get-StackState {
-    # What the deploy is judged by afterwards: both containers healthy and
-    # the backend running the sha that was asked for.
+    # What the deploy is judged by afterwards on this host: both containers
+    # healthy and the backend running the sha that was asked for. The stack
+    # host's is Get-StackDeployStackState (StackDeployClient.ps1).
     param([string]$Backend = 'mykronos-backend', [string]$Frontend = 'mykronos-frontend')
     $b = (docker inspect -f '{{.State.Health.Status}}' $Backend 2>$null)
     $f = (docker inspect -f '{{.State.Health.Status}}' $Frontend 2>$null)
@@ -1159,6 +1281,9 @@ function Get-StackState {
 }
 
 function Test-StackOn {
-    param($State, [string]$Sha)
-    return ($State.Backend -eq 'healthy' -and $State.Frontend -eq 'healthy' -and (Test-ShaMatch $State.Sha $Sha))
+    # -RemoteTarget [TheHub #63477]: the frontend's commit is required too. A
+    # state that does not carry one is then not on $Sha.
+    param($State, [string]$Sha, [bool]$RemoteTarget = $false)
+    return ($State.Backend -eq 'healthy' -and $State.Frontend -eq 'healthy' -and (Test-ShaMatch $State.Sha $Sha) -and
+        (-not $RemoteTarget -or (Test-ShaMatch $State.FrontendSha $Sha)))
 }

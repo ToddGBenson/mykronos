@@ -1,6 +1,6 @@
 ## D-185 — While latched, a deploy must be no worse than what runs, and the deploy-gate GET is read-only
 
-**2026-12-03.** **Status:** Decided (operator), implemented for MyKronos's deploy
+**2026-12-03.** **Status:** Decided (operator), implemented for MyKronos's deploy · amended 2026-12-31 for the `stack-deploy` target (below)
 **Story:** TheHub #62760 · operator decision 2026-12-03 · amends D-183, and replaces its 2026-11-15 latch amendment (#1171)
 
 **The decision (operator decision 2026-12-03), as given.**
@@ -50,6 +50,40 @@ through.
    and `promote` jobs never called this route and do not now: `oracle-gate`
    records the commit's decision with `POST /api/oracle/evaluate`, which
    latches as before (D-183 point 8), and `promote` moves tags.
+
+**Amended 2026-12-31 (operator decision 2026-12-31, TheHub #63477): a caller
+that cannot record.** As given:
+
+> read-only now, write-only risk token as the follow-up
+
+**Now.** When MyKronos production runs on the stack host, the caller holds no
+admin token (it runs unattended, and the token opens far more than this
+route), so point 6 does not hold there: `deploy.ps1` with the `stack-deploy`
+target asks the GET with the viewer token and refuses every rise. The GET
+judges as the POST does but records nothing: it sees the deploys since the
+last confirmed commit only as one net change. After one that lowered the
+score, each later one could spend the whole tolerance. The caller therefore
+spends none: an allow whose score rises at all, in the two decimals the answer
+carries, is a refusal on that target (`rise_unrecorded`). With no rise the two
+answers are the same whatever total the ledger holds, because that total only
+counts against a rise. So that target is never looser than point 5, and
+stricter by the tolerance. What it gives up: a deploy with a rise of 0.5 or
+less needs a person's `-Force`, the release notes (`POST /api/releases`, the
+same token) are not written by the deploy, and the creep ledger's last
+confirmed commit does not move. The local target is unchanged.
+
+**Until the follow-up, a person moves the last confirmed commit.** Only a
+recorded question (the POST, with the admin token) about a deploy over the
+running commit moves it. Asked about the running commit itself, which must
+have a recorded decision, it deploys nothing and leaves no pending rise
+(TheHub #63619). It must be asked while the old commit can still be measured
+against what runs. The GET measures from that commit too, so once it cannot,
+every question is refused `evaluation_failed`, this one and a deploy that
+raises nothing included, and only the reset in D-183 point 15 ends that.
+
+**The follow-up** is a credential that can record a deploy and nothing else
+(TheHub #63624). Point 5 rules it out as written, and this amendment does not
+change point 5: its new wording needs the operator's own approval.
 
 **Why.** A latch that refuses unchanged deploys turns every deploy into an
 override, and an override recorded every time records nothing. "No worse"

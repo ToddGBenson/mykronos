@@ -285,9 +285,16 @@ Describe 'a pre-move refusal is not an attempt; a post-move failure is (61644)' 
         $tree = Join-Path $TestDrive 'tree61644'
         New-Item -ItemType Directory -Path (Join-Path $tree 'deploy\mykronos') -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\deploy.ps1') -Destination (Join-Path $tree 'deploy\mykronos\deploy.ps1')
+        # [TheHub #63477] The target is read first, and here it is local: the
+        # config is a file that does not exist, never the operator's own.
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\StackDeployClient.ps1') -Destination (Join-Path $tree 'deploy\mykronos')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\OperatorEndpoint.ps1') -Destination (Join-Path $tree 'deploy')
+        $savedConfig = $env:MYKRONOS_OPERATOR_CONFIG
+        $env:MYKRONOS_OPERATOR_CONFIG = Join-Path $TestDrive 'no-such-endpoints.psd1'
         $log = Join-Path $TestDrive 'child61644.log'
         $pw = (Get-Process -Id $PID).Path
-        & $pw -NoProfile -NonInteractive -File (Join-Path $tree 'deploy\mykronos\deploy.ps1') -Tag $script:H *> $log
+        try { & $pw -NoProfile -NonInteractive -File (Join-Path $tree 'deploy\mykronos\deploy.ps1') -Tag $script:H *> $log }
+        finally { $env:MYKRONOS_OPERATOR_CONFIG = $savedConfig }
         $code = $LASTEXITCODE
         $code | Should -Not -Be 0
         Get-PreMoveRefusal -Code $code -Lines @(Get-Content -LiteralPath $log) | Should -Be 'env_missing'
@@ -1327,5 +1334,132 @@ Describe 'deploy.ps1 -Fast binds the swap to the verdict and says how it ended i
         $read | Should -BeLessThan $judge
         $script:WatchPs1R | Should -Match '-DeployResult \$deployResult'
         $script:WatchPs1R | Should -Match 'no result line'
+    }
+}
+
+Describe 'Auto Deploy on the stack-deploy target (TheHub #63477)' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\StackDeployClient.ps1')
+        $script:WatchPs1S = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Watch-AutoDeploy.ps1') -Raw
+        $script:StackBack = [pscustomobject]@{ Backend = "sha256:$('3' * 64)"; Frontend = "sha256:$('4' * 64)"; BackendHex = ('3' * 64)
+            FrontendHex = ('4' * 64); BackendSha = $script:Prev; FrontendSha = $script:Prev }
+    }
+    It 'does not ask this host''s Vault or Docker VM: nothing runs here' {
+        $in = Get-GreenInput; $in.VaultSealed = $null; $in.VmFreeMB = $null; $in.RemoteTarget = $true; $in.FrontendSha = $script:Prev
+        $d = Get-AutoDeployDecision @in
+        $d.Action | Should -Be 'Deploy'
+        $d.Checks | Should -Contain 'vault_not_here'
+        $d.Checks | Should -Contain 'vm_memory_not_here'
+        $local = Get-GreenInput; $local.VaultSealed = $null
+        (Get-AutoDeployDecision @local).Reason | Should -Be 'vault_unread'
+    }
+    It 'refuses -NoFast: only deploy.ps1 -Fast deploys to the stack host' {
+        $in = Get-GreenInput; $in.Fast = $false; $in.RemoteTarget = $true
+        $d = Get-AutoDeployDecision @in
+        $d.Action | Should -Not -Be 'Deploy'
+        @($d.Reasons | ForEach-Object { $_.Code }) | Should -Contain 'remote_needs_fast'
+    }
+    It 'never asks for a -Restore rollback: deploy.ps1 switched back itself, and the rest needs a person' {
+        $r = [pscustomobject]@{ outcome = 'switch_back_failed'; target = 'stack-deploy' }
+        $o = Get-AutoDeployOutcome -Code 1 -DeployResult $r -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true
+        $o.Result | Should -Be 'failed'
+        $o.Counted | Should -BeTrue
+        $o.Rollback | Should -BeFalse
+        $o.Why | Should -Match 'a person is needed'
+        (Get-AutoDeployOutcome -Code 1 -DeployResult $r -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true).Rollback | Should -BeTrue
+        $back = Get-AutoDeployOutcome -Code 1 -DeployResult ([pscustomobject]@{ outcome = 'switched_back'; target = 'stack-deploy' }) `
+            -HealthyOnNew $false -HealthyOnPrevious $true -PreviousKnown $true -RemoteTarget $true
+        $back.Result | Should -Be 'failed'; $back.Rollback | Should -BeFalse
+        $held = Get-AutoDeployOutcome -Code 0 -DeployResult ([pscustomobject]@{ outcome = 'held'; target = 'stack-deploy' }) `
+            -HealthyOnNew $true -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true
+        $held.Result | Should -Be 'success'
+        foreach ($k in @('stack_refused', 'stack_busy', 'stack_unreachable', 'target_invalid', 'caller_file')) {
+            $n = Get-AutoDeployOutcome -Code 1 -PreMoveRefusal $k -HealthyOnNew $false -HealthyOnPrevious $true -PreviousKnown $true -RemoteTarget $true
+            $n.Result | Should -Be 'not_attempted' -Because $k
+            $n.Counted | Should -BeFalse -Because $k
+        }
+    }
+    It 'says split_release, never already_running or ready, when the two services run different commits: <Why>' -TestCases @(
+        @{ Why = 'the backend is on the promoted one'; Back = 'H'; Front = 'Prev' }
+        @{ Why = 'the frontend is on the promoted one'; Back = 'Prev'; Front = 'H' }
+        @{ Why = 'neither is'; Back = 'Prev'; Front = 'Newer' }
+    ) {
+        param($Back, $Front)
+        $at = @{ H = $script:H; Prev = $script:Prev; Newer = $script:Newer }
+        $in = Get-GreenInput; $in.RemoteTarget = $true; $in.RunningSha = $at[$Back]; $in.FrontendSha = $at[$Front]
+        $d = Get-AutoDeployDecision @in
+        $d.Reason | Should -Be 'split_release'
+        $d.Execute | Should -BeFalse
+        $d.Detail | Should -Match $at[$Back]
+        $d.Detail | Should -Match $at[$Front]
+        @($d.Reasons | ForEach-Object { $_.Code }) | Should -Not -Contain 'already_running'
+        # Counted for the stuck alert: it is not a wait.
+        (Step-AutoDeployStreak -Previous ([pscustomobject]@{ Reason = 'split_release'; Count = 5; Alerted = $false }) -Reason $d.Reason).Alert | Should -BeTrue
+    }
+    It 'does not know what runs without the frontend''s commit, and is already there only when both are' {
+        $in = Get-GreenInput; $in.RemoteTarget = $true; $in.RunningSha = $script:H; $in.FrontendSha = $null
+        $d = Get-AutoDeployDecision @in
+        $d.Reason | Should -Be 'running_unread'
+        $d.Detail | Should -Match 'mykronos-frontend'
+        $in.FrontendSha = $script:H
+        (Get-AutoDeployDecision @in).Reason | Should -Be 'already_running'
+    }
+    It 'asks nothing about the frontend''s commit on the local target' {
+        $in = Get-GreenInput; $in.RunningSha = $script:H; $in.FrontendSha = $script:Prev
+        (Get-AutoDeployDecision @in).Reason | Should -Be 'already_running'
+        Test-StackOn ([pscustomobject]@{ Backend = 'healthy'; Frontend = 'healthy'; Sha = $script:H }) $script:H | Should -BeTrue
+    }
+    It 'is on a commit only when both services are; a state without the frontend''s is not' {
+        $s = [pscustomobject]@{ Backend = 'healthy'; Frontend = 'healthy'; Sha = $script:H; FrontendSha = $script:H }
+        Test-StackOn $s $script:H -RemoteTarget $true | Should -BeTrue
+        $s.FrontendSha = $script:Prev
+        Test-StackOn $s $script:H -RemoteTarget $true | Should -BeFalse
+        Test-StackOn $s $script:Prev -RemoteTarget $true | Should -BeFalse
+        Test-StackOn ([pscustomobject]@{ Backend = 'healthy'; Frontend = 'healthy'; Sha = $script:H }) $script:H -RemoteTarget $true | Should -BeFalse
+    }
+    It 'never calls a split a success, whatever deploy.ps1 said (<Said>, exit <Code>)' -TestCases @(
+        @{ Said = $null; Code = 1 }, @{ Said = $null; Code = 0 }, @{ Said = 'error'; Code = 1 }, @{ Said = 'held'; Code = 0 }
+        @{ Said = 'switched_back'; Code = 1 }, @{ Said = 'switch_back_failed'; Code = 1 }, @{ Said = 'superseded'; Code = 1 }
+    ) {
+        param($Said, $Code)
+        $line = $(if ($Said) { [pscustomobject]@{ outcome = $Said; target = 'stack-deploy' } } else { $null })
+        $split = Get-StackSplit -Backend $script:H -Frontend $script:Prev
+        # Healthy on both counts, as a reader of the backend alone would say.
+        $o = Get-AutoDeployOutcome -Code $Code -DeployResult $line -Split $split -HealthyOnNew $true -HealthyOnPrevious $true -PreviousKnown $true -RemoteTarget $true
+        $o.Result | Should -Be 'failed'
+        $o.Reason | Should -Be 'split_release'
+        $o.Counted | Should -BeTrue
+        $o.Rollback | Should -BeFalse
+        $o.Why | Should -Match "backend $script:H, frontend $script:Prev"
+    }
+    It 'leaves a refusal and a run that is still going as they were, split or not' {
+        $split = Get-StackSplit -Backend $script:H -Frontend $script:Prev
+        (Get-AutoDeployOutcome -Code 1 -PreMoveRefusal 'stack_busy' -Split $split -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true).Result | Should -Be 'not_attempted'
+        (Get-AutoDeployOutcome -Code 124 -Split $split -HealthyOnNew $false -HealthyOnPrevious $false -PreviousKnown $true -RemoteTarget $true).Result | Should -Be 'timeout'
+        Get-StackSplit -Backend $script:H -Frontend $script:H | Should -BeNullOrEmpty
+        Get-StackSplit -Backend $script:H -Frontend $null | Should -BeNullOrEmpty
+    }
+    It 'reads the way back and the rollback supply from the stack host''s status' {
+        $t = [pscustomobject]@{ Kind = 'stack-deploy'; Remote = $true }
+        Get-AutoDeployWayBack -Target $t -StackWayBack $script:StackBack | Should -BeTrue
+        Get-AutoDeployWayBack -Target $t -StackWayBack $null | Should -BeFalse
+        $s = Get-AutoDeployStackRollback -StackWayBack $script:StackBack -Running $script:Prev
+        $s.Available | Should -BeTrue; $s.Tag | Should -Be $script:Prev
+        (Get-AutoDeployStackRollback -StackWayBack $null -Running $script:Prev).Available | Should -BeFalse
+        (Get-AutoDeployStackRollback -StackWayBack $null -Running $null).Available | Should -BeNullOrEmpty
+    }
+    It 'the watcher reads the target first, asks the stack host on it, and the ratchet where production runs' {
+        $script:WatchPs1S | Should -Match "\. \(Join-Path \`$here 'StackDeployClient\.ps1'\)"
+        $script:WatchPs1S | Should -Match '\$stackTarget = Get-MykronosDeployTarget'
+        $script:WatchPs1S | Should -Match '\$stackWayBack = Get-StackDeployWayBack -Target \$stackTarget'
+        $script:WatchPs1S | Should -Match '-EnvPath \$callerEnv -PlatformUrl \$stackTarget\.PlatformUrl'
+        $script:WatchPs1S | Should -Match '\$callerEnv = Get-StackDeployCallerFile -Target \$stackTarget'
+        $script:WatchPs1S | Should -Match '\$ratchet = ConvertTo-UnrecordedRatchet -Answer \$ratchet'
+        $script:WatchPs1S | Should -Match '-Mode \$Mode -RemoteTarget \$remote'
+        # Two services, each with its own watch, and maybe a way back: longer than here.
+        $script:WatchPs1S | Should -Match "ContainsKey\('DeployTimeoutMin'\)\) \{ \`$DeployTimeoutMin = 150 \}"
+        $script:WatchPs1S | Should -Match '\$after = \$\(if \(\$remote\) \{ Get-StackDeployStackState -Target \$stackTarget \} else \{ Get-StackState \}\)'
+        $script:WatchPs1S | Should -Match "-RemoteTarget \(\`$remote -or \(\`$deployResult -and `"\`$\(\`$deployResult\.target\)`" -eq 'stack-deploy'\)\)"
+        $script:WatchPs1S.IndexOf('$stackTarget = Get-MykronosDeployTarget') | Should -BeLessThan $script:WatchPs1S.IndexOf('$promote = Get-PromotedSha')
     }
 }

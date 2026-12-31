@@ -33,7 +33,12 @@ def test_the_running_commit_is_read_by_the_same_function():
 
 
 def test_the_recorder_is_named_in_the_env_file_not_in_this_script():
-    assert 'Read-EnvValue $backendEnv "MYKRONOS_DEPLOY_RECORDER"' in CODE
+    """backend/.env, or the caller's own file on the stack-deploy target
+    (TheHub #63477): $callerEnv is one of those two and nothing else."""
+    assert 'Read-EnvValue $callerEnv "MYKRONOS_DEPLOY_RECORDER"' in CODE
+    assert "$callerEnv = $backendEnv" in CODE
+    assert "$callerEnv = Get-StackDeployCallerFile -Target $stackTarget" in CODE
+    assert CODE.count("$callerEnv = ") == 2
 
 
 def test_the_recorder_gets_the_range_and_the_checkout():
