@@ -6386,7 +6386,8 @@ jobs:
       - task: kaniko
         tags: [thehub]
         container_limits: {cpu: 512}
-        timeout: 30m
+        # 75m: it compiles docker and compose, 26-38m on 2 CPUs, plus 4-6m to start (TheHub #63509).
+        timeout: 75m
         image: kaniko
         input_mapping: { source: deploy-tool-source }
         config:
