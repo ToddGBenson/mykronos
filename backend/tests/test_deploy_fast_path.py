@@ -185,6 +185,7 @@ def deploy(
     stack: dict[str, Any] | None = None, platform_url: str | None = None,
     registry_setting: str | None = None,
     caller: str | None = CALLER, watch: bool = False, live_run: str | None = None,
+    by_hand: str | None = None, prelude: str = "",
 ) -> dict[str, Any]:
     """Run deploy.ps1 in a scratch tree. Returns exit, output, ledger, the
     docker calls, the Concourse reads and the ratchet URLs asked.
@@ -219,13 +220,17 @@ def deploy(
     stand-in for what a run leaves behind, so nothing real can be deployed.
     Memory is plenty, there are no quiet hours, and the Hub is a file:
     `hub` in the answer is every POST, and a GET lists the incidents opened.
+    `by_hand` [TheHub #63619] runs Deploy-ByHand.ps1 with these arguments
+    instead, and exits as it does. `prelude` is PowerShell run before the
+    script, after every stand-in.
     """
     tree = tmp_path / "tree"
     mk = tree / "deploy" / "mykronos"
     mk.mkdir(parents=True, exist_ok=True)
     (tree / "backend").mkdir(exist_ok=True)
     for name in ("deploy.ps1", "DeployLock.ps1", "DeployVerdict.ps1", "DeployWatch.ps1",
-                 "StackDeployClient.ps1", "AutoDeploy.ps1", "Watch-AutoDeploy.ps1"):
+                 "StackDeployClient.ps1", "AutoDeploy.ps1", "Watch-AutoDeploy.ps1",
+                 "Deploy-ByHand.ps1"):
         shutil.copy(HERE / name, mk / name)
     shutil.copy(HERE.parent / "OperatorEndpoint.ps1", tree / "deploy" / "OperatorEndpoint.ps1")
     operator_config = tmp_path / "endpoints.psd1"
@@ -281,6 +286,8 @@ def deploy(
     flags += f"-Registry {registry} " if registry else ""
     flags += f"-PlatformUrl {platform_url} " if platform_url else ""
     run = f"'{mk / 'deploy.ps1'}' -Tag {tag} {flags}{args}"
+    if by_hand is not None:
+        run = f"'{mk / 'Deploy-ByHand.ps1'}' {by_hand}"
     if watch:
         run = (f"'{mk / 'Watch-AutoDeploy.ps1'}' -Mode DryRun -StateDir '{tmp_path / 'watch'}' "
                f"-HubTokenFile '{tmp_path / 'none'}' -TheHubLockDir '{tmp_path / 'none'}'")
@@ -455,10 +462,12 @@ function Start-Sleep {{
     throw 'simulated: the watch itself failed'
   }}
 }}
+{prelude}
 try {{
   & {run} *>&1 |
     ForEach-Object {{ "$_" }}
   "EXIT-STAMP $global:Current"
+  if ({ps_bool[by_hand is not None]}) {{ exit $LASTEXITCODE }}
   exit 0
 }} catch {{
   "THROWN: $($_.Exception.Message)"

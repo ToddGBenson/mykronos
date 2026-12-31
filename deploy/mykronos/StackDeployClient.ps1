@@ -294,8 +294,29 @@ function ConvertTo-UnrecordedRatchet {
     $copy.verdict = 'refuse'
     $copy.reasons = @($Answer.reasons) + @([pscustomobject]@{ code = 'rise_unrecorded'
             message = "The platform would allow this within its tolerance, but ${why}, and the stack-deploy target holds no credential " +
-            'that records a rise in the creep ledger, so it spends none of the tolerance. A person ships it with -Force and a reason.' })
+            'that records a rise in the creep ledger, so it spends none of the tolerance. A person ships it with Deploy-ByHand.ps1.' })
     return $copy
+}
+
+function Get-LedgerMac {
+    # HMAC-SHA256 of a ledger line's load-bearing fields, keyed with this
+    # host's platform token (D-183 restore) or, on the stack-deploy target,
+    # the caller's own MYKRONOS_LEDGER_KEY (TheHub #63477). Lower-case hex.
+    param([string]$Key, [string]$Text)
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($Key))
+    try {
+        $bytes = $hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))
+        return ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $hmac.Dispose()
+    }
+}
+
+function Get-PairMacText {
+    # What pair_mac signs (TheHub #63619): the pair a deploy replaced. A text
+    # of its own, so it can never verify as the restore line's MAC.
+    param([Parameter(Mandatory = $true)][object]$Entry)
+    return "pair|$($Entry.tag)|$($Entry.previous)|$($Entry.switch_back_backend)|$($Entry.switch_back_frontend)|$($Entry.nonce)"
 }
 
 function ConvertTo-StackDeployHex {

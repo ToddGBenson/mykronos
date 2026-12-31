@@ -259,6 +259,19 @@
     an empty host takes the path without -Fast. Watch-AutoDeploy.ps1 passes
     it on its forward deploy.
 
+.PARAMETER AdminToken
+    A person's run on the stack-deploy target (TheHub #63619); start it with
+    Deploy-ByHand.ps1. A SecureString, so it cannot come from a command line.
+    With it the ratchet is asked the recorded question (POST), the run stops
+    for a y/n, and the release notes are written. Without it -Force is refused
+    on that target. -Force passes `score_raised` alone: never an unread
+    answer, an unscored commit, an introduced critical or high, or two
+    services on different commits.
+
+.PARAMETER PerimeterToken
+    The perimeter gate's token, for the release notes and the platform's copy
+    of an override. Only with -AdminToken; without it those two are skipped.
+
 .PARAMETER MigrateFrom
     Copy an existing lake and operational database into the volume before
     starting. Do this once, on the first cutover from host processes: without
@@ -323,7 +336,10 @@ param(
     [switch]$Fast,
     # Deploy a sha production already contains (TheHub #62904). See
     # .PARAMETER AllowDowngrade.
-    [switch]$AllowDowngrade
+    [switch]$AllowDowngrade,
+    # A person's run on the stack-deploy target (TheHub #63619).
+    [securestring]$AdminToken,
+    [securestring]$PerimeterToken
 )
 
 $ErrorActionPreference = "Stop"
@@ -430,6 +446,16 @@ if ($stackTarget.Remote) {
             "would run this host's Docker, so they are refused. A rollback is a -Fast deploy of the previous sha.")
     }
     if (-not $PSBoundParameters.ContainsKey("PlatformUrl")) { $PlatformUrl = $stackTarget.PlatformUrl }
+}
+# [TheHub #63619] BY HAND: the caller passed a person's admin token. The
+# unattended caller has none to pass, so it can neither record nor force.
+$byHand = ($null -ne $AdminToken -and $AdminToken.Length -gt 0)
+if ($byHand -and -not $stackTarget.Remote) {
+    Stop-BeforeMove -Kind "usage" -Message "-AdminToken is for the stack-deploy target only; on this host the token is read from backend/.env."
+}
+if ($Force -and $stackTarget.Remote -and -not $byHand) {
+    Stop-BeforeMove -Kind "usage" -Message ("-Force on the stack-deploy target needs a person: run Deploy-ByHand.ps1 -Action Deploy -Force, " +
+        "which asks for the admin token and a second y. An unattended run cannot force.")
 }
 if ($PlatformUrl -cne $stackTarget.PlatformUrl) {
     Stop-BeforeMove -Kind "usage" -Message ("-PlatformUrl $PlatformUrl is not the production platform of the $($stackTarget.Kind) " +
@@ -625,6 +651,13 @@ function Invoke-DeployRecorder {
     # else is invoked directly. Absent, misnamed or failing, it warns and the
     # deploy stands: the deploy happened whatever the record says.
     param([string]$Sha, [string]$PreviousSha)
+    # [TheHub #63619] What a run by hand adds to the Hub's deploy record, for a
+    # recorder that reads it. No secret is in it.
+    if ($byHand) {
+        $env:MYKRONOS_DEPLOY_DETAIL = @{ action = "deploy"; by = $env:USERNAME; previous = $PreviousSha; forced = $forced
+            reason = $(if ($forced) { $ForceReason } else { $null }); backend_digest = $fastVerdict.Backend; frontend_digest = $fastVerdict.Frontend
+            baseline_score = $answer.baseline_score; candidate_score = $answer.candidate_score } | ConvertTo-Json -Compress
+    }
     $recorder = Read-EnvValue $callerEnv "MYKRONOS_DEPLOY_RECORDER"
     if (-not $recorder) {
         Write-Host "No MYKRONOS_DEPLOY_RECORDER in ${callerEnvName}: the stories this deploy shipped stay at their gate until moved by hand." -ForegroundColor DarkGray
@@ -648,6 +681,8 @@ function Invoke-DeployRecorder {
         }
     } catch {
         Write-Host "The deploy recorder could not run: $($_.Exception.Message). The deploy is fine; its stories were not recorded." -ForegroundColor Yellow
+    } finally {
+        $env:MYKRONOS_DEPLOY_DETAIL = $null
     }
 }
 
@@ -658,7 +693,7 @@ function Invoke-ReleaseNote {
     # -Restore; the backend also refuses a rollback and a sha it is not
     # running. Never fatal: the deploy happened whatever the notes say.
     param([string]$Sha, [string]$PreviousSha, $Answer)
-    if ($stackTarget.Remote) {
+    if ($stackTarget.Remote -and -not $byHand) {
         # [TheHub #63477] POST /api/releases takes the admin token only, and
         # this target holds none. Said, not tried with a token it refuses.
         Write-Host ("Release notes: not written from here. They need the admin token, which the stack-deploy target does not hold; " +
@@ -675,9 +710,11 @@ function Invoke-ReleaseNote {
             baseline_score = $Answer.baseline_score; candidate_score = $Answer.candidate_score;
             introduced = $Answer.introduced; fixed = $Answer.fixed }
     }
+    $noteHeaders = @{ Authorization = "Bearer $riskToken" }
+    if ($byHand -and $gateToken) { $noteHeaders["X-Hub-Token"] = $gateToken }
     try {
         $made = Invoke-RestMethod -Method Post -Uri "$PlatformUrl/api/releases" `
-            -Headers @{ Authorization = "Bearer $riskToken" } -ContentType "application/json" `
+            -Headers $noteHeaders -ContentType "application/json" `
             -Body ($body | ConvertTo-Json -Depth 4 -Compress) -TimeoutSec 120
         Write-Host "Release notes: $($made.pull_requests.Count) pull requests, in the dashboard." -ForegroundColor DarkGray
     } catch {
@@ -694,6 +731,36 @@ function Complete-ConfirmedDeploy {
     param([string]$Sha, [string]$PreviousSha)
     Invoke-DeployRecorder -Sha $Sha -PreviousSha $PreviousSha
     Invoke-ReleaseNote -Sha $Sha -PreviousSha $PreviousSha -Answer $answer
+}
+
+function Confirm-ByHand {
+    # [TheHub #63619] A person's y, or nothing moves. Anything else stops here,
+    # and so does a session that cannot be asked.
+    param([string]$Question)
+    $said = $null
+    try { $said = Read-Host "$Question y/n" } catch { Write-Host "Nobody can be asked here: $($_.Exception.Message)" -ForegroundColor Red }
+    if ($said -cne "y") {
+        Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "declined"; kind = "declined"; deployed = $runningAtGate } | Out-Null
+        Stop-BeforeMove -Kind "declined" -Message "Not deployed: the answer was not y. Nothing has been pulled."
+    }
+}
+
+function Get-ForceBlocker {
+    # [TheHub #63619] Why a person's -Force may NOT pass this refusal, or
+    # $null. An allow-list: one refusal code, a rise in the score, and nothing
+    # else wrong. $Pair is Get-StackDeployWayBack's, $null when unread.
+    param([hashtable]$Verdict, [AllowNull()][object]$Pair)
+    $said = $Verdict.Answer
+    if ($Verdict.State -cne "refused") { return "the ratchet gave no verdict ($($Verdict.State)), and -Force does not pass an answer nobody read" }
+    $other = @($said.reasons | ForEach-Object { $_.code } | Where-Object { $_ -cne "score_raised" })
+    if (-not @($said.reasons).Count) { return "the refusal names no reason" }
+    if ($other.Count) { return "the refusal is not only a raised score ($($other -join ', '))" }
+    if (@($said.PSObject.Properties.Name) -cnotcontains "introduced_blocking_ids") { return "the answer does not say whether it introduces a critical or high" }
+    if (@($said.introduced_blocking_ids | Where-Object { $_ }).Count) { return "it introduces a critical or high" }
+    if (-not $Pair) { return "the stack host names no pair to go back to" }
+    if ($Pair.BackendSha -cne $Pair.FrontendSha) { return "the two services run different commits ($($Pair.BackendSha), $($Pair.FrontendSha))" }
+    if ($Pair.BackendSha -cne "$($said.deployed_sha)") { return "the ratchet judged against $($said.deployed_sha), and $($Pair.BackendSha) runs" }
+    return $null
 }
 
 # ---------------------------------------------------------------------------
@@ -745,20 +812,6 @@ function Write-RiskLedger {
     } catch {
         Write-Host "Could not write $riskLedger : $($_.Exception.Message)" -ForegroundColor Red
         return $false
-    }
-}
-
-function Get-LedgerMac {
-    # HMAC-SHA256 of a ledger line's load-bearing fields, keyed with this
-    # host's platform token (D-183 restore) or, on the stack-deploy target,
-    # the caller's own MYKRONOS_LEDGER_KEY (TheHub #63477). Lower-case hex.
-    param([string]$Key, [string]$Text)
-    $hmac = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($Key))
-    try {
-        $bytes = $hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))
-        return ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
-    } finally {
-        $hmac.Dispose()
     }
 }
 
@@ -948,7 +1001,8 @@ function Get-RatchetVerdict {
         token), and returns one of four states. On the stack-deploy target
         (TheHub #63477) no admin token is held, so it asks the GET, which
         judges the same and records nothing, and a deploy that raises the
-        score at all is refused there (ConvertTo-UnrecordedRatchet):
+        score at all is refused there (ConvertTo-UnrecordedRatchet). A run by
+        hand (-AdminToken, TheHub #63619) records there too:
           allow    - the platform answered allow: true, verdict "allow"
           refused  - it answered, and refused (score raised, an introduced
                      critical or high, a disputed baseline)
@@ -973,7 +1027,7 @@ function Get-RatchetVerdict {
     $query = "repo=$([uri]::EscapeDataString($Repo))&commit=$Sha"
     if ($Deployed) { $query += "&deployed=$Deployed" }
     try {
-        $answer = Invoke-RestMethod -Method $(if ($stackTarget.Remote) { "Get" } else { "Post" }) `
+        $answer = Invoke-RestMethod -Method $(if ($stackTarget.Remote -and -not $byHand) { "Get" } else { "Post" }) `
             -Uri "$BaseUrl/api/oracle/deploy-gate?$query" `
             -Headers @{ Authorization = "Bearer $Token" } `
             -TimeoutSec 60
@@ -987,7 +1041,7 @@ function Get-RatchetVerdict {
             Reason = "$BaseUrl answered, but not with a ratchet verdict. Is this backend new enough to serve /api/oracle/deploy-gate?"
         }
     }
-    if ($stackTarget.Remote) { $answer = ConvertTo-UnrecordedRatchet -Answer $answer }
+    if ($stackTarget.Remote -and -not $byHand) { $answer = ConvertTo-UnrecordedRatchet -Answer $answer }
     if ($answer.allow -is [bool] -and $answer.allow -and $answer.verdict -eq "allow") {
         return @{ State = "allow"; Answer = $answer }
     }
@@ -1080,7 +1134,9 @@ if ($ForceReason -and -not $Force) {
 }
 
 $riskToken = Read-EnvValue $callerEnv "MYKRONOS_ADMIN_TOKEN"
+if ($byHand) { $riskToken = [Net.NetworkCredential]::new("", $AdminToken).Password }
 $riskTokenIsAdmin = [bool]$riskToken
+$forced = $false
 if (-not $riskToken) { $riskToken = Read-EnvValue $callerEnv "MYKRONOS_VIEWER_TOKEN" }
 # What signs and verifies the ledger's `deploying` line: the platform token,
 # or on the stack-deploy target (TheHub #63477) a key made only for that.
@@ -1090,6 +1146,7 @@ $ledgerKey = $(if ($stackTarget.Remote) { Read-EnvValue $callerEnv "MYKRONOS_LED
 # 401 - so every -Force since the gate was switched on landed in the local
 # ledger only, while the decision still read as un-overridden.
 $gateToken = Read-EnvValue $callerEnv "MYKRONOS_GATE_TOKEN"
+if ($byHand -and $PerimeterToken) { $gateToken = [Net.NetworkCredential]::new("", $PerimeterToken).Password }
 
 # [TheHub #61046] What this deploy replaces, read before anything changes, so
 # the recorder can name the range of commits it shipped - and, since D-183,
@@ -1410,6 +1467,11 @@ if ($verdict.State -eq "allow") {
     if ($Force) {
         Write-Host "-Force was passed but the ratchet did not refuse $Tag; there was nothing to override." -ForegroundColor DarkGray
     }
+    if ($byHand) {
+        Write-Host "Score $($answer.baseline_score) -> $($answer.candidate_score) (rise $($answer.score_delta); $($answer.accepted_creep) of $($answer.tolerance) already spent)."
+        foreach ($why in @($answer.reasons)) { Write-Host "  [$($why.code)] $($why.message)" }
+        Confirm-ByHand "Deploy $Tag over $(Format-Short $answer.deployed_sha) now?"
+    }
 } else {
     # Everything that is not an explicit allow refuses (D-183 (c)): a refusal,
     # a commit nothing scored, and a platform that could not be asked.
@@ -1472,7 +1534,8 @@ if ($verdict.State -eq "allow") {
             "Nothing has been pulled.",
             "",
             "To deploy it anyway (the operator only - agents never pass -Force):",
-            "  .\deploy.ps1 -Tag $Tag -Force -ForceReason ""<why this ships despite the refusal>""",
+            $(if ($stackTarget.Remote) { "  .\Deploy-ByHand.ps1 -Action Deploy -Tag $Tag -Force -Reason ""<why>""   (a raised score only)" } else {
+            "  .\deploy.ps1 -Tag $Tag -Force -ForceReason ""<why this ships despite the refusal>""" }),
             "",
             "The reason is written to deploy-risk-log.jsonl and, with an admin token,",
             "recorded against the decision itself."
@@ -1488,6 +1551,21 @@ if ($verdict.State -eq "allow") {
         Stop-BeforeMove -Kind $kind -Message ($refusal -join [Environment]::NewLine)
     }
 
+    if ($byHand) {
+        $pair = Get-StackDeployWayBack -Target $stackTarget
+        $blocker = Get-ForceBlocker -Verdict $verdict -Pair $pair
+        if ($blocker) {
+            Write-RiskLedger @{ event = "refused"; tag = $Tag; state = $verdict.State; kind = "force_refused"; codes = $codes
+                reason = $blocker; force_reason = $ForceReason; deployed = $runningAtGate } | Out-Null
+            Stop-BeforeMove -Kind "force_refused" -Message (($lines + @("", "NOT FORCED: $blocker.",
+                        "-Force passes a raised score and nothing else. Nothing has been pulled.")) -join [Environment]::NewLine)
+        }
+        foreach ($line in $lines) { Write-Host $line -ForegroundColor Yellow }
+        Confirm-ByHand "Deploy $Tag although the ratchet refused it?"
+        Confirm-ByHand "FORCE it, recorded with your reason '$ForceReason'?"
+        $forced = $true
+    }
+
     Write-RiskBanner -Color Red -Heading "OVERRIDDEN - SHIPPING A SHA THE RATCHET DID NOT ALLOW ($heading)" `
         -Lines ($lines + @("", "Reason given: $ForceReason"))
 
@@ -1495,7 +1573,8 @@ if ($verdict.State -eq "allow") {
     # happen: an override whose reason exists only in a console buffer is an
     # unrecorded exception wearing the word "recorded".
     $recorded = Write-RiskLedger @{ event = "override"; tag = $Tag; state = $verdict.State; kind = $kind;
-        codes = $codes; deployed = $runningAtGate; decision_id = $decisionId; reason = $ForceReason }
+        codes = $codes; deployed = $runningAtGate; decision_id = $decisionId; reason = $ForceReason
+        candidate_score = $(if ($answer) { $answer.candidate_score } else { $null }); baseline_score = $(if ($answer) { $answer.baseline_score } else { $null }) }
     if (-not $recorded) {
         Stop-BeforeMove -Kind "override_unrecorded" -Message "The override could not be recorded, so it is not an override. Fix $riskLedger and re-run."
     }
@@ -1588,6 +1667,13 @@ if ($Fast) {
         }
         $previousSha = $switchBack.BackendSha
         $previousFrontendSha = $switchBack.FrontendSha
+        # [TheHub #63619] The person said y to a judgement against one running
+        # commit. If that is not what runs now, the y was about something else.
+        if ($byHand -and ($previousSha -cne "$($answer.deployed_sha)" -or ($forced -and $previousFrontendSha -cne $previousSha))) {
+            $why = "the ratchet judged against $($answer.deployed_sha); the backend runs $previousSha and the frontend $previousFrontendSha"
+            Write-RiskLedger @{ event = "refused"; tag = $Tag; state = "digest"; kind = "running_moved"; reason = $why; deployed = $previousSha } | Out-Null
+            Stop-BeforeMove -Kind "running_moved" -Message "Not deployed: $why. Nothing was deployed. Run this again."
+        }
     } else {
     $switchBack = Get-SwitchBackImage
     # [TheHub #63047, D2] The frontend's own stamp before the swap: the
@@ -1634,7 +1720,15 @@ if (-not $Restore) {
         $deployingEntry["verdict_build"] = $fastVerdict.Build
         $deployingEntry["switch_back_backend"] = $switchBack.Backend
         $deployingEntry["switch_back_frontend"] = $switchBack.Frontend
-        if ($stackTarget.Remote) { $deployingEntry["target"] = "stack-deploy" }
+        if ($stackTarget.Remote) {
+            $deployingEntry["target"] = "stack-deploy"
+            # [TheHub #63619] The pair this deploy replaces, signed, so
+            # Deploy-ByHand.ps1 -Action Back can put exactly it back without
+            # asking anyone. Both services on one commit, or no such line.
+            if ($ledgerKey -and $previousFrontendSha -ceq $previousSha) {
+                $deployingEntry["pair_mac"] = Get-LedgerMac -Key $ledgerKey -Text (Get-PairMacText -Entry $deployingEntry)
+            }
+        }
     } else {
         # [TheHub #62970] What this deploy pulls. Not under the MAC either.
         $deployingEntry["backend_digest"] = $published.Backend
@@ -1701,6 +1795,7 @@ if ($Fast -and $stackTarget.Remote) {
     Write-DeployResult -Outcome "held"
     Complete-ConfirmedDeploy -Sha $Tag -PreviousSha $previousSha
     Write-Host "Deployed $Tag by digest on the stack host: $($stackTarget.PlatformUrl). The briefing runs there, not from here." -ForegroundColor Green
+    if ($byHand) { Write-Host "THE WAY BACK to $previousSha, also while MyKronos is down: Deploy-ByHand.ps1 -Action Back -Reason ""<why>""" -ForegroundColor Cyan }
     if ($riskSummary) { Write-Host $riskSummary -ForegroundColor DarkGray }
     return
 }
