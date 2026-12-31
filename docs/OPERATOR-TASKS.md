@@ -544,7 +544,7 @@ failed:
 | a `promote` build succeeded, and its sha is main's head (a newer main head means wait for its promote) | `no_promoted_build`, `main_unread`, `main_ahead_of_promote` |
 | production does not already run it, and the running sha can be read (it is the rollback target) | `already_running`, `running_unread` |
 | the images of the sha production runs now are on this host and in the registry, so a failed deploy has a way back | `rollback_unavailable` |
-| the deploy ratchet allows it over the running sha (D-183) | `ratchet_refused`, `ratchet_unread` |
+| the deploy ratchet allows it over the running sha (D-183) | `ratchet_refused`; no verdict: `ratchet_timed_out`, `ratchet_in_progress`, `ratchet_unread`, `ratchet_not_asked` (see "When the deploy gate gives no verdict") |
 | `deploy.ps1 -Fast` would not refuse it before anything moves (TheHub #62774): the verdict promote stored for it is clean, and the running containers' image ids can be read for the switch-back. Asked by `deploy.ps1`'s own readers, only about a sha that would replace what runs, and not under `-NoFast` | `verdict_pending`, `verdict_unjudged`, `verdict_unread`, `no_way_back` |
 | it was never attempted: **one attempt per sha**. Only a run that moved the stack, or died after it started, counts (see the carve-out below) | `already_attempted` |
 | no MyKronos deploy holds the lock, and no TheHub deploy holds its own | `lock_held`, `thehub_deploy_running` |
@@ -565,6 +565,32 @@ A stored verdict that is not clean (`verdict_unjudged`, for example `stale`
 when the judgement is more than 24 hours old) is blocking: it clears only with
 a new judgement or a new commit. The usual cause is a lock left by a run that
 was killed; check nothing is running and remove the lock directory.
+
+### When the deploy gate gives no verdict
+
+The gate (`GET /api/oracle/deploy-gate`) has 45 seconds for an answer and
+evaluates one question at a time (TheHub #63535). Whatever goes wrong is a
+skip, never a pass, and the skip says which it was:
+
+| Skip reason | What happened | What to do |
+|---|---|---|
+| `ratchet_timed_out` | "deploy gate timed out after N s". The server stopped the evaluation, or could not answer at all within the watcher's own 60 seconds | Usually the backend is starved of CPU: see what else is running. The next tick asks again |
+| `ratchet_in_progress` | An earlier evaluation is still running on the server, past its own deadline, so no new one was started | The backend log has `Deploy gate gave no verdict` with the time it started. If every tick says this, the evaluation is stuck and only a backend restart clears it |
+| `ratchet_unread` | The gate could not be asked; the detail names the cause (no token, `ConnectionError`, `HTTP 401`) | Fix that cause |
+| `ratchet_not_asked` | There was no promoted sha to ask about, so the gate says nothing either way | Read the headline, `no_promoted_build`: Concourse, not the gate |
+
+**An hour of silence is one Hub incident** (`source_ref
+mykronos-auto-deploy:gate-unanswered`), naming the last time the gate gave a
+verdict. It is counted from the gate's own answers (`gate.json` beside
+`decisions.jsonl`), not from the headline, so it opens even while another
+rule heads the line. Any verdict, a refusal included, resets it. Every
+decision line carries `gate_outcome`, `gate_seconds` and
+`gate_last_answer_at` under `inputs`, so how long the gate takes is a matter
+of reading them:
+
+    Get-Content "$env:LOCALAPPDATA\mykronos\auto-deploy\decisions.jsonl" -Tail 12 |
+        ForEach-Object { ($_ | ConvertFrom-Json).inputs } |
+        Format-Table gate_outcome, gate_seconds, gate_last_answer_at
 
 ### Steps
 
