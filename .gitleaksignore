@@ -84,3 +84,20 @@ e1ac3c03f606b90174e29e33742ec8aa59ff88fa:backend/tests/test_adapters_phase2.py:a
 # 3280561.
 # ---------------------------------------------------------------------------
 21f30cc1eb8f6d60983bd75639c37e08ef75c8e0:backend/mykronos/github/client.py:generic-api-key:269
+
+# ---------------------------------------------------------------------------
+# 808d136 — a made-up ledger key in the deploy tests' harness.
+#
+# The stack-deploy target signs its ledger line with a key from the caller's
+# own file. The harness writes that file with a counting pattern repeated four
+# times. No system has ever used it: it is checked for shape (64 lower-case hex
+# digits) and signs a ledger in a temporary folder. `generic-api-key` fires on
+# the word `key` followed by sixteen different characters.
+#
+# Fixed forward: the fixture is now one byte repeated, which is not
+# credential-shaped. The original line remains in 808d136.
+#
+# The operator looked at this finding and accepted this one entry on
+# 2026-12-31.
+# ---------------------------------------------------------------------------
+808d136d0f0c77586388911b274c46a10881329f:backend/tests/test_deploy_fast_path.py:generic-api-key:53
