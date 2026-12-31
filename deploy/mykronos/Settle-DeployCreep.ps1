@@ -22,6 +22,10 @@
     help once the answer is `evaluation_failed`: the recorded question needs
     the same measurement. Only D-183 point 15's reset does then.
 
+    THE LATCH. A recorded question is also a measurement: with a score below
+    No-Go it sets the latch (D-183), if it is not set yet, and nothing takes
+    that back. It is shown before and after, and said before the y.
+
     THE ADMIN TOKEN comes as a SecureString from the caller (-AccessToken) or
     is typed here, hidden. It is never a plain parameter, an environment
     variable or a file, and is never printed. .NET cannot wipe a string: the
@@ -30,10 +34,12 @@
 
     EXIT CODES
       0   the confirmed commit is the running one (settled now, or already)
-      2   recorded, but this backend does not report the confirmed commit
+      2   this backend does not report the confirmed commit, so nobody can
+          read whether it is settled (after a settle: the question was recorded)
       3   nothing was recorded (refused, not answered, or answered no)
       4   the recorded question got no usable answer, or the commit did not
           move: read it again with -Check
+      5   -Check only: the confirmed commit is NOT the running one
       75  another deploy holds the lock
 
 .PARAMETER Check
@@ -83,11 +89,17 @@ function Get-Confirmed($Answer) {
     if (-not $Answer.confirmed_sha) { return 'none yet' }
     return "$($Answer.confirmed_sha)"
 }
+function Get-LatchText($Answer) {
+    if ($null -eq $Answer.latch) { return 'not reported' }
+    if ($Answer.latch.latched) { return "set since $($Answer.latch.latched_at)" }
+    return 'not set'
+}
 function Show-Answer([string]$When, $Answer) {
     Write-Host "$When"
     Write-Host "  confirmed commit  $(Get-Confirmed $Answer)"
     Write-Host "  accepted creep    $($Answer.accepted_creep) of $($Answer.tolerance)"
-    Write-Host "  score             $($Answer.candidate_score)"
+    Write-Host "  score             $($Answer.candidate_score) (No-Go from $($Answer.no_go_threshold))"
+    Write-Host "  latch             $(Get-LatchText $Answer)"
     foreach ($r in @($Answer.reasons)) { Write-Host "  [$($r.code)] $($r.message)" }
 }
 
@@ -113,6 +125,8 @@ try {
         $lock = Enter-MykronosDeployLock -Holder 'Settle-DeployCreep.ps1'
         if (-not $lock.Acquired) {
             Write-Host "Another MyKronos deploy holds $($lock.Path) ($(Format-MykronosDeployLockOwner $lock.Owner)). Nothing was asked."
+            Write-Host ("If it still runs, wait. To see that: Get-Process -Id $(if ($lock.Owner.pid) { $lock.Owner.pid } else { '<the pid in owner.json>' }) (no such process, or one " +
+                'that started after that time: that run is over). A run that was stopped can have left a deploy halfway: read what runs first, then delete that folder and run this again.')
             exit 75
         }
     }
@@ -137,28 +151,45 @@ try {
     }
     if ("$($before.deployed_sha)" -cne $running) { Write-Host "The running commit changed to $($before.deployed_sha) meanwhile. Nothing was recorded."; exit 3 }
     if ((Get-Confirmed $before) -ceq $running) { Write-Host 'The confirmed commit IS the running one: nothing to settle.'; exit 0 }
-    if ($Check) { Write-Host 'CHECK: the confirmed commit is not shown to be the running one; a settle would move it there. Nothing was recorded.'; exit 0 }
+    $reports = @($before.PSObject.Properties.Name) -contains 'confirmed_sha'
+    if ($Check -and -not $reports) { Write-Host 'CHECK: this backend does not report the confirmed commit, so this cannot say whether it is settled. Deploy a backend that reports it, then run -Check again.'; exit 2 }
+    if ($Check) { Write-Host 'CHECK: NOT SETTLED. The confirmed commit is not the running one; a settle would move it there. Nothing was recorded.'; exit 5 }
 
+    $latchBefore = Get-LatchText $before
+    if ($latchBefore -ceq 'not set' -and $null -ne $before.candidate_score -and [double]$before.candidate_score -lt [double]$before.no_go_threshold) {
+        Write-Host ("THIS CAN ALSO SET THE LATCH: the score is below No-Go ($($before.no_go_threshold)), and the platform then records for good that this " +
+            'repository has been there (D-183). Since D-185 the latch alone refuses no deploy.') -ForegroundColor Yellow
+    }
     if ((Read-Host "Record $running as the confirmed commit? Nothing is deployed. y/n") -cne 'y') { Write-Host 'Not recorded.'; exit 3 }
     # From here a stop (Ctrl+C too) can leave the question asked and unread.
     $code = 4
     $said = Invoke-GateQuestion 'Post' $running $running
-    if ($said.unanswered) { Write-Host "THE RECORDED QUESTION GOT NO ANSWER: $($said.unanswered). It may have been recorded; reading back." }
+    # Its accepted creep is filled only once the ledger was settled: an answer
+    # without it (evaluation_failed, no usable baseline) recorded nothing.
+    $recorded = (-not $said.unanswered -and $null -ne $said.accepted_creep)
+    if ($said.unanswered) {
+        Write-Host "THE RECORDED QUESTION GOT NO ANSWER: $($said.unanswered). It may have been recorded; reading back."
+    } elseif (-not $recorded) {
+        Write-Host 'NOTHING WAS RECORDED. The gate answered the recorded question with:' -ForegroundColor Red
+        foreach ($r in @($said.reasons)) { Write-Host "  [$($r.code)] $($r.message)" }
+    }
     $after = Invoke-GateQuestion 'Get' $running $running
     if ($after.unanswered) { Write-Host "It could not be read back: $($after.unanswered). Run this again with -Check."; exit 4 }
     Show-Answer 'After:' $after
     Write-Host "Accepted creep $($before.accepted_creep) -> $($after.accepted_creep) (the same number is normal). Confirmed $(Get-Confirmed $before) -> $(Get-Confirmed $after)."
+    $latchAfter = Get-LatchText $after
+    if ($latchBefore -ceq 'not set' -and $latchAfter -clike 'set since*') { Write-Host "THE LATCH IS NOW SET ($latchAfter)." -ForegroundColor Yellow }
     if ((Get-Confirmed $after) -ceq $running) {
         $code = 0
         Write-Host 'SETTLED: the confirmed commit is the running one.' -ForegroundColor Green
-    } elseif (-not $said.unanswered -and @($after.PSObject.Properties.Name) -notcontains 'confirmed_sha') {
+    } elseif ($recorded -and @($after.PSObject.Properties.Name) -notcontains 'confirmed_sha') {
         $code = 2
-        Write-Host 'RECORDED, NOT READ BACK: this backend is too old to report the confirmed commit.' -ForegroundColor Yellow
+        Write-Host 'RECORDED, NOT READ BACK: this backend is too old to report the confirmed commit. Next: deploy a backend that reports it, then run this with -Check.' -ForegroundColor Yellow
     } else {
-        Write-Host 'NOT SETTLED: the confirmed commit did not move to the running one.' -ForegroundColor Red
+        Write-Host 'NOT SETTLED: the confirmed commit is not shown to be the running one. Next: run this with -Check; if it says evaluation_failed, read the backend log for its error id (D-183 point 15).' -ForegroundColor Red
     }
     $line = @{ event = 'settle'; ok = ($code -eq 0); running = $running; confirmed_before = (Get-Confirmed $before); confirmed_after = (Get-Confirmed $after)
-        accepted_before = $before.accepted_creep; accepted_after = $after.accepted_creep; asked = $url; user = $env:USERNAME; host = $env:COMPUTERNAME
+        accepted_before = $before.accepted_creep; accepted_after = $after.accepted_creep; latch_before = $latchBefore; latch_after = $latchAfter; asked = $url; user = $env:USERNAME; host = $env:COMPUTERNAME
         at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
     try {
         Add-Content -LiteralPath (Join-Path $PSScriptRoot 'deploy-risk-log.jsonl') -Value ($line | ConvertTo-Json -Compress)

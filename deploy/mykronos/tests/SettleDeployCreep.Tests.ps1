@@ -9,7 +9,10 @@ BeforeAll {
     $script:Token = 'not-a-real-token-63619'
     function Get-Answer([string]$Confirmed, [string[]]$Codes = @('not_raised'), [hashtable]$More = @{}) {
         $a = @{ deployed_sha = $script:Run; confirmed_sha = $Confirmed; accepted_creep = 0.54; tolerance = 0.5; candidate_score = 316.48
+            no_go_threshold = 50; latch = @{ latched = $true; latched_at = '2026-11-20T00:00:00Z' }
             reasons = @($Codes | ForEach-Object { @{ code = $_; message = "because $_" } }) }
+        # The backend reads the creep only when it could measure: null means that nothing was settled.
+        if ($Codes -contains 'evaluation_failed') { $a.accepted_creep = $null; $a.candidate_score = $null }
         foreach ($k in $More.Keys) { $a[$k] = $More[$k] }
         return $a
     }
@@ -23,7 +26,10 @@ BeforeAll {
         Copy-Item (Join-Path $PSScriptRoot '..\..\OperatorEndpoint.ps1') (Join-Path $w 'deploy')
         if ($OldBackend) { foreach ($a in $Answers) { $a.Remove('confirmed_sha') } }
         ConvertTo-Json @($Answers) -Depth 6 | Set-Content "$w\answers.json"
-        if ($HeldLock) { $null = New-Item -ItemType Directory "$w\lock" }
+        if ($HeldLock) {
+            $null = New-Item -ItemType Directory "$w\lock"
+            Set-Content "$w\lock\owner.json" '{"pid":63619,"holder":"deploy.ps1","started_at":"2026-12-31T00:00:00Z","token":"t"}'
+        }
         Set-Content "$w\run.ps1" -Value @"
 `$env:MYKRONOS_DEPLOY_LOCK_DIR = '$w\lock'; `$env:MYKRONOS_OPERATOR_CONFIG = '$w\none.psd1'; `$env:MYKRONOS_DEPLOY_LOCK_TOKEN = `$null
 `$global:Left = [Collections.Queue]::new(@(Get-Content -Raw '$w\answers.json' | ConvertFrom-Json))
@@ -91,7 +97,28 @@ Describe 'SETTLE' {
     It 'says so when the backend is too old to report the confirmed commit' {
         $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old), (Get-Answer $Run), (Get-Answer $Run)) -OldBackend
         $r.Code | Should -Be 2
-        $r.Out | Should -Match 'NOT READ BACK'
+        $r.Out | Should -Match '(?s)NOT READ BACK.*deploy a backend that reports it.*-Check'
+    }
+    It 'says RECORDED only when the recorded question was evaluated (<which> backend)' -ForEach @(@{ which = 'this' }, @{ which = 'an old' }) {
+        $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old), (Get-Answer $Old @('evaluation_failed')), (Get-Answer $Old)) -OldBackend:($which -ne 'this')
+        $r.Code | Should -Be 4
+        $r.Out | Should -Match '(?s)NOTHING WAS RECORDED.*\[evaluation_failed\] because evaluation_failed.*-Check'
+        $r.Out | Should -Not -Match 'RECORDED, NOT READ BACK'
+        $r.Ledger[0].ok | Should -BeFalse
+    }
+    It 'says before the y that it can set the latch, and after it that it did' {
+        $off = @{ candidate_score = 12.5; latch = @{ latched = $false } }
+        $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old @('not_raised') $off), (Get-Answer $Run), (Get-Answer $Run @('not_raised') @{ candidate_score = 12.5 }))
+        $r.Code | Should -Be 0 -Because $r.Out
+        $r.Out | Should -Match '(?s)Before:.*latch +not set.*THIS CAN ALSO SET THE LATCH.*THE LATCH IS NOW SET'
+        $r.Ledger[0].latch_before | Should -Be 'not set'
+        $r.Ledger[0].latch_after | Should -Match '^set since'
+        # Set already, or a score that cannot set it: no warning.
+        foreach ($more in @{ candidate_score = 12.5 }, @{ latch = @{ latched = $false } }) {
+            $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old @('not_raised') $more), (Get-Answer $Run), (Get-Answer $Run @('not_raised') $more))
+            $r.Code | Should -Be 0
+            $r.Out | Should -Not -Match 'SET THE LATCH|NOW SET'
+        }
     }
     It 'has nothing to do when the running commit is confirmed' {
         $r = Invoke-Settle @((Get-Answer $Run), (Get-Answer $Run))
@@ -103,13 +130,21 @@ Describe 'SETTLE' {
         $r.Code | Should -Be 75
         $r.Asked.Count | Should -Be 0
         $r.LockLeft | Should -BeTrue
+        $r.Out | Should -Match 'Get-Process -Id 63619'
+        $r.Out | Should -Match 'delete that folder'
     }
     It 'only reads with -Check, also while a deploy runs' {
         $r = Invoke-Settle @((Get-Answer $Old), (Get-Answer $Old)) -Cli '-Check -AccessToken $t' -HeldLock
-        $r.Code | Should -Be 0 -Because $r.Out
+        $r.Code | Should -Be 5 -Because 'nothing is settled'
         $r.Out | Should -Match "confirmed commit  $Old"
         $r.Asked | Should -Not -Match '^Post'
         $r.Typed.Count | Should -Be 0
+    }
+    It 'ends with 0 on -Check only when the running commit is confirmed' {
+        (Invoke-Settle @((Get-Answer $Run), (Get-Answer $Run)) -Cli '-Check -AccessToken $t').Code | Should -Be 0
+        $r = Invoke-Settle @((Get-Answer $Run), (Get-Answer $Run)) -Cli '-Check -AccessToken $t' -OldBackend
+        $r.Code | Should -Be 2
+        $r.Out | Should -Match 'does not report the confirmed commit'
     }
     It 'contacts nothing and asks nothing on a dry run' {
         $r = Invoke-Settle @() -Cli '-DryRun'

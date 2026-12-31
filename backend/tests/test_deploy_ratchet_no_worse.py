@@ -365,3 +365,21 @@ class TestTheConfirmedCommitIsReadable:
 
         assert "no_decision" in [r["code"] for r in body["reasons"]]
         assert body["confirmed_sha"] == D
+
+    def test_a_settle_that_cannot_be_measured_records_nothing_and_says_so(
+        self, client, run_compaction, oracle_auth, admin_auth
+    ) -> None:
+        """SETTLE says "recorded" by `accepted_creep`: null when nothing was."""
+        _lows(client, run_compaction, oracle_auth)
+        gone = "f" * 40  # confirmed once, and no scan names it any more
+        with client.app.state.db.session() as session:
+            session.add(OracleRatchetCreep(
+                repo_full_name=REPO, accepted_creep=0.17, confirmed_sha=gone, pending_json="{}",
+            ))
+        before = _state(client)
+
+        body = _ask(client, "post", admin_auth, C1, C1)
+
+        assert [r["code"] for r in body["reasons"]] == ["evaluation_failed"]
+        assert body["accepted_creep"] is None and body["confirmed_sha"] == gone
+        assert _state(client) == before
