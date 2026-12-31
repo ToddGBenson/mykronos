@@ -868,6 +868,17 @@ Describe 'the attempts memo' {
         $all.Count | Should -Be 1
         $all[0].result | Should -Be 'rolled_back'
     }
+    It 'keeps what each run of a sha sent to the stack host, over a retry (TheHub #63619)' {
+        $p = Join-Path $TestDrive 'releases.json'
+        $sent = { param($id) @{ before = @{ 'mykronos-backend' = @{ digest = 'd'; last = @{ id = $id } } }; steps = @(@{ id = $id; verb = 'check' }) } }
+        Save-AutoDeployAttempt -Path $p -Sha $script:H -Result 'not_attempted' -Extra @{ release = (& $sent 'first') }
+        Save-AutoDeployAttempt -Path $p -Sha $script:H -Result 'started'
+        Save-AutoDeployAttempt -Path $p -Sha $script:H -Result 'success' -Extra @{ release = (& $sent 'second') }
+        $one = @(Read-AutoDeployAttemptList -Path $p)[0]
+        @($one.releases | ForEach-Object { $_.before.'mykronos-backend'.last.id }) | Should -Be @('first', 'second')
+        @($one.releases | ForEach-Object { $_.steps[0].id }) | Should -Be @('first', 'second')
+        @($one.PSObject.Properties.Name) | Should -Not -Contain 'release'
+    }
     It 'throws on a corrupt memo rather than forgetting every attempt' {
         $p = Join-Path $TestDrive 'bad.json'
         Set-Content -LiteralPath $p -Value '{not json'

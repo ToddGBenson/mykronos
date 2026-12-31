@@ -312,6 +312,12 @@ function Get-LedgerMac {
     }
 }
 
+function Test-PersonCanAnswer {
+    # [TheHub #63619] Whether a person can be asked here. Read-Host also reads
+    # a pipe or a file, and a y that was written beforehand is nobody's y.
+    return (-not [Console]::IsInputRedirected)
+}
+
 function Get-PairMacText {
     # What pair_mac signs (TheHub #63619): the pair a deploy replaced. A text
     # of its own, so it can never verify as the restore line's MAC.
@@ -559,7 +565,10 @@ function Get-StackDeployWayBack {
     .SYNOPSIS
       The pair each service runs now, the way back for the release's
       switch-back: Backend and Frontend (sha256:<hex>), BackendHex,
-      FrontendHex, BackendSha, FrontendSha. $null when there is none, and
+      FrontendHex, BackendSha, FrontendSha, and Before: per service its
+      digest, sha and `last` (the id, verb and digest of the host's newest
+      call there, whoever made it), which goes into the ledger so that a later
+      BACK can tell what ran immediately before. $null when there is none, and
       then -Why (a hashtable) is given Kind and Detail:
         unread    a status that could not be read
         busy      the host runs a call now, so what it reports is mid-swap
@@ -579,10 +588,17 @@ function Get-StackDeployWayBack {
         if ($Why['Kind']) { return $null }
         $way[$svc] = $s
     }
+    $before = [ordered]@{}
+    foreach ($svc in $script:StackDeployServices) {
+        $s = $way[$svc]
+        $before[$svc] = [ordered]@{ digest = $s.PinnedHex; sha = $s.RunningSha
+            last = $(if ($s.Last) { [ordered]@{ id = $s.Last.Id; verb = $s.Last.Verb; digest = $s.Last.Digest } }) }
+    }
     $b = $way['mykronos-backend']
     $f = $way['mykronos-frontend']
     return [pscustomobject]@{ Backend = "sha256:$($b.PinnedHex)"; Frontend = "sha256:$($f.PinnedHex)"
-        BackendHex = $b.PinnedHex; FrontendHex = $f.PinnedHex; BackendSha = $b.RunningSha; FrontendSha = $f.RunningSha }
+        BackendHex = $b.PinnedHex; FrontendHex = $f.PinnedHex; BackendSha = $b.RunningSha; FrontendSha = $f.RunningSha
+        Before = $before }
 }
 
 function Get-StackDeployStackState {
@@ -643,7 +659,7 @@ function Resolve-StackDeployUnknown {
     param([object]$Target, [string]$Service, [string]$WantHex, [string]$WantSha, [string]$PriorHex, [object]$Lost)
     $say = {
         param([string]$Outcome, [string]$Kind, [bool]$Known, [string]$Why)
-        New-StackDeployReply -Verb 'deploy' -Service $Service -Outcome $Outcome -Kind $Kind -ExitCode $Lost.ExitCode -Known $Known `
+        New-StackDeployReply -Verb 'deploy' -Service $Service -Outcome $Outcome -Kind $Kind -Id $(if ($mine) { $last.Id }) -ExitCode $Lost.ExitCode -Known $Known `
             -Detail "deploy $Service`: the answer was lost ($($Lost.Detail)); $Why"
     }
     $same = 0
@@ -700,7 +716,10 @@ function Invoke-StackDeployRelease {
     .SYNOPSIS
       Checks both services, deploys the backend, then the frontend, with the
       compensating switch-back. Returns Outcome, Kind, Detail, SwitchBackOk
-      and Steps (every call's verb, service, outcome, kind, step and id):
+      and Steps (every call: when it was sent, verb, service, digest, outcome,
+      kind, step, id, and the digest the host says it replaced). -OnCall is
+      given each of them twice, before it is sent (outcome `sent`) and once it
+      is answered: a run that is cut off has still written down what it sent.
         refused | busy | unreachable  before anything moved (a pre-move refusal)
         held                          both deployed and the health URL answers
         switched_back                 something failed; both services are back
@@ -717,14 +736,31 @@ function Invoke-StackDeployRelease {
         [Parameter(Mandatory = $true)][string]$BackendDigest,
         [Parameter(Mandatory = $true)][string]$FrontendDigest,
         [Parameter(Mandatory = $true)][object]$WayBack,
-        [scriptblock]$Smoke = $null
+        [scriptblock]$Smoke = $null,
+        [scriptblock]$OnCall = $null
     )
     if (-not $Smoke) { $Smoke = { Test-StackDeploySmoke -Uri $Target.Healthz } }
     $steps = New-Object System.Collections.Generic.List[object]
-    $note = {
-        param($r)
-        $steps.Add([pscustomobject]@{ verb = $r.Verb; svc = $r.Service; outcome = $r.Outcome; kind = $r.Kind; step = $r.Step; id = $r.Id; exit = $r.ExitCode })
-        Write-Host "  stack-deploy $($r.Verb) $($r.Service): $($r.Outcome)$(if ($r.Kind) { " ($($r.Kind))" })" -ForegroundColor DarkGray
+    $tell = {
+        param($Step)
+        if (-not $OnCall) { return }
+        $copy = @{}
+        foreach ($k in $Step.Keys) { $copy[$k] = $Step[$k] }
+        & $OnCall $copy | Out-Null
+    }
+    $call = {
+        param([string]$Verb, [string]$Service, [string]$Hex, [string]$CallSha, [string]$PriorHex, [switch]$WaitBusy)
+        $one = [ordered]@{ n = $steps.Count; sent_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); verb = $Verb; svc = $Service; digest = $Hex
+            outcome = 'sent'; kind = $null; step = $null; id = $null; exit = $null; prior = $null }
+        & $tell $one
+        $r = $(if ($Verb -ceq 'check') { Invoke-StackDeploy -Target $Target -Verb $Verb -Service $Service -Digest $Hex -Sha $CallSha }
+            else { Invoke-StackDeploySwap -Target $Target -Service $Service -Hex $Hex -Sha $CallSha -PriorHex $PriorHex -WaitBusy:$WaitBusy })
+        $one.outcome = $r.Outcome; $one.kind = $r.Kind; $one.step = $r.Step; $one.id = $r.Id; $one.exit = $r.ExitCode
+        if ($r.Result) { $one.prior = $r.Result.prior_digest }
+        $steps.Add([pscustomobject]$one)
+        & $tell $one
+        Write-Host "  stack-deploy $Verb $Service`: $($r.Outcome)$(if ($r.Kind) { " ($($r.Kind))" })" -ForegroundColor DarkGray
+        return $r
     }
     $done = {
         param([string]$Outcome, [string]$Kind, [string]$Detail, [AllowNull()][object]$BackOk = $null)
@@ -741,8 +777,7 @@ function Invoke-StackDeployRelease {
         $failed = @()
         foreach ($svc in @($Moved)) {
             $p = $want[$svc]
-            $r = Invoke-StackDeploySwap -Target $Target -Service $svc -Hex $p.PriorHex -Sha $p.PriorSha -PriorHex $want[$svc].Hex -WaitBusy
-            & $note $r
+            $r = & $call 'deploy' $svc $p.PriorHex $p.PriorSha $p.Hex -WaitBusy
             if ($r.Outcome -notin @('ok', 'noop')) { $failed += "$svc back to $($p.PriorSha.Substring(0, 12)): $($r.Detail)" }
         }
         if ($failed.Count) { return ($failed -join '; ') }
@@ -751,8 +786,7 @@ function Invoke-StackDeployRelease {
 
     # 1. Every refusal check, both services, before anything moves.
     foreach ($svc in $want.Keys) {
-        $r = Invoke-StackDeploy -Target $Target -Verb 'check' -Service $svc -Digest $want[$svc].Hex -Sha $Sha
-        & $note $r
+        $r = & $call 'check' $svc $want[$svc].Hex $Sha
         if ($r.Outcome -notin @('ok', 'noop')) {
             $pre = $(if ($r.Outcome -in @('refused', 'busy')) { $r.Outcome } else { 'unreachable' })
             return (& $done $pre "$svc`:$(if ($r.Kind) { $r.Kind } else { $r.Outcome })" "check $svc`: $($r.Detail). Nothing was deployed.")
@@ -767,8 +801,7 @@ function Invoke-StackDeployRelease {
 
     # 2. The backend.
     $svc = 'mykronos-backend'
-    $r = Invoke-StackDeploySwap -Target $Target -Service $svc -Hex $want[$svc].Hex -Sha $Sha -PriorHex $want[$svc].PriorHex
-    & $note $r
+    $r = & $call 'deploy' $svc $want[$svc].Hex $Sha $want[$svc].PriorHex
     $kind = "backend:$(if ($r.Kind) { $r.Kind } elseif ($r.Step) { $r.Step } else { $r.Outcome })"
     if ($r.Outcome -notin @('ok', 'noop')) {
         switch ($r.Outcome) {
@@ -789,8 +822,7 @@ function Invoke-StackDeployRelease {
     # 3. The frontend. Another call's lock is waited out here: the backend has
     #    moved, so giving up now would leave the two apart.
     $svc = 'mykronos-frontend'
-    $r = Invoke-StackDeploySwap -Target $Target -Service $svc -Hex $want[$svc].Hex -Sha $Sha -PriorHex $want[$svc].PriorHex -WaitBusy
-    & $note $r
+    $r = & $call 'deploy' $svc $want[$svc].Hex $Sha $want[$svc].PriorHex -WaitBusy
     if ($r.Outcome -in @('ok', 'noop')) {
         $health = & $Smoke
         if ($health.Ok) { return (& $done 'held' $null "both services run $($Sha.Substring(0, 12)); $($health.Detail)") }

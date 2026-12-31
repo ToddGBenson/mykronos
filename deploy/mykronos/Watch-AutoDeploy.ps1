@@ -618,7 +618,8 @@ try {
     # not_attempted gives the sha back: the next tick may try it again.
     Save-AutoDeployAttempt -Path $attemptsFile -Sha $sha -Result $result -Extra @{
         previous = $previous; previous_tag = $previousTag; exit = $code; why = $outcome.Why
-        attempted = $outcome.Counted; reason = $outcome.Reason }
+        attempted = $outcome.Counted; reason = $outcome.Reason
+        release = $(if ($deployResult.before) { @{ before = $deployResult.before; steps = @($deployResult.steps) } }) }
     $ok = ($result -in @('success', 'success_with_warning'))
     $hub = Send-HostJobRun -Ok $ok -ErrorText $(if (-not $ok) { "deploy $s12 $result exit ${code}: $($outcome.Why); rollback $rollback" } else { $null }) -Summary @{
         phase = 'end'; sha = $s12; previous = (Get-Short $previous); result = $result; exit = $code

@@ -510,10 +510,11 @@ class TestTheWatcherOnTheStackTarget:
 
 
 def a_run(moved: tuple[str, ...], code: int, said: str | None = None,
-          unread: str | None = None) -> str:
+          unread: str | None = None, sent: dict[str, Any] | None = None) -> str:
     """A deploy.ps1 for the watcher to start: the services in `moved` are on
     the new commit when it ends, with this exit code and result line. `unread`
-    is a service that reports no commit from then on."""
+    is a service that reports no commit from then on. `sent` goes into the
+    result line: what was there before, and every call."""
     digests = {"mykronos-backend": hexof(BACK), "mykronos-frontend": hexof(FRONT)}
     lines = ["param([string]$Tag, [string]$Registry, [switch]$Fast)",
              "$p = $env:STACK_DEPLOY_STUB_STATE",
@@ -524,7 +525,8 @@ def a_run(moved: tuple[str, ...], code: int, said: str | None = None,
         lines.append(f"$w.services['{unread}'].sha = $null")
     lines.append("$w | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $p -Encoding utf8")
     if said:
-        line = json.dumps({"outcome": said, "tag": SHA, "kind": None, "target": "stack-deploy"})
+        line = json.dumps({"outcome": said, "tag": SHA, "kind": None, "target": "stack-deploy",
+                           **(sent or {})})
         lines.append(f"Write-Host 'DEPLOY-RESULT {line}'")
     return "\n".join([*lines, f"exit {code}", ""])
 

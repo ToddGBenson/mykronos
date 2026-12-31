@@ -15,6 +15,8 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +37,16 @@ from tests.test_deploy_fast_path import (
     result_lines,
     world,
 )
-from tests.test_deploy_stack_target import commands, deploys, hexof, on_stack, stack
+from tests.test_deploy_stack_target import (
+    a_run,
+    commands,
+    deploys,
+    hexof,
+    last,
+    on_stack,
+    promoted_world,
+    stack,
+)
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not on PATH")
 
@@ -49,8 +60,8 @@ RAISED = {**ratchet(False, "score_raised"), "baseline_score": 40.0, "candidate_s
 def hand(tmp_path: Path, cli: str, *says: str, w: dict[str, Any] | None = None,
          prelude: str = "", ask: bool = True, **kw: Any) -> dict[str, Any]:
     """Run Deploy-ByHand.ps1. `says` answers each visible prompt in turn; a
-    hidden prompt gets TOKEN. `ask=False` leaves the real Read-Host, in a
-    session that cannot be asked."""
+    hidden prompt gets TOKEN. `ask=False` leaves the real Read-Host and the
+    real test for a person, in a session that cannot be asked."""
     typed = tmp_path / "typed.txt"
     typed.unlink(missing_ok=True)
     answers = ",".join(f"'{s}'" for s in says)
@@ -64,7 +75,7 @@ function global:Read-Host {{ param($Prompt, [switch]$AsSecureString)
 """ if ask else ""
     secure = f"$pt = ConvertTo-SecureString '{PERIMETER}' -AsPlainText -Force\n"
     r = on_stack(tmp_path, w if w is not None else world(), by_hand=cli,
-                 prelude=stand_in + secure + prelude, **kw)
+                 prelude=stand_in + secure + prelude, person=ask, **kw)
     r["typed"] = typed.read_text(encoding="utf-8").splitlines() if typed.exists() else []
     r["lock_left"] = (tmp_path / "deploy.lock").exists()
     everything = r["output"] + json.dumps(r["ledger"]) + json.dumps(r["stack"])
@@ -135,11 +146,14 @@ class TestDeploy:
 
     def test_a_lock_left_behind_refuses_before_anything(self, tmp_path: Path) -> None:
         (tmp_path / "deploy.lock").mkdir()
+        (tmp_path / "deploy.lock" / "owner.json").write_text(json.dumps(
+            {"pid": 63619, "holder": "x", "started_at": "2026-12-30T00:00:00Z", "token": "t"}))
         r = hand(tmp_path, f"-Action Deploy -Tag {SHA} -Force -Reason '{WHY}'")
 
         assert r["code"] == 75, r["output"]
         assert commands(r) == [] and r["asked"] == [] and r["typed"] == []
         assert r["lock_left"]
+        assert "Get-Process -Id 63619" in r["output"] and "-Action Check" in r["output"]
 
 
 class TestForce:
@@ -154,7 +168,14 @@ class TestForce:
         line = events(r, "override")[0]
         assert (line["reason"], line["tag"], line["baseline_score"], line["candidate_score"]) == (
             WHY, SHA, 40.0, 40.6)
-        assert result_lines(r["output"])[0]["outcome"] == "held"
+        said = result_lines(r["output"])[0]
+        assert said["outcome"] == "held"
+        # What `Past` plays is what a real run writes, for the task to keep.
+        as_played = Past()
+        as_played.run(SHA, task=True)
+        played = as_played.tried[0]["releases"][0]
+        assert [s.keys() for s in said["steps"]] == [s.keys() for s in played["steps"]]
+        assert said["before"] == played["before"]
         detail = json.loads(told.read_text(encoding="utf-8").strip().split("|", 1)[1])
         assert (detail["forced"], detail["reason"], detail["candidate_score"]) == (True, WHY, 40.6)
 
@@ -193,6 +214,43 @@ class TestForce:
         assert "kind=force_refused" in r["output"]
         assert says in r["output"]
         assert deploys(r) == [] and not events(r, "override")
+        assert "-Force -Reason" not in r["output"] and "-Action Back" in r["output"]
+
+    @pytest.mark.parametrize(("answer", "says", "force"), [
+        (RAISED, f"-Action Deploy -Tag {SHA} -Force -Reason", True),
+        (ratchet(False, "evaluation_failed"), "the reset in D-183 point 15", False),
+        (ratchet(False, "introduced_blocking"), "Ship a commit that the ratchet allows", False),
+        ({"error": "a proxy's page"}, "Run this again once the platform answers", False),
+        ({**ALLOW, "baseline_score": 40.0, "candidate_score": 40.3},
+         f"without -Force: .\\Deploy-ByHand.ps1 -Action Deploy -Tag {SHA}", False),
+    ], ids=["raised", "evaluation-failed", "introduced", "unread", "the-tasks-rise"])
+    def test_a_refusal_names_a_step_that_works(
+        self, tmp_path: Path, answer: dict[str, Any], says: str, force: bool,
+    ) -> None:
+        # The last one is the unattended caller's own refusal.
+        by_task = says.startswith("without")
+        r = (on_stack(tmp_path, world(), answers=[answer]) if by_task else
+             hand(tmp_path, f"-Action Deploy -Tag {SHA}", answers=[answer]))
+
+        assert r["code"] == 3, r["output"]
+        assert says in r["output"], r["output"]
+        assert ("-Force -Reason" in r["output"]) is force
+        assert "deploy the fix with" not in r["output"]
+        assert "-Action Back" in r["output"] and "own console" in r["output"]
+
+    def test_an_older_commit_is_sent_to_back(self, tmp_path: Path) -> None:
+        older = """
+function git {
+  $all = $args -join ' '; $global:LASTEXITCODE = 0
+  if ($all -match 'rev-parse --verify --quiet ([0-9a-f]+)') { return $Matches[1] }
+  if ($all -match 'rev-list --count') { return 3 }
+}
+"""
+        r = hand(tmp_path, f"-Action Deploy -Tag {SHA}", prelude=older)
+
+        assert r["code"] == 3, r["output"]
+        assert "kind=downgrade_refused" in r["output"]
+        assert "-Action Back" in r["output"] and "-Restore" not in r["output"]
 
     def test_its_token_is_typed_never_passed(self, tmp_path: Path) -> None:
         r = hand(tmp_path, f"{self.CLI} -AdminToken $pt", "y", "y", answers=[RAISED])
@@ -210,6 +268,34 @@ class TestTheUnattendedCallerCannotForce:
         assert "kind=usage" in r["output"] and "An unattended run cannot force" in r["output"]
         assert r["asked"] == [] and deploys(r) == []
         assert not events(r, "override")
+
+    @pytest.mark.parametrize("cli", ["-AdminToken $pt", "", "-AdminToken $pt -PerimeterToken $pt"])
+    def test_a_piped_y_does_not_force(self, tmp_path: Path, cli: str) -> None:
+        """A session that is NOT started with -NonInteractive, its input piped:
+        a token by parameter, by environment or by that input, and every y."""
+        secure = f"$pt = ConvertTo-SecureString '{TOKEN}' -AsPlainText -Force\n"
+        env = f"$env:MYKRONOS_ADMIN_TOKEN = '{TOKEN}'\n"
+        typed = "y\ny\n" if cli else f"{TOKEN}\ny\ny\n"
+        r = on_stack(tmp_path, world(), "-Force", "-ForceReason", WHY, *cli.split(),
+                     answers=[RAISED], prelude=secure + env, stdin=typed)
+
+        assert r["code"] == 3, r["output"]
+        assert deploys(r) == [] and not events(r, "override")
+        assert "kind=usage" in r["output"] and r["asked"] == []
+
+    @pytest.mark.parametrize("cli", [
+        f"-Action Deploy -Tag {SHA} -AdminToken $pt",
+        f"-Action Deploy -Tag {SHA} -Force -Reason '{WHY}'",
+        f"-Action Back -Reason '{WHY}'",
+    ])
+    def test_a_piped_y_is_nobodys_y(self, tmp_path: Path, cli: str) -> None:
+        past = ran() if "Back" in cli else Past()
+        r = hand(tmp_path, cli, ask=False, answers=[RAISED if "Force" in cli else ALLOW],
+                 stdin="y\ny\ny\n", stack=past.host, ledger_lines=past.ledger)
+
+        assert r["code"] == 3, r["output"]
+        assert "input is redirected" in r["output"]
+        assert deploys(r) == [] and not r["lock_left"]
 
     def test_a_token_as_text_is_not_one(self, tmp_path: Path) -> None:
         r = on_stack(tmp_path, world(), "-AdminToken", "some-text", "-Force", "-ForceReason", WHY,
@@ -235,28 +321,101 @@ class TestTheUnattendedCallerCannotForce:
         assert not r["lock_left"]
 
 
-def shipped(tag: str = SHA, previous: str = RUNNING, at: str = "2026-12-30T10:00:00Z",
-            sign: bool = True) -> dict[str, Any]:
-    """The ledger line of a deploy by hand of `tag` over `previous`."""
-    nonce = tag[:8] + "nonce"
-    text = f"pair|{tag}|{previous}|{PREV_BACK}|{PREV_FRONT}|{nonce}"
-    mac = hmac.new(LEDGER_KEY.encode(), text.encode(), hashlib.sha256).hexdigest()
-    return {"event": "deploying", "tag": tag, "previous": previous, "nonce": nonce, "at": at,
-            "switch_back_backend": PREV_BACK, "switch_back_frontend": PREV_FRONT,
-            "pair_mac": mac if sign else "0" * 64}
+X, A, B, C, D = RUNNING, SHA, OTHER, "c" * 40, "d" * 40
+SERVICES = ("mykronos-backend", "mykronos-frontend")
+PAIR = {X: (PREV_BACK, PREV_FRONT), A: (BACK, FRONT)} | {
+    tag: tuple(f"sha256:{hashlib.sha256((tag + svc).encode()).hexdigest()}" for svc in SERVICES)
+    for tag in (B, C, D)}
 
 
-def after(tag: str = SHA, script: dict[str, Any] | None = None, **change: Any) -> dict[str, Any]:
-    """The stack host once `tag` was deployed with BACK and FRONT."""
-    new = {"sha": tag}
-    s = stack(script, mykronos_backend={"pinned": hexof(BACK), "running": hexof(BACK), **new},
-              mykronos_frontend={"pinned": hexof(FRONT), "running": hexof(FRONT), **new})
-    for svc, fields in change.items():
-        s["services"][svc.replace("_", "-")].update(fields)
-    return s
+class Past:
+    """What was done to the stack host, in order, with the deploy tool's own
+    `last` after each call, and what this PC (`ledger`) and the Auto Deploy
+    task (`tried`) wrote down of it. X ran first."""
+
+    def __init__(self) -> None:
+        self.host = stack()
+        self.ledger: list[dict[str, Any]] = []
+        self.tried: list[dict[str, Any]] = []
+        self.clock = datetime(2026, 12, 30, 1, tzinfo=UTC)
+
+    def now(self) -> str:
+        return f"{self.clock:%Y-%m-%dT%H:%M:%SZ}"
+
+    def call(self, svc: str, verb: str, tag: str, outcome: str = "ok",
+             late: int = 0) -> dict[str, Any]:
+        """One call to the tool, whoever makes it."""
+        self.clock += timedelta(minutes=16)
+        sent = self.now()
+        self.clock += timedelta(minutes=late)
+        s = self.host["services"][svc]
+        digest, prior = hexof(PAIR[tag][SERVICES.index(svc)]), s["pinned"]
+        if (verb, outcome) == ("deploy", "ok"):
+            s.update(pinned=digest, running=digest, sha=tag)
+        ident = f"{self.clock:%Y%m%dT%H%M%SZ}-0a1b2c"
+        s["last"] = last(outcome, digest, tag, verb) | {"id": ident}
+        return {"sent_at": sent, "verb": verb, "svc": svc, "digest": digest, "outcome": outcome,
+                "kind": None, "step": None, "id": ident, "exit": 0, "prior": prior}
+
+    def console(self, tag: str) -> None:
+        """Somebody deploys at the stack host's own console."""
+        for svc in SERVICES:
+            self.call(svc, "deploy", tag)
+
+    def run(self, tag: str, back: bool = False, task: bool = False, refused: bool = False,
+            cut: int | None = None, late: int = 0, sign: bool = True,
+            between: Callable[[], Any] | None = None) -> None:
+        """A deploy or a BACK from this PC, or the task's deploy. `refused`: at
+        the first check. `cut`: this call was sent and the window closed; the
+        host finished it, `late` minutes after it was sent. `between` happens
+        just before the frontend's deploy."""
+        was = {svc: dict(self.host["services"][svc]) for svc in SERVICES}
+        before = {svc: {"digest": s["pinned"], "sha": s["sha"],
+                        "last": {k: s["last"][k] for k in ("id", "verb", "digest")}}
+                  for svc, s in was.items()}
+        previous, nonce = was[SERVICES[0]]["sha"], f"{len(self.ledger):032x}"
+        old = [f"sha256:{was[svc]['pinned']}" for svc in SERVICES]
+        text = f"pair|{tag}|{previous}|{old[0]}|{old[1]}|{nonce}"
+        mac = hmac.new(LEDGER_KEY.encode(), text.encode(), hashlib.sha256).hexdigest()
+        lines = [{"event": "back" if back else "deploying", "target": "stack-deploy", "tag": tag,
+                  "previous": previous, "nonce": nonce, "at": self.now(), "before": before,
+                  "switch_back_backend": old[0], "switch_back_frontend": old[1],
+                  "pair_mac": mac if sign else "0" * 64}]
+        steps = []
+        for n, (verb, svc) in enumerate((v, s) for v in ("check", "deploy") for s in SERVICES):
+            if n == 3 and between:
+                between()
+            step = {"n": n, **self.call(svc, verb, tag, "refused" if refused else "ok",
+                                        late if n == cut else 0)}
+            line = {"event": "stack_call", "nonce": nonce, "tag": tag}
+            lines.append({**line, **step, "outcome": "sent", "id": None, "prior": None})
+            if n == cut:
+                break
+            lines.append({**line, **step})
+            steps.append(step)
+            if refused:
+                break
+        if not task:
+            self.ledger += lines
+            return
+        kept = [e for e in self.tried if e["sha"] == tag]
+        self.tried = [e for e in self.tried if e["sha"] != tag] + [{
+            "sha": tag, "previous": previous, "attempted": not refused, "at": self.now(),
+            "result": "not_attempted" if refused else "success",
+            "releases": [r for e in kept for r in e["releases"]]
+            + [{"before": before, "steps": steps}]}]
 
 
-ON_PREVIOUS = {"pinned": hexof(PREV_BACK), "running": hexof(PREV_BACK), "sha": RUNNING}
+def ran(tag: str = SHA, **kw: Any) -> Past:
+    """`tag` over X, by hand, and nothing since."""
+    past = Past()
+    past.run(tag, **kw)
+    return past
+
+
+def drift(p: Past) -> None:
+    """The console's break-glass: a pin edited by hand, which no call records."""
+    p.host["services"][SERVICES[1]].update(pinned="7" * 64, running="7" * 64)
 
 
 class TestBack:
@@ -266,8 +425,9 @@ class TestBack:
         self, tmp_path: Path,
     ) -> None:
         told, caller = recorder(tmp_path)
-        r = hand(tmp_path, self.CLI, "y", w=world(down=True), stack=after(),
-                 ledger_lines=[shipped()], caller=caller,
+        past = ran()
+        r = hand(tmp_path, self.CLI, "y", w=world(down=True), stack=past.host,
+                 ledger_lines=past.ledger, caller=caller,
                  prelude="function Invoke-WebRequest { throw 'no route to host' }")
 
         assert r["code"] == 0, r["output"]
@@ -286,21 +446,35 @@ class TestBack:
         for name in ("a", "b"):
             (tmp_path / name).mkdir()
         first = hand(tmp_path / "a", f"-Action Deploy -Tag {SHA}", "y")
-        r = hand(tmp_path / "b", self.CLI, "y", w=world(down=True), stack=after(),
+        r = hand(tmp_path / "b", self.CLI, "y", w=world(down=True), stack=first["stack"],
                  ledger_lines=first["ledger"])
 
         assert r["code"] == 0, r["output"]
         assert "signed ledger line" in r["output"]
         assert r["stack"]["services"]["mykronos-backend"]["sha"] == RUNNING
+        # And its own lines are read by the next one: it goes back once.
+        (tmp_path / "c").mkdir()
+        r = hand(tmp_path / "c", self.CLI, "y", stack=r["stack"], ledger_lines=r["ledger"])
+        assert r["code"] == 3 and "goes back once" in r["output"], r["output"]
+
+    def test_a_deploy_whose_answer_was_lost_still_has_its_way_back(self, tmp_path: Path) -> None:
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+        first = hand(tmp_path / "a", f"-Action Deploy -Tag {SHA}", "y", stack=stack(
+            {"deploy mykronos-frontend": [{"outcome": "ok", "drop": True}]}))
+        assert first["code"] == 0, first["output"]
+        r = hand(tmp_path / "b", "-Action Check", stack=first["stack"],
+                 ledger_lines=first["ledger"])
+
+        assert f"BACK goes to {RUNNING}" in r["output"], r["output"]
 
     def test_the_tasks_newer_deploy_goes_back_by_the_publish_record(self, tmp_path: Path) -> None:
         state = tmp_path / "attempts.json"
-        state.write_text(json.dumps([{"sha": OTHER, "previous": SHA, "attempted": True,
-                                      "result": "ok", "at": "2026-12-30T12:00:00Z"}]))
-        r = hand(tmp_path, f"{self.CLI} -TaskState '{state}'", "y", stack=after(
-            OTHER, mykronos_backend={"pinned": "7" * 64, "running": "7" * 64},
-            mykronos_frontend={"pinned": "8" * 64, "running": "8" * 64}),
-            ledger_lines=[shipped()])
+        past = ran()
+        past.run(OTHER, task=True)
+        state.write_text(json.dumps(past.tried))
+        r = hand(tmp_path, f"{self.CLI} -TaskState '{state}'", "y", stack=past.host,
+                 ledger_lines=past.ledger)
 
         assert r["code"] == 0, r["output"]
         assert "CI's publish record" in r["output"]
@@ -308,44 +482,125 @@ class TestBack:
                                    f"deploy mykronos-frontend {hexof(FRONT)} {SHA}"]
 
     def test_a_back_stopped_halfway_can_be_finished(self, tmp_path: Path) -> None:
-        r = hand(tmp_path, self.CLI, "y", stack=after(mykronos_backend=ON_PREVIOUS),
-                 ledger_lines=[shipped(), {"event": "back", "tag": RUNNING, "previous": SHA,
-                                           "at": "2026-12-30T11:00:00Z"}])
+        past = ran()
+        past.run(RUNNING, back=True, cut=2)
+        r = hand(tmp_path, self.CLI, "y", stack=past.host, ledger_lines=past.ledger)
 
         assert r["code"] == 0, r["output"]
         assert {s["sha"] for s in r["stack"]["services"].values()} == {RUNNING}
 
     def test_a_failed_frontend_is_reported_and_not_called_done(self, tmp_path: Path) -> None:
-        r = hand(tmp_path, self.CLI, "y", ledger_lines=[shipped()],
-                 stack=after(script={"deploy mykronos-frontend": [{"outcome": "rolled_back"}]}))
+        past = ran()
+        past.host["script"] = {"deploy mykronos-frontend": [{"outcome": "rolled_back"}]}
+        r = hand(tmp_path, self.CLI, "y", ledger_lines=past.ledger, stack=past.host)
 
         assert r["code"] == 1, r["output"]
         assert events(r, "back_result")[0]["outcome"] == "switched_back"
 
-    @pytest.mark.parametrize(("lines", "now", "cli", "prelude", "says"), [
-        ([], {}, "", "", "no deploy on record"),
-        ([shipped(sign=False)], {}, "", "", "no signed ledger line"),
-        ([shipped(), {"event": "back", "tag": SHA, "previous": OTHER,
-                      "at": "2026-12-30T11:00:00Z"}], {}, "", "", "goes back once"),
-        ([shipped()], {"mykronos_frontend": {"sha": OTHER}}, "", "", "neither shipped"),
-        ([shipped()], {"mykronos_frontend": {"running": "7" * 64}}, "", "", "drift"),
-        ([shipped()], {}, "-TaskState .", "", "cannot be read"),
-        ([shipped()], {}, "", "function Add-Content { throw 'disk full' }", "could not be written"),
-    ], ids=["no-record", "unsigned", "a-back-goes-back-once", "a-third-commit", "drift",
-            "task-record-unreadable", "reason-not-recorded"])
+    @pytest.mark.parametrize(("sign", "running", "cli", "prelude", "says"), [
+        (False, {}, "", "", "neither a signed line of this host nor CI's publish record"),
+        (True, {"running": "7" * 64}, "", "", "drift"),
+        (True, {}, "-TaskState .", "", "cannot be read"),
+        (True, {}, "", "function Add-Content { throw 'disk full' }", "could not be written"),
+    ], ids=["unsigned", "drift", "task-record-unreadable", "reason-not-recorded"])
     def test_it_refuses_and_moves_nothing(
-        self, tmp_path: Path, lines: list[dict[str, Any]], now: dict[str, Any], cli: str,
-        prelude: str, says: str,
+        self, tmp_path: Path, sign: bool, running: dict[str, Any], cli: str, prelude: str,
+        says: str,
     ) -> None:
         # Typed prompts are not kept once Add-Content is broken; the ssh calls are.
         stub = "function global:Read-Host { return 'y' }\n" + prelude if prelude else ""
-        r = hand(tmp_path, f"{self.CLI} {cli}", "y", w=world(down=True), stack=after(**now),
-                 ledger_lines=lines, prelude=stub)
+        past = ran(sign=sign)
+        past.host["services"]["mykronos-frontend"].update(running)
+        r = hand(tmp_path, f"{self.CLI} {cli}", "y", w=world(down=True), stack=past.host,
+                 ledger_lines=past.ledger, prelude=stub)
 
         assert r["code"] == 3, r["output"]
         assert says in r["output"]
         assert deploys(r) == []
         assert not r["lock_left"]
+
+    @pytest.mark.parametrize(("past", "to"), [
+        # What the review showed going to the wrong commit (its cases 2, 3 and 9).
+        (lambda p: (p.run(A), p.console(B), p.console(A)), None),
+        (lambda p: (p.run(C), p.run(B, refused=True), p.run(D), p.console(B)), None),
+        (lambda p: (p.run(A), p.run(B, task=True), p.run(C, task=True), p.console(A)), None),
+        # Its others: these were right and stay right.
+        (lambda p: (p.run(A), p.console(B)), None),
+        (lambda p: (p.run(C), p.run(B, refused=True), p.run(D)), C),
+        (lambda p: (p.run(A), p.run(X, back=True)), "goes back once"),
+        (lambda p: (p.run(A), p.run(X, back=True, refused=True)), X),
+        (lambda p: (p.run(A), p.run(X, back=True, cut=2)), X),
+        (lambda p: (p.run(A), p.run(B, cut=2)), A),
+        (lambda p: (p.run(A), p.run(B, cut=3)), A),
+        # The first BACK on a new host: nothing on record was sent to it.
+        (lambda p: p.console(A), None),
+        (lambda p: (p.run(A), [e.pop("target", None) for e in p.ledger]), None),
+        # The tool keeps its newest call only, so a check hides what it covers.
+        (lambda p: (p.run(A), p.call(SERVICES[1], "check", D)), None),
+        (lambda p: (p.run(A), drift(p)), "changed by hand"),
+        (lambda p: p.run(A, between=lambda: p.call(SERVICES[1], "deploy", D)), "something else"),
+        (lambda p: p.run(A, cut=3, late=60), None),
+        # A deploy over two different commits replaced no pair.
+        (lambda p: (p.call(SERVICES[0], "deploy", B), p.run(A)), "two different commits"),
+    ], ids=["console-away-and-back", "held-then-console", "task-unread-then-console",
+            "console-over-it", "a-refused-one-between", "back-once", "back-moved-nothing",
+            "back-halfway", "deploy-halfway", "deploy-cut-at-its-end", "nothing-on-record",
+            "another-targets-ledger", "a-check-at-the-console", "break-glass",
+            "something-in-between", "a-late-call", "over-a-split"])
+    def test_it_offers_only_what_really_ran_before(
+        self, tmp_path: Path, past: Callable[[Past], Any], to: str | None,
+    ) -> None:
+        p = Past()
+        past(p)
+        r = hand(tmp_path, "-Action Check", w=world(down=True), stack=p.host,
+                 ledger_lines=p.ledger)
+
+        assert r["code"] == 0, r["output"]
+        if to in PAIR:
+            assert f"BACK goes to {to}" in r["output"], r["output"]
+            return
+        assert "BACK goes to" not in r["output"], r["output"]
+        assert f"BACK would refuse: {'' if to else 'the newest call'}" in r["output"]
+        assert to is None or to in r["output"], r["output"]
+        assert "-Action Deploy" in r["output"] and "own console" in r["output"], "the ways out"
+
+    def test_the_watcher_keeps_what_its_deploy_sent(self, tmp_path: Path) -> None:
+        past = Past()
+        past.run(SHA, task=True)
+        sent = past.tried[0]["releases"][0]
+        r = on_stack(tmp_path, promoted_world(), live_run=a_run(SERVICES, 0, "held", sent=sent))
+        memo = tmp_path / "watch" / "attempts.json"
+
+        assert json.loads(memo.read_text(encoding="utf-8"))[0].get("releases") == [sent], r["output"]
+        r = hand(tmp_path, f"-Action Check -TaskState '{memo}'", stack=past.host)
+        assert "BACK would refuse" in r["output"] and "publish record" in r["output"], r["output"]
+
+    def test_the_tasks_refused_tries_do_not_hide_what_ran_before(self, tmp_path: Path) -> None:
+        past = ran()
+        past.run(B, task=True, refused=True)
+        past.run(B, task=True, refused=True)
+        state = tmp_path / "attempts.json"
+        state.write_text(json.dumps(past.tried))
+        r = hand(tmp_path, f"-Action Check -TaskState '{state}'", stack=past.host,
+                 ledger_lines=past.ledger)
+
+        assert f"BACK goes to {RUNNING}" in r["output"], r["output"]
+
+    def test_a_deploy_that_lands_while_it_asks_stops_it(self, tmp_path: Path) -> None:
+        """Someone at the console, there and back again, while the y is waited for."""
+        past = ran()
+        world_file = tmp_path / "stack-world.json"
+        later = f"""
+function global:Read-Host {{
+  $w = Get-Content -Raw '{world_file}' | ConvertFrom-Json -AsHashtable
+  $w['services']['mykronos-backend']['last']['id'] = '20261230T235900Z-ffffff'
+  $w | ConvertTo-Json -Depth 8 | Set-Content '{world_file}'; return 'y' }}
+"""
+        r = hand(tmp_path, self.CLI, stack=past.host, ledger_lines=past.ledger, prelude=later)
+
+        assert r["code"] == 3, r["output"]
+        assert "while you were asked" in r["output"]
+        assert deploys(r) == [] and not events(r, "back")
 
 
 class TestItContactsNothingWhenAskedNotTo:
@@ -354,19 +609,21 @@ class TestItContactsNothingWhenAskedNotTo:
         f"-Action Deploy -Tag {SHA} -Force", "-Action Back",
     ])
     def test_a_dry_run(self, tmp_path: Path, cli: str) -> None:
-        r = hand(tmp_path, f"{cli} -DryRun", ledger_lines=[shipped()])
+        ledger = ran().ledger
+        r = hand(tmp_path, f"{cli} -DryRun", ledger_lines=ledger)
 
         assert r["code"] == 0, r["output"]
         assert commands(r) == [] and r["asked"] == [] and r["reads"] == [] and r["web"] == []
-        assert r["typed"] == [] and r["ledger"] == [shipped()]
+        assert r["typed"] == [] and r["ledger"] == ledger
         assert not r["lock_left"]
 
     def test_the_check_reads_status_only(self, tmp_path: Path) -> None:
-        r = hand(tmp_path, "-Action Check", stack=after(), ledger_lines=[shipped()])
+        past = ran()
+        r = hand(tmp_path, "-Action Check", stack=past.host, ledger_lines=past.ledger)
 
         assert r["code"] == 0, r["output"]
         assert f"BACK goes to {RUNNING}" in r["output"]
-        assert deploys(r) == [] and r["typed"] == [] and r["ledger"] == [shipped()]
+        assert deploys(r) == [] and r["typed"] == [] and r["ledger"] == past.ledger
 
 
 def test_ctrl_c_at_the_question_releases_the_lock_and_moves_nothing(tmp_path: Path) -> None:

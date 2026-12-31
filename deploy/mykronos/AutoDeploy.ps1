@@ -881,8 +881,13 @@ function Save-AutoDeployAttempt {
     # mid-deploy has spent it.
     $entry = [ordered]@{ sha = $Sha; result = $Result; attempted = ($Result -ne 'not_attempted')
         reason = $null; at = $now.ToString('yyyy-MM-ddTHH:mm:ssZ') }
-    foreach ($k in $Extra.Keys) { $entry[$k] = $Extra[$k] }
+    foreach ($k in $Extra.Keys) { if ($k -ne 'release') { $entry[$k] = $Extra[$k] } }
     if ($Result -ne 'not_attempted') { $entry['attempted'] = $true }
+    # [TheHub #63619] What each run of this sha sent to the stack host, for
+    # Deploy-ByHand.ps1 -Action Back. Kept over a retry: the host keeps only
+    # its newest call, and a refused check is one too.
+    $releases = @(@($prior.releases) + @($Extra['release']) | Where-Object { $_ } | Select-Object -Last 20)
+    if ($releases.Count) { $entry['releases'] = $releases }
     # The retry tally survives the 'started' that precedes every run, and
     # grows on each not_attempted (Get-AutoDeployRetryCap reads it).
     if ($Result -eq 'not_attempted') {
@@ -896,7 +901,7 @@ function Save-AutoDeployAttempt {
     $dir = Split-Path -Parent $Path
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     # -InputObject, not the pipeline: a one-element array must stay an array.
-    Set-Content -LiteralPath $Path -Encoding ascii -Value (ConvertTo-Json -InputObject @($all) -Depth 5)
+    Set-Content -LiteralPath $Path -Encoding ascii -Value (ConvertTo-Json -InputObject @($all) -Depth 9)
 }
 
 function Write-AutoDeployJsonl {

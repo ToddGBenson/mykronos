@@ -503,6 +503,17 @@ Describe 'the release: check both, deploy backend then frontend, switch back on 
         $w.services['mykronos-frontend'].pinned | Should -Be $script:NewF
         @($r.Steps).Count | Should -Be 4
     }
+    It 'tells -OnCall of every call before it is sent and once it is answered (TheHub #63619)' {
+        $t = New-World -Script @{ 'deploy mykronos-frontend' = @(@{ outcome = 'ok'; drop = $true }) }
+        $told = New-Object System.Collections.Generic.List[object]
+        $back = Get-WayBack $t
+        $r = Invoke-StackDeployRelease -Target $t -Sha $script:Sha -BackendDigest $script:NewB -FrontendDigest $script:NewF -WayBack $back -Smoke $script:Ok -OnCall { param($c) $told.Add($c) }
+        @($told | ForEach-Object { "$($_.n) $($_.outcome) $([bool]$_.id)" }) | Should -Be @('0 sent False', '0 ok True', '1 sent False', '1 ok True', '2 sent False', '2 ok True', '3 sent False', '3 ok True')
+        # What it replaced is the host's word; a lost answer, read back from status, has only its id.
+        @($r.Steps | ForEach-Object { "$($_.prior)" }) | Should -Be @($back.BackendHex, $back.FrontendHex, $back.BackendHex, '')
+        @($r.Steps)[3].id | Should -Be (Get-World).services['mykronos-frontend'].last.id
+        "$($back.Before.'mykronos-backend'.last.id)|$($back.Before.'mykronos-frontend'.last)" | Should -Be 'x|'
+    }
     It 'moves nothing when a check refuses (<Svc>)' -TestCases @(@{ Svc = 'mykronos-backend' }, @{ Svc = 'mykronos-frontend' }) {
         param($Svc)
         $t = New-World -Script @{ "check $Svc" = @(@{ outcome = 'refused'; kind = 'not_in_registry' }) }
