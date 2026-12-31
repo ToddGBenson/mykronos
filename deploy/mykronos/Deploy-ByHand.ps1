@@ -200,7 +200,7 @@ try {
             & (Join-Path $PSScriptRoot 'deploy.ps1') @a 6>&1 | ForEach-Object {
                 $said.Add("$_")
                 $c = $(if ($_ -is [Management.Automation.InformationRecord]) { $_.MessageData.ForegroundColor })
-                if ($null -ne $c) { Write-Host "$_" -ForegroundColor $c } else { Write-Host "$_" }
+                if ($null -ne $c -and [int]$c -ge 0) { Write-Host "$_" -ForegroundColor $c } else { Write-Host "$_" }
             }
             $code = 0
         } catch {
