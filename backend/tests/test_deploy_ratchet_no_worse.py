@@ -333,3 +333,35 @@ class TestThePostWrites:
 
         assert response.status_code == 403, response.text
         assert _state(client) == before
+
+
+class TestTheConfirmedCommitIsReadable:
+    """[TheHub #63619] A person settles the ledger on the running commit, and
+    has to see that it moved: the commit rises are measured from is in the
+    answer, and it is there when the question is refused too."""
+
+    def test_a_get_shows_it_and_a_settle_moves_it(
+        self, client, run_compaction, oracle_auth, viewer_auth, admin_auth
+    ) -> None:
+        _lows(client, run_compaction, oracle_auth)
+        assert _ask(client, "get", viewer_auth, D, D)["confirmed_sha"] is None
+        _ask(client, "post", admin_auth, C1, D)
+
+        # C1 now runs. A GET about it leaves the ledger where it was ...
+        assert _ask(client, "get", viewer_auth, C1, C1)["confirmed_sha"] == D
+        # ... and SETTLE (commit = deployed = running) moves it.
+        settled = _ask(client, "post", admin_auth, C1, C1)
+
+        assert settled["confirmed_sha"] == C1
+        assert _ask(client, "get", viewer_auth, C1, C1)["confirmed_sha"] == C1
+
+    def test_a_refusal_shows_it_too(
+        self, client, run_compaction, oracle_auth, viewer_auth, admin_auth
+    ) -> None:
+        _lows(client, run_compaction, oracle_auth)
+        _ask(client, "post", admin_auth, C1, D)
+
+        body = _ask(client, "get", viewer_auth, "0" * 40, C1)
+
+        assert "no_decision" in [r["code"] for r in body["reasons"]]
+        assert body["confirmed_sha"] == D

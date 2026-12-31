@@ -1,0 +1,173 @@
+<#
+.SYNOPSIS
+    Settle the deploy ratchet's creep ledger on the commit that runs now
+    (TheHub #63619, D-183 and D-185). Deploys nothing.
+
+.DESCRIPTION
+    The platform adds up the score rises that deploys shipped and measures
+    them from the last CONFIRMED commit. Only a recorded question (POST, the
+    admin token) moves that commit forward. On the stack-deploy target the
+    unattended caller asks the read-only GET, so nothing moves it: the range
+    it has to measure grows with every deploy, and once the old commit can no
+    longer be measured every deploy is refused `evaluation_failed`.
+
+    This asks the recorded question about the running commit itself
+    (commit = deployed = running) and reads the confirmed commit back.
+
+    WHAT "ACCEPTED CREEP" SHOWS. The GET already counts what a settle would
+    store, so the number is normally the SAME before and after. The proof is
+    `confirmed_sha`, which moves to the running commit.
+
+    WHAT IT CANNOT DO. It does not lower the accepted creep, and it cannot
+    help once the answer is `evaluation_failed`: the recorded question needs
+    the same measurement. Only D-183 point 15's reset does then.
+
+    THE ADMIN TOKEN comes as a SecureString from the caller (-Credential) or
+    is typed here, hidden. It is never a plain parameter, an environment
+    variable or a file, and is never printed. .NET cannot wipe a string: the
+    copy a web call needs lives in this process until it ends, so the caller
+    runs this in a process that ends.
+
+    EXIT CODES
+      0   the confirmed commit is the running one (settled now, or already)
+      2   recorded, but this backend does not report the confirmed commit
+      3   nothing was recorded (refused, not answered, or answered no)
+      4   the recorded question got no usable answer, or the commit did not
+          move: read it again with -Check
+      75  another deploy holds the lock
+
+.PARAMETER Check
+    Reads and shows; records nothing and takes no lock. Any credential that
+    may read the gate will do (a viewer or an agent token).
+
+.PARAMETER DryRun
+    Contacts nothing and asks for no credential: says what would be asked.
+
+.NOTES
+    ASCII only. Windows PowerShell 5.1 and pwsh 7.
+#>
+[CmdletBinding()]
+param(
+    [switch]$Check,
+    [switch]$DryRun,
+    [securestring]$Credential
+)
+$ErrorActionPreference = 'Stop'
+$DebugPreference = 'SilentlyContinue'   # pwsh -Debug prints a web call's headers
+. (Join-Path $PSScriptRoot 'StackDeployClient.ps1')
+. (Join-Path $PSScriptRoot 'DeployLock.ps1')
+
+$repo = 'ToddGBenson/mykronos'
+$url = (Get-MykronosDeployTarget).PlatformUrl
+$nobody = '0' * 40   # a commit nothing scored: its answer still names the running one
+
+function Invoke-GateQuestion([string]$Method, [string]$Commit, [string]$Deployed) {
+    # The answer, or an object whose `unanswered` says why there is none. The
+    # route stops itself after 45 seconds and answers a 503.
+    $q = "repo=$([uri]::EscapeDataString($repo))&commit=$Commit"
+    if ($Deployed) { $q += "&deployed=$Deployed" }
+    try {
+        $a = Invoke-RestMethod -Method $Method -Uri "$url/api/oracle/deploy-gate?$q" -TimeoutSec 90 `
+            -Headers @{ Authorization = "Bearer $([Net.NetworkCredential]::new('', $Credential).Password)" }
+    } catch {
+        return [pscustomobject]@{ unanswered = $_.Exception.Message }
+    }
+    $names = @($a.PSObject.Properties.Name)
+    if ($names -notcontains 'reasons' -or $names -notcontains 'deployed_sha') {
+        return [pscustomobject]@{ unanswered = 'it answered, but not with a ratchet verdict' }
+    }
+    return $a
+}
+function Get-Confirmed($Answer) {
+    if (@($Answer.PSObject.Properties.Name) -notcontains 'confirmed_sha') { return 'not reported by this backend' }
+    if (-not $Answer.confirmed_sha) { return 'none yet' }
+    return "$($Answer.confirmed_sha)"
+}
+function Show-Answer([string]$When, $Answer) {
+    Write-Host "$When"
+    Write-Host "  confirmed commit  $(Get-Confirmed $Answer)"
+    Write-Host "  accepted creep    $($Answer.accepted_creep) of $($Answer.tolerance)"
+    Write-Host "  score             $($Answer.candidate_score)"
+    foreach ($r in @($Answer.reasons)) { Write-Host "  [$($r.code)] $($r.message)" }
+}
+
+if ($DryRun) {
+    Write-Host "DRY RUN: nothing was contacted and no credential was asked for. A run would, at $url for ${repo}:"
+    Write-Host '  1. GET the deploy gate, to learn the running commit, the confirmed commit and the accepted creep'
+    Write-Host '  2. show them and ask y/n'
+    Write-Host '  3. POST the same question with commit = deployed = the running commit, with the admin token'
+    Write-Host '  4. GET it again and compare the confirmed commit. Nothing is deployed.'
+    exit 0
+}
+if (-not $Credential) {
+    $Credential = Read-Host -AsSecureString -Prompt $(if ($Check) { 'A MyKronos token that may read (hidden)' } else { 'MyKronos admin token (hidden)' })
+}
+if (-not $Credential -or $Credential.Length -eq 0) { Write-Host 'No token was given. Nothing was asked.'; exit 3 }
+
+$lock = $null
+$code = 3
+try {
+    if (-not $Check) {
+        # The one lock: a commit that changes while it is being confirmed
+        # would be confirmed wrongly.
+        $lock = Enter-MykronosDeployLock -Holder 'Settle-DeployCreep.ps1'
+        if (-not $lock.Acquired) {
+            Write-Host "Another MyKronos deploy holds $($lock.Path) ($(Format-MykronosDeployLockOwner $lock.Owner)). Nothing was asked."
+            exit 75
+        }
+    }
+    $first = Invoke-GateQuestion 'Get' $nobody
+    if ($first.unanswered) { Write-Host "COULD NOT ASK $url - $($first.unanswered). Nothing was recorded."; exit 3 }
+    $running = "$($first.deployed_sha)"
+    if ($running -cnotmatch '^[0-9a-f]{40}$') { Write-Host "The backend names no full running commit ('$running'). Nothing was recorded."; exit 3 }
+    Write-Host "Running commit: $running"
+
+    $before = Invoke-GateQuestion 'Get' $running $running
+    if ($before.unanswered) { Write-Host "COULD NOT ASK about $running - $($before.unanswered). Nothing was recorded."; exit 3 }
+    Show-Answer 'Before:' $before
+    $codes = @($before.reasons | ForEach-Object { $_.code })
+    if ($codes -contains 'no_decision') {
+        Write-Host "THE RUNNING COMMIT HAS NO RECORDED DECISION: the gate never scored $running, so what runs was not judged. Nothing was recorded."
+        exit 3
+    }
+    if ($codes -contains 'evaluation_failed') {
+        Write-Host ("THE GATE COULD NOT EVALUATE. The confirmed commit may no longer be measurable, and a settle needs the same " +
+            'measurement, so it cannot help. Read the backend log for this error id first; the way out is the reset in D-183 point 15. Nothing was recorded.')
+        exit 3
+    }
+    if ("$($before.deployed_sha)" -cne $running) { Write-Host "The running commit changed to $($before.deployed_sha) meanwhile. Nothing was recorded."; exit 3 }
+    if ((Get-Confirmed $before) -ceq $running) { Write-Host 'The confirmed commit IS the running one: nothing to settle.'; exit 0 }
+    if ($Check) { Write-Host 'CHECK: the confirmed commit is not shown to be the running one; a settle would move it there. Nothing was recorded.'; exit 0 }
+
+    if ((Read-Host "Record $running as the confirmed commit? Nothing is deployed. y/n") -cne 'y') { Write-Host 'Not recorded.'; exit 3 }
+    # From here a stop (Ctrl+C too) can leave the question asked and unread.
+    $code = 4
+    $said = Invoke-GateQuestion 'Post' $running $running
+    if ($said.unanswered) { Write-Host "THE RECORDED QUESTION GOT NO ANSWER: $($said.unanswered). It may have been recorded; reading back." }
+    $after = Invoke-GateQuestion 'Get' $running $running
+    if ($after.unanswered) { Write-Host "It could not be read back: $($after.unanswered). Run this again with -Check."; exit 4 }
+    Show-Answer 'After:' $after
+    Write-Host "Accepted creep $($before.accepted_creep) -> $($after.accepted_creep) (the same number is normal). Confirmed $(Get-Confirmed $before) -> $(Get-Confirmed $after)."
+    if ((Get-Confirmed $after) -ceq $running) {
+        $code = 0
+        Write-Host 'SETTLED: the confirmed commit is the running one.' -ForegroundColor Green
+    } elseif (-not $said.unanswered -and @($after.PSObject.Properties.Name) -notcontains 'confirmed_sha') {
+        $code = 2
+        Write-Host 'RECORDED, NOT READ BACK: this backend is too old to report the confirmed commit.' -ForegroundColor Yellow
+    } else {
+        Write-Host 'NOT SETTLED: the confirmed commit did not move to the running one.' -ForegroundColor Red
+    }
+    $line = @{ event = 'settle'; ok = ($code -eq 0); running = $running; confirmed_before = (Get-Confirmed $before); confirmed_after = (Get-Confirmed $after)
+        accepted_before = $before.accepted_creep; accepted_after = $after.accepted_creep; asked = $url; user = $env:USERNAME; host = $env:COMPUTERNAME
+        at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    try {
+        Add-Content -LiteralPath (Join-Path $PSScriptRoot 'deploy-risk-log.jsonl') -Value ($line | ConvertTo-Json -Compress)
+    } catch {
+        Write-Host "The local ledger line could not be written: $($_.Exception.Message). The platform holds the record." -ForegroundColor Yellow
+    }
+    exit $code
+} finally {
+    if ($lock) { Exit-MykronosDeployLock $lock }
+    if ($Credential) { $Credential.Dispose() }
+    $Credential = $null
+}

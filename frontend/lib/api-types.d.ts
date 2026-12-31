@@ -7670,6 +7670,11 @@ export interface components {
              */
             accepted_creep?: number | null;
             /**
+             * Confirmed Sha
+             * @description The commit the creep ledger holds as last confirmed, which rises are measured from. A GET never moves it; a recorded question moves it to the running commit. Null when the ledger holds none.
+             */
+            confirmed_sha?: string | null;
+            /**
              * Fix Credit Pending
              * @description Open findings this commit's latest scan no longer reports that absence reconciliation has not closed yet: not credited until a second scan.
              * @default 0
