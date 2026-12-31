@@ -6,6 +6,11 @@ passive baseline pointed at the public hostname, with three things around it:
 proof that the request went through Cloudflare, an unauthenticated perimeter
 check, and a refusal to report a crawl Cloudflare challenged as a clean scan.
 
+Since TheHub #63637 an address that must be refused may be refused by the app's
+gate or by the tunnel, so the lane is right before and after the tunnel is
+narrowed. What it never takes for a refusal is a 200, a 404 from an app, or no
+answer at all.
+
 The task script is EXECUTED as it stands in the pipeline, with curl, ZAP, pip,
 python3 and git stubbed to record what they were asked to do, rather than
 grepped for words. The one textual change is `/zap/wrk`, ZAP's hardcoded report
@@ -124,8 +129,18 @@ def test_it_reports_to_thehub_under_its_own_target() -> None:
 
 def test_the_perimeter_checks_stay_under_thehubs_brute_force_threshold() -> None:
     """TheHub's IPS files `brute_force` at five 401s in five minutes."""
-    hub_401s = re.findall(r'^\s*expect "\$TARGET_URL[^"]*"\s+401', _script(), re.M)
+    rows = re.findall(r'^\s*expect "\$TARGET_URL[^"]*"\s+(?:"([^"]*)"|(\S+))', _script(), re.M)
+    hub_401s = [want for quoted, bare in rows if "401" in (want := quoted or bare).split()]
     assert 0 < len(hub_401s) < 5
+
+
+def test_no_refused_address_may_answer_200() -> None:
+    """The one address that may is the health line, which has no gate."""
+    rows = re.findall(r'^\s*expect "([^"]*)"\s+(?:"([^"]*)"|(\S+))', _script(), re.M)
+    assert len(rows) == 10
+    may_serve = [url for url, quoted, bare in rows if "200" in (quoted or bare).split()]
+    assert may_serve == ["$SIBLING_URL/healthz"]
+    assert not any("unreachable" in quoted + bare for _, quoted, bare in rows)
 
 
 def test_the_scanner_token_comes_from_vault_with_an_apply_fallback() -> None:
@@ -326,17 +341,23 @@ def test_the_hook_loads_nothing_without_a_token(tmp_path, monkeypatch) -> None:
 
 _STUBS = r"""
 curl() {
-  local url="" hdr="" wfmt="" prev="" a code h
+  local url="" hdr="" wfmt="" out="" prev="" a code h body="an app wrote this" cf=1 rc=0
   for a in "$@"; do
-    case "$prev" in -D) hdr="$a" ;; -w) wfmt="$a" ;; esac
+    case "$prev" in -D) hdr="$a" ;; -w) wfmt="$a" ;; -o) out="$a" ;; esac
     case "$a" in http://*|https://*) url="$a" ;; esac
     prev="$a"
   done
   printf '%s %s\n' "$url" "$*" >> "$WORK/curl.calls"
   code=$(awk -v u="$url" '$1 == u { print $2 }' "$WORK/table" | tail -n 1)
-  [ -n "$code" ] || code=200
+  case "$code" in
+    "") code=200 ;;
+    closed) code=404; body="" ;;          # the tunnel's own refusal, as measured
+    lan404) code=404; body=""; cf="" ;;   # an empty 404 that never saw Cloudflare
+    dead) code=000; body=""; cf=""; rc=28 ;;
+  esac
+  [ -z "$out" ] || [ "$out" = /dev/null ] || printf '%s' "$body" > "$out"
   h="HTTP/1.1 $code X\r\n"
-  [ -n "${NO_CF:-}" ] || h="${h}server: cloudflare\r\ncf-ray: 8f00-LAX\r\n"
+  [ -n "${NO_CF:-}" ] || [ -z "$cf" ] || h="${h}server: cloudflare\r\ncf-ray: 8f00-LAX\r\n"
   if [ -n "${CHALLENGE:-}" ] || [ -f "$WORK/challenged" ]; then
     h="${h}cf-mitigated: challenge\r\n"
   fi
@@ -344,7 +365,7 @@ curl() {
   if [ "$hdr" = "-" ]; then printf "$h"; elif [ -n "$hdr" ]; then printf "$h" > "$hdr"; fi
   [ -z "$wfmt" ] || printf '%s' "$code"
   case " $* " in *" --tls-max "*) return "${TLS_OLD_RC:-35}" ;; esac
-  return 0
+  return "$rc"
 }
 zap-baseline.py() {
   printf '%s\n' "$@" > "$WORK/zap.args"
@@ -378,8 +399,34 @@ git() {
 """
 
 
+#: What TheHub's own list of ungated addresses looks like. The real webhook
+#: address is in TheHub's private repository and never in this one.
+HOOK = "/api/example-hook/webhook"
+GATE_FILE = f'''EXEMPT_EXACT = {{
+    # authenticate it the way /api/other-thing/webhook does
+    "/api/example-hook/callback",
+    "{HOOK}",
+}}
+'''
+
+#: Every address that must be refused, and one per host that must answer.
+REFUSED = [
+    f"{HUB}/api/auth/me",
+    f"{HUB}/api/dev/stories",
+    f"{HUB}/docs",
+    f"{HUB}/openapi.json",
+    f"{SIBLING}/",
+    f"{SIBLING}/api/health",
+    f"{SIBLING}/docs",
+]
+MUST_ANSWER = [f"{HUB}{HOOK}", f"{SIBLING}/api/ingest/health"]
+
+
 def _run(
-    tmp_path: Path, codes: dict[str, int] | None = None, **env: str
+    tmp_path: Path,
+    codes: dict[str, int | str] | None = None,
+    gate_file: str | None = GATE_FILE,
+    **env: str,
 ) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
     assert bash, "bash is required to execute the dast-edge script"
@@ -391,10 +438,12 @@ def _run(
         f"{HUB}/api/dev/stories": 401,
         f"{HUB}/docs": 401,
         f"{HUB}/openapi.json": 401,
-        f"{SIBLING}/": 404,
+        f"{HUB}{HOOK}": 405,
+        f"{SIBLING}/": "closed",
         f"{SIBLING}/api/health": 401,
         f"{SIBLING}/docs": 401,
         f"{SIBLING}/healthz": 200,
+        f"{SIBLING}/api/ingest/health": 401,
         **(codes or {}),
     }
     (tmp_path / "table").write_text(
@@ -416,7 +465,10 @@ def _run(
         "SCANNED_BRANCH": "develop",
         **env,
     }
-    (tmp_path / "source").mkdir()
+    middleware = tmp_path / "source" / "backend" / "middleware"
+    middleware.mkdir(parents=True)
+    if gate_file is not None:
+        (middleware / "api_gate.py").write_text(gate_file, encoding="utf-8")
     # On stdin, not as `-c`'s argument: the script is longer than a Windows
     # command line, which truncates it silently and runs the remainder.
     # `-e` as the pipeline's `bash -ec` sets it.
@@ -508,6 +560,111 @@ def test_an_open_perimeter_fails_before_any_scan(tmp_path: Path, url: str, code:
     assert f"{url} answered {code}" in r.stdout
     assert not _scanned(tmp_path)
     assert _uploaded(tmp_path) is None
+
+
+# -- the tunnel, before and after it is narrowed (TheHub #63637) ----------------
+
+#: Closed at the tunnel, step by step. Step 1 leaves hub's pages and API;
+#: step 2 leaves hub's webhook and nothing else.
+STEP_1 = [f"{HUB}/docs", f"{HUB}/openapi.json", *REFUSED[4:], f"{SIBLING}/healthz"]
+STEP_2 = [*REFUSED, f"{SIBLING}/healthz", f"{HUB}/"]
+
+
+def _closed(urls: list[str]) -> dict[str, int | str]:
+    return dict.fromkeys(urls, "closed")
+
+
+def test_a_tunnel_narrowed_to_the_pages_is_scanned_as_before(tmp_path: Path) -> None:
+    r = _run(tmp_path, _closed(STEP_1))
+
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"ok   closed  {HUB}/docs" in r.stdout
+    assert f"ok   401  {HUB}/api/dev/stories" in r.stdout
+    assert _scanned(tmp_path)
+    assert _uploaded(tmp_path) is not None
+
+
+def test_a_tunnel_narrowed_to_the_webhook_passes_and_crawls_nothing(tmp_path: Path) -> None:
+    """No page is left to crawl. A scan of the tunnel's 404 must not close findings."""
+    r = _run(tmp_path, _closed(STEP_2))
+
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "NO CRAWL" in r.stdout
+    assert not _scanned(tmp_path)
+    assert _uploaded(tmp_path) is None
+
+
+def test_with_the_start_page_closed_an_open_gate_still_fails(tmp_path: Path) -> None:
+    r = _run(tmp_path, {**_closed(STEP_2), f"{HUB}/docs": 200})
+
+    assert r.returncode != 0
+    assert f"{HUB}/docs answered 200" in r.stdout
+    assert "NO CRAWL" not in r.stdout
+
+
+def test_no_refused_address_passes_on_an_answer_that_is_no_refusal(tmp_path: Path) -> None:
+    """A page, an app's own 404, and an empty 404 that never saw Cloudflare."""
+    answers: list[int | str] = [200, 404, "lan404"]
+    for number, answer in enumerate(answers):
+        work = tmp_path / str(number)
+        work.mkdir()
+        r = _run(work, dict.fromkeys(REFUSED, answer))
+
+        assert r.returncode != 0, answer
+        code = 200 if answer == 200 else 404
+        for url in REFUSED:
+            assert f"::error::{url} answered {code}, expected" in r.stdout, (url, answer)
+        assert f"{len(REFUSED)} perimeter check(s) failed" in r.stdout
+        assert not _scanned(work)
+
+
+def test_no_answer_is_never_a_refusal(tmp_path: Path) -> None:
+    every = [*REFUSED, f"{SIBLING}/healthz", *MUST_ANSWER]
+    r = _run(tmp_path, dict.fromkeys(every, "dead"))
+
+    assert r.returncode != 0
+    assert r.stdout.count("answered unreachable, expected") == len(every)
+    assert f"{len(every)} perimeter check(s) failed" in r.stdout
+
+
+def test_an_address_that_must_answer_may_not_be_closed(tmp_path: Path) -> None:
+    r = _run(tmp_path, _closed(STEP_2 + MUST_ANSWER))
+
+    assert r.returncode != 0
+    assert f"{HUB}/<webhook> is closed at the tunnel" in r.stdout
+    assert f"{SIBLING}/api/ingest/health is closed at the tunnel" in r.stdout
+    assert "2 perimeter check(s) failed" in r.stdout
+
+
+def test_a_closed_start_page_before_an_open_api_fails(tmp_path: Path) -> None:
+    """Otherwise a slip that closes the pages alone ends the crawl on a green job."""
+    r = _run(tmp_path, _closed([*STEP_1, f"{HUB}/"]))
+
+    assert r.returncode != 0
+    assert "but the API behind it answered 401" in r.stdout
+    assert "1 perimeter check(s) failed" in r.stdout
+
+
+def test_the_webhooks_address_is_read_from_thehub_and_not_printed(tmp_path: Path) -> None:
+    r = _run(tmp_path)
+
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert any(c.startswith(f"{HUB}{HOOK} ") for c in _calls(tmp_path))
+    assert "ok   405" in r.stdout
+    assert HOOK not in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize(
+    "gate_file",
+    [None, "EXEMPT_EXACT = {}\n", GATE_FILE + '"/api/second/webhook"\n'],
+    ids=["no-file", "no-webhook", "two-webhooks"],
+)
+def test_a_webhook_that_cannot_be_named_fails(tmp_path: Path, gate_file: str | None) -> None:
+    r = _run(tmp_path, gate_file=gate_file)
+
+    assert r.returncode != 0
+    assert "TheHub's webhook was not checked" in r.stdout
+    assert "1 perimeter check(s) failed" in r.stdout
 
 
 def test_old_tls_is_a_warning_not_a_failure(tmp_path: Path) -> None:

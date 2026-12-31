@@ -9644,8 +9644,8 @@ jobs:
   # **The same profile as `dast-prod`, and no more.** zap-baseline.py, spider
   # capped at 5 minutes, passive rules only, on the same `daily` clock and in
   # the same `dast` serial group. Production is not hammered through
-  # Cloudflare: this adds one bounded crawl a day, and the checks below are a
-  # dozen single requests.
+  # Cloudflare: this adds one bounded crawl a day, and the checks below are
+  # about fifteen single requests.
   #
   # **Its findings are `--tool zap-edge`, and that is the whole of the
   # separation (D-154).** Each LAN lane uploads under its own environment
@@ -9673,7 +9673,7 @@ jobs:
   # Through the tunnel, TheHub's IPS sees the WAN address in
   # CF-Connecting-IP, which is not in its trusted prefixes. Five 401s in five
   # minutes logs a `brute_force` event (critical). The perimeter checks below
-  # stay at four 401s on hub, but the crawl adds more. TheHub's IPS auto-bans
+  # stay at four 401s on hub at most, but the crawl adds more. TheHub's IPS auto-bans
   # only on a known attack-tool user agent, and ZAP's default user agent is
   # not one, so the scan does not lock the address out. That was read from
   # `services/security_monitor.py`, not measured.
@@ -9713,10 +9713,24 @@ jobs:
   # the only control. Cloudflare Access is on no rule. So the checks prove the
   # gate refuses an anonymous caller, rather than scanning behind it.
   #
+  # **An address may also be closed at the tunnel, and that is the better
+  # answer (TheHub #63637).** The tunnel answers an address it does not pass on
+  # with a 404 of its own, so no app sees the request. The checks take that
+  # beside the gate's 401, for the addresses that must be refused. So this lane
+  # is right whether the tunnel passes on much or little, and narrowing it, or
+  # undoing that, needs no change here. A few addresses must keep answering,
+  # and for those a closed tunnel fails the job.
+  #
+  # **With hub's start page closed there is nothing to crawl, so nothing is
+  # crawled or uploaded.** ZAP would scan the tunnel's empty 404. Uploaded, that
+  # is a scan of TheHub which saw nothing, and it would close by absence what it
+  # did not see. The job is then green on the perimeter checks alone, says so in
+  # its log, and leaves open `zap-edge` findings as they are.
+  #
   # **Only hub's findings are uploaded.** ((mykronos-public-url)) is MyKronos's
   # own asset. Its ingestion token must never resolve in this pipeline's scope
   # (Import-EnvSecretsToVault.ps1). So it is checked here (the tunnel's 404
-  # outside the allowlist, PerimeterGate's 401 inside it) and not scanned
+  # outside the allowlist, a 401 inside it) and not scanned
   # into TheHub's findings. A ZAP scan of it belongs in the mykronos pipeline.
   #
   # `commit_sha` means what it means for `dast-prod`: the tip of
@@ -9773,6 +9787,7 @@ jobs:
                 TARGET_URL="${TARGET_URL%/}"
                 SIBLING_URL="${SIBLING_URL%/}"
                 HDRS=$(mktemp)
+                BODY=$(mktemp)
                 if [ -z "${HUB_SCANNER_TOKEN:-}" ]; then
                   echo "::warning::hub-scanner-token is empty, so this scan is UNSIGNED. TheHub will record its"
                   echo "::warning::401s as real traffic and file a critical brute_force alert (#60724)."
@@ -9803,14 +9818,24 @@ jobs:
                 }
                 status_of() {
                   : > "$HDRS"
+                  : > "$BODY"
                   local sig
                   sig=$(sign_for "$1") || sig=""
                   curl -4 --silent --show-error --max-time 30 \
                     --retry 3 --retry-delay 5 \
                     ${sig:+-H "X-Hub-Scanner: $sig"} \
-                    -o /dev/null -D "$HDRS" -w '%{http_code}' "$1"
+                    -o "$BODY" -D "$HDRS" -w '%{http_code}' "$1"
                 }
                 header() { grep -i "^$1:" "$HDRS" | tail -n 1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
+
+                # TheHub #63637. Was the last answer, whose code is $1, the
+                # tunnel's own refusal? That is a 404 with no body, through
+                # Cloudflare (measured 2026-12-31). TheHub and MyKronos both
+                # put a body in a 404 of theirs, so a 404 WITH a body reached
+                # an app and is not this.
+                closed_at_tunnel() {
+                  [ "$1" = 404 ] && [ ! -s "$BODY" ] && [ -n "$(header cf-ray)" ]
+                }
 
                 # A Cloudflare challenge answers 403 or 503 and carries
                 # `cf-mitigated: challenge`. A crawl that meets one returns the
@@ -9840,39 +9865,83 @@ jobs:
                   echo "::error::This request did not traverse the edge, so a scan would not be an edge scan."
                   exit 1
                 fi
+                start=open
+                if closed_at_tunnel "$code"; then start=closed; fi
                 echo "Edge verified: $TARGET_URL/ -> $code via Cloudflare (cf-ray $(header cf-ray))."
 
-                # 2. The perimeter, with no token. Each row is what an anonymous
-                #    internet caller must get, measured 2026-10-11 (#60652).
-                #    A gated path answering 200 here is the finding this lane
-                #    exists to catch, and it fails the job rather than waiting
-                #    for a dashboard.
+                # 2. The perimeter, with no token. Each row lists the answers an
+                #    anonymous internet caller may get; `closed` is the tunnel's
+                #    own refusal (closed_at_tunnel).
                 #
-                #    Four 401s on hub, deliberately: TheHub's IPS files
-                #    `brute_force` at five in five minutes.
+                #    - Refused: 401 from the app's gate, or closed. A gated
+                #      path answering 200 here is the finding this lane exists
+                #      to catch, and it fails the job rather than waiting for a
+                #      dashboard.
+                #    - Must answer: one address per host that has to reach the
+                #      app. Closed there is a caller shut out by accident.
+                #
+                #    `unreachable` is in no list: no answer is not a refusal.
+                #
+                #    Four rows on hub take a 401, deliberately: TheHub's IPS
+                #    files `brute_force` at five in five minutes.
                 wrong=0
                 expect() {
-                  local url="$1" want="$2" why="$3" got
+                  local url="$1" want="$2" why="$3" shown="${4:-$1}"
                   got=$(status_of "$url") || got="unreachable"
-                  refuse_if_challenged "$url"
-                  if [ "$got" = "$want" ]; then
-                    echo "  ok   $got  $url  ($why)"
+                  refuse_if_challenged "$shown"
+                  if closed_at_tunnel "$got"; then got=closed; fi
+                  case " $want " in
+                    *" $got "*)
+                      echo "  ok   $got  $shown  ($why)"
+                      return 0 ;;
+                  esac
+                  if [ "$got" = closed ]; then
+                    echo "::error::$shown is closed at the tunnel, expected $want: $why"
                   else
-                    echo "::error::$url answered $got, expected $want: $why"
-                    wrong=$((wrong + 1))
+                    echo "::error::$shown answered $got, expected ${want// / or }: $why"
                   fi
+                  wrong=$((wrong + 1))
                 }
-                echo "Perimeter, unauthenticated:"
-                expect "$TARGET_URL/api/auth/me"     401 "ApiGateMiddleware refuses the API"
-                expect "$TARGET_URL/api/dev/stories" 401 "ApiGateMiddleware refuses the API"
-                expect "$TARGET_URL/docs"            401 "Swagger is gated"
-                expect "$TARGET_URL/openapi.json"    401 "the schema is gated"
-                expect "$SIBLING_URL/"               404 "the tunnel's path allowlist refuses everything outside it"
-                expect "$SIBLING_URL/api/health"     401 "PerimeterGate refuses inside the allowlist"
-                expect "$SIBLING_URL/docs"           401 "PerimeterGate refuses inside the allowlist"
-                expect "$SIBLING_URL/healthz"        200 "the one open path inside the allowlist"
+                echo "Perimeter, unauthenticated. 401: the app's gate refused it. closed: the tunnel refused it, no app saw it."
+                echo "Must be refused:"
+                expect "$TARGET_URL/api/auth/me"     "401 closed" "no API without a token"
+                expect "$TARGET_URL/api/dev/stories" "401 closed" "no API without a token"
+                api="$got"
+                expect "$TARGET_URL/docs"            "401 closed" "Swagger is not public"
+                expect "$TARGET_URL/openapi.json"    "401 closed" "the schema is not public"
+                expect "$SIBLING_URL/"               "closed"     "outside the tunnel's path allowlist"
+                expect "$SIBLING_URL/api/health"     "401 closed" "no API without a token"
+                expect "$SIBLING_URL/docs"           "401 closed" "Swagger is not public"
+                echo "Open or closed, both are right:"
+                expect "$SIBLING_URL/healthz"        "200 closed" "the health line, which has no gate"
+
+                # The start page closed while the API behind it still answers:
+                # nobody narrows a tunnel to that, and the crawl below would be
+                # skipped without anything having been closed.
+                if [ "$start" = closed ] && [ "$api" != closed ]; then
+                  echo "::error::$TARGET_URL/ is closed at the tunnel, but the API behind it answered $api."
+                  wrong=$((wrong + 1))
+                fi
+
+                # TheHub's webhook: a GET, which it answers with 405 because it
+                # takes POST only. That is TheHub answering, costs no failed
+                # sign-in and stores nothing, which a POST could. The address is
+                # read from TheHub's own list, because this repository and this
+                # job's log are public: do not write it here or print it.
+                echo "Must answer:"
+                gate_file=source/backend/middleware/api_gate.py
+                webhook=$(grep -ohE '"/api/[a-z0-9_-]+/webhook"' "$gate_file" | tr -d '"' | sort -u) || webhook=""
+                case "$webhook" in
+                  "" | *[!a-z0-9/_-]*)
+                    echo "::error::$gate_file does not name exactly one /api/<name>/webhook, so TheHub's webhook was not checked."
+                    wrong=$((wrong + 1)) ;;
+                  *)
+                    expect "$TARGET_URL$webhook" 405 "TheHub's webhook takes POST only, and must stay open" \
+                      "$TARGET_URL/<webhook>" ;;
+                esac
+                expect "$SIBLING_URL/api/ingest/health" 401 "GitHub's uploads come in here, and must reach MyKronos"
                 if [ "$wrong" -gt 0 ]; then
-                  echo "::error::$wrong perimeter check(s) failed. Not scanning past an open gate."
+                  echo "::error::$wrong perimeter check(s) failed, each named above. Not scanning."
                   exit 1
                 fi
 
@@ -9896,6 +9965,18 @@ jobs:
                 done
                 if [ -z "$(curl -4 -sS --max-time 30 -o /dev/null -D - "$TARGET_URL/" | grep -i '^strict-transport-security:')" ]; then
                   echo "::warning::$TARGET_URL/ sends no Strict-Transport-Security header at the edge."
+                fi
+
+                # TheHub #63637. See the note above this job.
+                if [ "$start" = closed ]; then
+                  echo "=================================================="
+                  echo "NO CRAWL. The tunnel closes $TARGET_URL/,"
+                  echo "so there is no page to scan from the internet."
+                  echo "This green tick is the perimeter checks above and"
+                  echo "nothing else. Nothing was uploaded: open zap-edge"
+                  echo "findings in MyKronos stay as they are."
+                  echo "=================================================="
+                  exit 0
                 fi
 
                 # 4. The scan: `dast-prod`'s profile, plus a hook that signs.
