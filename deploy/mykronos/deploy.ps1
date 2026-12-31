@@ -131,8 +131,9 @@
     (MykronosStackDeployCallerFile; missing or wrong is `caller_file`): the
     viewer token, and the key that signs the `deploying` ledger line. It
     holds no admin token, so the ratchet is asked with the read-only GET and
-    a deploy that raises the score at all is refused (`rise_unrecorded`,
-    proposed in D-185), and the release notes are not written from here.
+    a deploy that raises the score at all is refused (`rise_unrecorded`;
+    D-185, operator decision 2026-12-31), and the release notes are not
+    written from here.
 
     SCOPE. D-125 retired the GHCR `:latest`. A SECOND promote exists in the
     Concourse `mykronos.yml` pipeline and still retags `:latest` on the LAN

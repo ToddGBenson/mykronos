@@ -270,11 +270,13 @@ function ConvertTo-UnrecordedRatchet {
       read it. The platform lets deploys raise the score by a small total and
       adds up what each one spent (D-183, D-185), but only when it is asked
       with the admin token's POST. Asked with the viewer token's GET it
-      judges the same and writes nothing, so rises read here would never add
-      up. An allow is therefore kept only when the score does not rise at
-      all: for that case the two answers are the same whatever the ledger
-      says. Any rise, or a score that is not there, is a refusal
-      (`rise_unrecorded`). Every refusal passes through unchanged.
+      judges the same and writes nothing, so after a deploy that lowered the
+      score each later one could spend that total again. An allow is
+      therefore kept only when the score does not rise at all (D-185,
+      operator decision 2026-12-31): for that case the two answers are the
+      same whatever the ledger says. Any rise, or a score that is not there,
+      is a refusal (`rise_unrecorded`). Every refusal passes through
+      unchanged.
     #>
     param([AllowNull()][object]$Answer)
     if ($null -eq $Answer -or $Answer.allow -isnot [bool] -or -not $Answer.allow) { return $Answer }
