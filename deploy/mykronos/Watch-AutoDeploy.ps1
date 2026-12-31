@@ -30,6 +30,10 @@
          `stuck` line in the JSONL and, in Live, one failed host-job run and
          one Hub incident. A lock left by a killed run, a sealed Vault or an
          unreadable Docker is then not a silent skip forever.
+      5. Keeps a clock on the deploy gate itself (gate.json, TheHub #63535).
+         An hour of questions with no verdict, whatever the headline was
+         meanwhile, is one `gate_unanswered` line in the JSONL and, in Live,
+         one Hub incident naming the last answer.
 
     -Mode DryRun (THE DEFAULT) stops after the decision: nothing is run,
     nothing is written to the Hub, the attempts memo is not touched.
@@ -152,6 +156,7 @@ if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Pat
 $jsonl = Join-Path $StateDir 'decisions.jsonl'
 $attemptsFile = Join-Path $StateDir 'attempts.json'
 $streakFile = Join-Path $StateDir 'streak.json'
+$gateFile = Join-Path $StateDir 'gate.json'
 $deployScript = Join-Path $here 'deploy.ps1'
 $repoRoot = (Resolve-Path (Join-Path $here '..\..')).Path
 $pwshPath = (Get-Process -Id $PID).Path
@@ -278,6 +283,39 @@ function Invoke-StreakTick([string]$Reason, [string]$Detail, [string]$Sha) {
     Write-Host "STUCK $Reason for $($streak.Count) ticks" -ForegroundColor Red
 }
 
+function Invoke-GateClock([string]$Outcome, $Ratchet, [DateTime]$NowUtc) {
+    # Reads gate.json, counts this tick's question (Step-GateHealth) and says
+    # so once when the gate has given no verdict for an hour: JSONL always,
+    # the Hub in Live. A Hub that was not told, because it could not be or
+    # because this is a DryRun, is told on the next Live tick: both modes keep
+    # one gate.json. Returns the clock, for the decision line.
+    $prev = $null
+    try {
+        if (Test-Path -LiteralPath $gateFile) { $prev = Get-Content -LiteralPath $gateFile -Raw | ConvertFrom-Json }
+    } catch { $prev = $null }
+    $gate = Step-GateHealth -Previous $prev -Outcome $Outcome -NowUtc $NowUtc
+    if ($gate.Alert) {
+        $answer = $(if ($gate.LastAnswerAt) { $gate.LastAnswerAt } else { 'none since this clock was first kept' })
+        $detail = ("GET /api/oracle/deploy-gate has given no verdict to $($gate.Asks) questions in a row since $($gate.UnansweredSince). " +
+            "Last answer: $answer. This time: $Outcome ($($Ratchet.Detail)).")
+        $incident = 'not sent (DryRun)'
+        if ($Mode -eq 'Live') {
+            $incident = Open-DeployIncident -Ref 'mykronos-auto-deploy:gate-unanswered' `
+                -Title 'MyKronos deploy gate has not answered for over an hour' -Detail (
+                "$detail The gate fails closed, so nothing deploys until it answers. Read the backend's log for " +
+                "'Deploy gate gave no verdict' and the gate_* inputs in decisions.jsonl in $StateDir.")
+        }
+        if ($Mode -ne 'Live' -or "$incident" -like 'not opened*') { $gate.Alerted = $false }
+        Write-AutoDeployJsonl -Path $jsonl -Entry @{ event = 'gate_unanswered'; mode = $Mode; reason = $Outcome
+            detail = $detail; incident = $incident }
+        Write-Host "GATE UNANSWERED since $($gate.UnansweredSince)" -ForegroundColor Red
+    }
+    try {
+        Set-Content -LiteralPath $gateFile -Encoding ascii -Value ($gate | Select-Object -ExcludeProperty Alert | ConvertTo-Json -Compress)
+    } catch { Write-Host "WARN gate.json not written: $($_.Exception.Message)" -ForegroundColor Yellow }
+    return $gate
+}
+
 # [TheHub #63474] -Registry for one run, else the operator's setting
 # (Get-RegistryEndpoint, through AutoDeploy.ps1). [review N7] Read here, once
 # the state directory, decisions.jsonl and the streak exist: an unfit setting
@@ -302,8 +340,12 @@ $mainHead = Get-MainHead -RepoRoot $repoRoot
 $running = Get-RunningSha
 $rollbackSupply = Get-RollbackImage -Sha $running -Registry $Registry
 # D-183: the ratchet's answer about the promoted sha over the running one.
+$gateWatch = [Diagnostics.Stopwatch]::StartNew()
 $ratchet = Get-RatchetAnswer -Sha $promote.Sha -Deployed $running `
     -EnvPath (Join-Path $repoRoot 'backend\.env')
+$gateSeconds = [Math]::Round($gateWatch.Elapsed.TotalSeconds, 1)
+$gateOutcome = Get-RatchetOutcome -Ratchet $ratchet -PromotedSha $promote.Sha
+$gateClock = Invoke-GateClock -Outcome $gateOutcome -Ratchet $ratchet -NowUtc $tickStart
 # [TheHub #62774] What deploy.ps1 -Fast would refuse before anything moves:
 # no clean stored verdict, or no way back. Asked by its own readers, read-only,
 # on every tick whose promoted sha differs from what runs. That is not rare: a
@@ -343,6 +385,7 @@ $decision = Get-AutoDeployDecision -PromotedSha $promote.Sha -MainHead $mainHead
 
 $inputs = [ordered]@{
     promoted_sha = $promote.Sha; promote_build = $promote.Build; main_head = $mainHead; running_sha = $running
+    gate_outcome = $gateOutcome; gate_seconds = $gateSeconds; gate_last_answer_at = $gateClock.LastAnswerAt
     ratchet_allow = $(if ($ratchet) { $ratchet.allow } else { $null })
     ratchet_codes = $(if ($ratchet) { @($ratchet.reasons | ForEach-Object { $_.code }) } else { @() })
     fast = (-not $NoFast)
