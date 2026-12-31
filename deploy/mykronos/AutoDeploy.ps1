@@ -105,8 +105,12 @@
       - whatever left it (a failed switch-back, a person at the host's
         console) may still be why the next one fails, and a retry every ten
         minutes is what the one attempt per sha is there to stop.
-    A person deploys the service that is behind at the other's pair, at the
-    host; the next tick then goes on by itself.
+    A person ends it at the host: the service that is behind is deployed at
+    the commit the other one runs, and at ITS OWN digest for that commit.
+    Each service has its own image, so the tool refuses the other service's
+    digest (not_in_registry); one that is off its pin it refuses whatever the
+    digest (drift). Where that digest is to be read: docs/OPERATOR-TASKS.md
+    and the incident. The next tick then goes on by itself.
 
     PRE-MOVE REFUSAL VS ATTEMPT (TheHub #61644). deploy.ps1 has two kinds
     of failure and the one-attempt-per-sha memo must not confuse them:

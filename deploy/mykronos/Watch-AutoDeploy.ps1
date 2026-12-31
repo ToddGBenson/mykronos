@@ -255,8 +255,12 @@ function Open-SplitIncident([string]$Backend, [string]$Frontend, [string]$Detail
     return (Open-DeployIncident -Ref "mykronos-auto-deploy:split:$(Get-Short $Backend):$(Get-Short $Frontend)" `
             -Title "MyKronos runs two commits: backend $(Get-Short $Backend), frontend $(Get-Short $Frontend)" -Detail (
             "$Detail Nothing deploys until both services run one commit. Backend: $Backend. Frontend: $Frontend. " +
-            "At the stack host, read 'status' for both, then deploy the one that is behind at the other's pair, or the newer " +
-            "one back at the older's; a service that runs something other than its pin (drift) has to be settled first."))
+            "At the stack host, read 'status' for both. A service that runs something other than its pin (drift) has to be settled first. " +
+            "Then deploy the one that is behind at the commit the other one runs, and at ITS OWN digest for that commit: each service " +
+            "has its own image, and the tool refuses the other service's digest. Its 'status' has that digest as last.digest when " +
+            "last.sha is that commit and last.outcome is not refused or error. Otherwise (no call for that commit reached it, or a " +
+            "later one took its place) read the digest in Concourse, in the 'pushed' line its publish job printed for that commit. " +
+            "Putting the newer one back works the same way, at the older commit and its own digest for it."))
 }
 
 function Invoke-DeployScript {

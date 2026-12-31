@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ from tests.test_deploy_fast_path import (
     LEDGER_KEY,
     PREV_BACK,
     PREV_FRONT,
+    ROOT,
     RUNNING,
     SHA,
     VIEWER,
@@ -507,15 +509,19 @@ class TestTheWatcherOnTheStackTarget:
         assert decision["inputs"]["ratchet_codes"][-1] == "rise_unrecorded"
 
 
-def a_run(moved: tuple[str, ...], code: int, said: str | None = None) -> str:
+def a_run(moved: tuple[str, ...], code: int, said: str | None = None,
+          unread: str | None = None) -> str:
     """A deploy.ps1 for the watcher to start: the services in `moved` are on
-    the new commit when it ends, with this exit code and result line."""
+    the new commit when it ends, with this exit code and result line. `unread`
+    is a service that reports no commit from then on."""
     digests = {"mykronos-backend": hexof(BACK), "mykronos-frontend": hexof(FRONT)}
     lines = ["param([string]$Tag, [string]$Registry, [switch]$Fast)",
              "$p = $env:STACK_DEPLOY_STUB_STATE",
              "$w = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json -AsHashtable"]
     lines += [f"foreach ($k in 'pinned', 'running') {{ $w.services['{s}'][$k] = '{digests[s]}' }}; "
               f"$w.services['{s}'].sha = $Tag" for s in moved]
+    if unread:
+        lines.append(f"$w.services['{unread}'].sha = $null")
     lines.append("$w | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $p -Encoding utf8")
     if said:
         line = json.dumps({"outcome": said, "tag": SHA, "kind": None, "target": "stack-deploy"})
@@ -573,6 +579,37 @@ class TestTheWatcherWhenTheTwoServicesAreApart:
         # The one attempt is spent: the next tick has nothing to repeat.
         memo = json.loads((tmp_path / "watch" / "attempts.json").read_text(encoding="utf-8"))
         assert [(m["sha"], m["result"], m["attempted"]) for m in memo] == [(SHA, "failed", True)]
+
+    @pytest.mark.parametrize(("moved", "never"), [
+        (("mykronos-backend",), "healthy on the new sha"),
+        ((), "still healthy on the previous sha"),
+    ], ids=["the-backend-moved", "nothing-moved"])
+    def test_a_run_that_leaves_the_frontends_commit_unread_proves_nothing(
+        self, tmp_path: Path, moved: tuple[str, ...], never: str,
+    ) -> None:
+        """Both are healthy and the backend's commit is known. That says
+        nothing about which commit the frontend serves."""
+        run = a_run(moved, 1, unread="mykronos-frontend")
+        r = on_stack(tmp_path, promoted_world(), live_run=run)
+
+        done = self.event(r, "deploy")
+        assert done["backend"] == "healthy" and done["frontend"] == "healthy"
+        assert done["frontend_running_after"] is None
+        assert done["result"] == "failed", r["output"]
+        assert f"are {never}" not in done["why"] and f"is {never}" not in done["why"]
+        assert "a person is needed" in done["why"]
+        assert [h["body"]["ok"] for h in r["hub"] if "/host-jobs/" in h["path"]] == [False]
+        assert len(self.incidents(r)) == 1
+
+    def test_switched_back_is_not_believed_over_a_split(self, tmp_path: Path) -> None:
+        run = a_run(("mykronos-backend",), 1, "switched_back")
+        r = on_stack(tmp_path, promoted_world(), live_run=run)
+
+        done = self.event(r, "deploy")
+        assert (done["result"], done["reason"]) == ("failed", "split_release"), r["output"]
+        # The record must not say that the way back is done: it is not.
+        assert "done by deploy.ps1" not in done["rollback"]
+        assert "a person" in done["rollback"]
 
     @pytest.mark.parametrize("locked", [False, True], ids=["lock-cleared", "its-lock-still-held"])
     def test_a_run_cut_off_between_the_two_is_found_by_the_next_tick(
@@ -638,3 +675,67 @@ class TestTheWatcherWhenTheTwoServicesAreApart:
         decision = self.event(r, "decision")
         assert decision["reason"] == "running_unread", r["output"]
         assert "mykronos-frontend" in decision["detail"]
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+class TestHowAPersonEndsASplit:
+    """Nothing deploys over a split, so these words are the only way out of
+    one. The tool pulls the digest it is given from the service's OWN image
+    repository (deploy-tool/stack_deploy.py, `ref_for`), so the other
+    service's digest is refused as `not_in_registry`: what a person needs is
+    the service's own digest for the commit, and where to read it."""
+
+    @staticmethod
+    def places(tmp_path: Path) -> dict[str, str]:
+        r = on_stack(tmp_path, promoted_world(), live_run=a_run(("mykronos-backend",), 1))
+        opened = [h["body"]["detail"] for h in r["hub"] if h["path"].endswith("/api/incidents")]
+        assert len(opened) == 1, r["output"]
+        doc = (ROOT / "docs" / "OPERATOR-TASKS.md").read_text(encoding="utf-8")
+        doc = doc.split("### On the stack host: when the two services run different commits", 1)[1]
+        head = (ROOT / "deploy" / "mykronos" / "AutoDeploy.ps1").read_text(encoding="utf-8")
+        head = head.split("TWO COMMITS (split_release).", 1)[1]
+        return {"incident": flat(opened[0]), "doc": flat(doc.split("\n### ", 1)[0]),
+                "header": flat(head.split("PRE-MOVE REFUSAL VS ATTEMPT", 1)[0])}
+
+    def test_every_place_names_the_services_own_digest(self, tmp_path: Path) -> None:
+        places = self.places(tmp_path)
+        silent = [w for w, text in places.items()
+                  if not re.search(r"its own digest for that commit", text, re.I)]
+        assert silent == []
+        # "The other's pair", "the other's digest and sha": as it was put before.
+        wrong = [w for w, text in places.items()
+                 if re.search(r"(other|older|newer)('s| one's) (digest|pair)", text)]
+        assert wrong == []
+        # A service off its pin is refused (`drift`) whatever the digest.
+        assert [w for w, text in places.items() if "drift" not in text] == []
+
+    def test_the_incident_and_the_doc_say_where_to_read_it(self, tmp_path: Path) -> None:
+        places = self.places(tmp_path)
+        for where in ("incident", "doc"):
+            text = places[where].replace("`", "")
+            # status, but only an answer about that commit that was not refused:
+            # a wrong digest someone tried is in `last` too, under the right sha.
+            assert re.search(r"last\.digest\b.*\blast\.sha\b.*\blast\.outcome\b", text), where
+            assert re.search(r"not refused or error", text), where
+            # and where it is when no call ever reached that service.
+            assert re.search(r"otherwise.*\bConcourse\b.*\bpublish\b", text, re.I), where
+
+    def test_a_service_left_behind_holds_its_own_digest_in_last(self, tmp_path: Path) -> None:
+        """What the words rest on: deploy.ps1 checks both services before it
+        deploys either. The backend moves, the frontend's deploy never reaches
+        the tool, and the backend's way back is refused."""
+        r = on_stack(tmp_path, world(), stack=stack({
+            "deploy mykronos-frontend": [{"wrapper": "no_pin"}],
+            "deploy mykronos-backend": [
+                {"outcome": "ok"}, {"outcome": "refused", "kind": "pull_failed"}],
+        }))
+
+        assert result_lines(r["output"])[0]["outcome"] == "switch_back_failed", r["output"]
+        back, front = (r["stack"]["services"][s] for s in ("mykronos-backend", "mykronos-frontend"))
+        assert (back["sha"], front["sha"]) == (SHA, RUNNING)
+        assert (front["last"]["digest"], front["last"]["sha"]) == (hexof(FRONT), SHA)
+        assert front["last"]["outcome"] == "ok"
+        assert front["last"]["digest"] != back["running"]
