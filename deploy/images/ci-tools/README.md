@@ -42,7 +42,7 @@ docker push "localhost:5000/mykronos/ci-tools:1-p$DAY"
 docker inspect --format '{{index .RepoDigests 0}}' "localhost:5000/mykronos/ci-tools:1-p$DAY"
 ```
 
-Where the registry asks for a password, `docker push` is refused: see
+Where the registry asks for a password, `docker push` needs one too: see
 `registry_push` in `deploy/concourse/VAULT.md` (TheHub #63483).
 
 ## 2. Pin the digest

@@ -75,7 +75,7 @@ MSYS_NO_PATHCONV=1 docker run --rm --label "$OWNER" --cpus 2 --memory 2g \
 
 ## 3. Push, and read THIS image's digest
 
-Where the registry asks for a password, `docker push` is refused: see
+Where the registry asks for a password, `docker push` needs one too: see
 `registry_push` in `deploy/concourse/VAULT.md` (TheHub #63483).
 
 ```sh

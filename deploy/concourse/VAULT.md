@@ -85,9 +85,10 @@ the name there first; until then its upload is refused with 403.
 - While Vault holds none, the uploads go without a password, and the registry
   decides. A 401 in a `push-image`, `promote-tags` or `publish` step means the
   password was not read: Vault is sealed, or the secret is missing.
-- An upload by hand needs the password too, with a client that sends it
-  unasked, such as `crane`. `docker push` does not: the registry's `/v2/`
-  answers 200 to everybody, so Docker is never asked for a password.
+- An upload by hand needs the password too. `crane` sends it, and so does
+  `docker push` from Docker 29 with containerd's image store. `docker login`
+  checks nothing here: the registry's `/v2/` answers 200 to everybody. For the
+  same reason an older Docker may never send the password.
 
 Values are prompted with `Read-Host -AsSecureString` and piped on **stdin**, so
 they never reach shell history and never appear in the container's process list.
