@@ -71,6 +71,24 @@ are here because this repository is public and where they point is not for it
 new install sets them before the first `set-*-pipeline.ps1`. `vars/README.md` has
 their shape.
 
+### `registry_push`: the password for uploads to the registry
+
+Two pipelines upload images, `mykronos` and `thehub`, and each has its own
+`registry_push` at **pipeline** scope (TheHub #63483). The user name is the
+pipeline's, and the registry's front door lets each one write only its own
+repositories. A recipe for a new repository therefore needs the operator to add
+the name there first; until then its upload is refused with 403.
+
+- **Never at team scope.** Every pipeline would resolve it there, and the two
+  would stop being separate.
+- Letters and digits only: `registry-login` refuses anything else.
+- While Vault holds none, the uploads go without a password, and the registry
+  decides. A 401 in a `push-image`, `promote-tags` or `publish` step means the
+  password was not read: Vault is sealed, or the secret is missing.
+- An upload by hand needs the password too, with a client that sends it
+  unasked, such as `crane`. `docker push` does not: the registry's `/v2/`
+  answers 200 to everybody, so Docker is never asked for a password.
+
 Values are prompted with `Read-Host -AsSecureString` and piped on **stdin**, so
 they never reach shell history and never appear in the container's process list.
 `get` prints only a length unless you pass `-Reveal`.

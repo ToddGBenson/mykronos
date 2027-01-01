@@ -64,6 +64,12 @@ history starts again.) What follows from them living there:
 - `scripts/step_placement.py` cannot read the values, so its `STORE_HOST_VARS`
   states what each one names.
 
+### One that is a secret, per pipeline: `registry_push`
+
+The password for uploads to the registry, at pipeline scope for `mykronos` and
+`thehub` (TheHub #63483; `VAULT.md` says how it is used). It is the one var that
+may be missing: the step that reads it sits in a `try:`.
+
 ### Not here and not in Vault
 
 Three values are neither committable nor, today, in Vault. They are named in

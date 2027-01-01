@@ -117,8 +117,8 @@ Rows are step occurrences (a hook that runs in three places is three) and resour
 
 | pipeline | rows | linux | linux-3 | web node | deferred | here R1 | here R2 | here R3 | here R4 | here R5 | here R6 | here R7 | here R8 | here R9 | here R10 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| thehub | 371 | 13 | 2 | 5 | 0 | 144 | 0 | 70 | 0 | 44 | 15 | 56 | 7 | 15 | 0 |
-| mykronos | 166 | 13 | 0 | 16 | 0 | 14 | 0 | 40 | 0 | 55 | 14 | 0 | 5 | 9 | 0 |
+| thehub | 376 | 13 | 2 | 5 | 0 | 149 | 0 | 70 | 0 | 44 | 15 | 56 | 7 | 15 | 0 |
+| mykronos | 174 | 13 | 0 | 16 | 0 | 22 | 0 | 40 | 0 | 55 | 14 | 0 | 5 | 9 | 0 |
 | personal-soc | 90 | 0 | 0 | 1 | 0 | 7 | 0 | 40 | 0 | 31 | 0 | 0 | 5 | 6 | 0 |
 
 ## What each need holds here
@@ -127,15 +127,14 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 
 | needs (R1-R4 evidence) | rows where it is the only R1-R4 need (at most what one change frees) | rows that name it |
 |---|---|---|
-| R1 ((registry)) | 27 | 161 |
+| R1 ((registry)) | 32 | 174 |
 | R3 ((mykronos-url)) | 132 | 144 |
 | R3 ((thehub-url)) | 1 | 115 |
 | R3 ((concourse-url)) | 0 | 114 |
+| R1 crane | 2 | 17 |
 | R3 ((minio-endpoint)) | 12 | 14 |
-| R1 --insecure | 0 | 10 |
+| R1 --insecure | 0 | 5 |
 | R1 trivy image | 0 | 5 |
-| R1 crane | 2 | 4 |
-| R1 kaniko push | 0 | 4 |
 | R3 ((thehub-demo-url)) | 0 | 2 |
 | R3 ((demo-host)) | 0 | 1 |
 | R3 ((thehub-prod-url)) | 0 | 1 |
@@ -145,7 +144,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 
 | job | step | where | tags | evidence | rules | placement | n |
 |---|---|---|---|---|---|---|---|
-| (resource type check) | `check: registry-image` | check_every 1m (default) | - | R5 its tags would also place the fetch of its image for 249 checks and steps of this type here | R5 | this host | 1 |
+| (resource type check) | `check: registry-image` | check_every 1m (default) | - | R5 its tags would also place the fetch of its image for 254 checks and steps of this type here | R5 | this host | 1 |
 | (resource check) | `check: source` | check_every 1m (default) | - | R7 private git history, deploy key ((source-deploy-key)) | R7 | this host | 1 |
 | (resource check) | `check: deploy-tool-source` | check_every 1m (default) | - | R7 private git history, deploy key ((source-deploy-key)) | R7 | this host | 1 |
 | (resource check) | `check: ci-scan` | check_every 1m (default), version pinned | - | R1 ((registry)) | R1 | this host | 1 |
@@ -274,7 +273,9 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | build | `get: kaniko` | plan | - | R5 read here by task: kaniko | R5 | this host | 1 |
 | build | `task: resolve-sha` | plan | thehub | R1 ((registry)) | R1 | this host | 1 |
 | build | `task: superseded` | plan | thehub | R1 ((registry)) | R1 | this host | 1 |
-| build | `task: kaniko` | plan | thehub | R1 ((registry)); R1 --insecure | R1 | this host | 1 |
+| build | `task: kaniko` | plan | thehub | R1 ((registry)) | R1 | this host | 1 |
+| build | `task: registry-login` | plan | thehub | R1 ((registry)); R1 crane | R1 | this host | 1 |
+| build | `task: push-image` | plan | thehub | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | build | `task: report-to-hub` | job > on_success | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | build | `task: report-to-hub` | job > on_failure | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | build | `task: report-check-run` | job > on_failure | - | R3 ((mykronos-url)) | R3 | this host | 1 |
@@ -286,7 +287,9 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | deploy-tool | `get: trivy` | plan | - | R5 read here by task: scan-image | R5 | this host | 1 |
 | deploy-tool | `task: resolve-sha` | plan | thehub | R1 ((registry)) | R1 | this host | 1 |
 | deploy-tool | `task: deploy-tool-suite` | plan | thehub | R1 ((registry)) | R1 | this host | 1 |
-| deploy-tool | `task: kaniko` | plan | thehub | R1 ((registry)); R1 --insecure; R1 kaniko push | R1 | this host | 1 |
+| deploy-tool | `task: kaniko` | plan | thehub | R1 ((registry)) | R1 | this host | 1 |
+| deploy-tool | `task: registry-login` | plan | thehub | R1 ((registry)); R1 crane | R1 | this host | 1 |
+| deploy-tool | `task: push-image` | plan | thehub | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | deploy-tool | `task: scan-image` | plan | thehub | R1 ((registry)); R1 --insecure; R1 trivy image | R1 | this host | 1 |
 | deploy-tool | `task: report-to-hub` | job > on_success | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | deploy-tool | `task: report-to-hub` | job > on_failure | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
@@ -486,6 +489,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | image-refresh | `task: build` | plan | linux | none | - | linux | 1 |
 | image-refresh | `task: scan` | plan | - | R1 --insecure; R1 trivy image | R1 | this host | 1 |
 | image-refresh | `task: decide` | plan | - | R8 not in a timed wrapper | R8 | this host | 1 |
+| image-refresh | `task: registry-login` | plan | thehub | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | image-refresh | `task: publish` | plan | - | R1 crane | R1 | this host | 1 |
 | image-refresh | `task: report-to-hub` | job > on_success | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | image-refresh | `task: report-to-hub` | job > on_failure | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
@@ -512,7 +516,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 
 | job | step | where | tags | evidence | rules | placement | n |
 |---|---|---|---|---|---|---|---|
-| (resource type check) | `check: registry-image` | check_every 1m (default) | - | R5 its tags would also place the fetch of its image for 57 checks and steps of this type here | R5 | this host | 1 |
+| (resource type check) | `check: registry-image` | check_every 1m (default) | - | R5 its tags would also place the fetch of its image for 65 checks and steps of this type here | R5 | this host | 1 |
 | (resource check) | `check: weekly` | check_every 1m (default) | - | R9 a job triggers on it | R9 | this host | 1 |
 | (resource check) | `check: nightly` | check_every 1m (default) | - | R9 a job triggers on it | R9 | this host | 1 |
 | (resource check) | `check: source` | check_every 1m (default) | - | R9 a job triggers on it | R9 | this host | 1 |
@@ -639,6 +643,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | oracle-gate | `task: evaluate` | plan | - | R3 ((mykronos-url)) | R3 | this host | 1 |
 | promote | `get: source` | plan | - | R5 read here by task: resolve-sha | R5 | this host | 1 |
 | promote | `task: resolve-sha` | plan | - | R1 ((registry)) | R1 | this host | 1 |
+| promote | `task: registry-login` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | promote | `task: promote-tags` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | promote | `task: deploy-verdict` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | build | `get: source` | plan | - | R5 read here by put: wheel, task: build-backend | R5 | this host | 1 |
@@ -647,18 +652,24 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | build | `put: wheel` | plan | - | R3 ((minio-endpoint)) | R3 | this host | 1 |
 | publish-backend | `get: source` | plan | - | R5 read here by task: kaniko, task: resolve-sha | R5 | this host | 1 |
 | publish-backend | `task: resolve-sha` | plan | - | R1 ((registry)) | R1 | this host | 1 |
-| publish-backend | `task: kaniko` | plan | - | R1 ((registry)); R1 --insecure; R1 kaniko push | R1 | this host | 1 |
+| publish-backend | `task: kaniko` | plan | - | R1 ((registry)) | R1 | this host | 1 |
+| publish-backend | `task: registry-login` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
+| publish-backend | `task: push-image` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | publish-frontend | `get: source` | plan | - | R5 read here by task: kaniko, task: resolve-sha | R5 | this host | 1 |
 | publish-frontend | `task: resolve-sha` | plan | - | R1 ((registry)) | R1 | this host | 1 |
-| publish-frontend | `task: kaniko` | plan | - | R1 ((registry)); R1 --insecure; R1 kaniko push | R1 | this host | 1 |
+| publish-frontend | `task: kaniko` | plan | - | R1 ((registry)) | R1 | this host | 1 |
 | publish-frontend | `load_var: killed-for-memory-not-a-build-failure-re-run` | plan | - | none | - | web node | 1 |
+| publish-frontend | `task: registry-login` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
+| publish-frontend | `task: push-image` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | containers | `get: source` | plan | - | R5 read here by task: build-tool-images, task: derive-estate-images and 2 more | R5 | this host | 1 |
 | containers | `get: python` | plan | - | R5 read here by task: derive-estate-images, task: upload | R5 | this host | 1 |
 | containers | `get: trivy` | plan | - | R5 read here by task: scan-images | R5 | this host | 1 |
 | containers | `task: preflight` | plan | - | R3 ((mykronos-url)) | R3 | this host | 1 |
 | containers | `task: resolve-sha` | plan | - | R1 ((registry)) | R1 | this host | 1 |
 | containers | `task: derive-estate-images` | plan | - | R1 ((registry)) | R1 | this host | 1 |
-| containers | `task: build-tool-images` | plan | - | R1 ((registry)); R1 --insecure; R1 kaniko push | R1 | this host | 1 |
+| containers | `task: build-tool-images` | plan | - | R1 ((registry)) | R1 | this host | 1 |
+| containers | `task: registry-login` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
+| containers | `task: push-image` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | containers | `task: scan-images` | plan | - | R1 ((registry)); R1 --insecure; R1 trivy image | R1 | this host | 1 |
 | containers | `task: upload` | plan > ensure | - | R3 ((mykronos-url)) | R3 | this host | 1 |
 | remediate | `get: source` | plan | - | R5 read here by task: patchwork | R5 | this host | 1 |
@@ -673,6 +684,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | image-refresh | `task: build` | plan | - | R8 not in a timed wrapper | R8 | this host | 1 |
 | image-refresh | `task: scan` | plan | - | R1 --insecure; R1 trivy image | R1 | this host | 1 |
 | image-refresh | `task: decide` | plan | - | R8 not in a timed wrapper | R8 | this host | 1 |
+| image-refresh | `task: registry-login` | plan | - | R1 ((registry)); R1 crane | R1 | this host | 1 |
 | image-refresh | `task: publish` | plan | - | R1 crane | R1 | this host | 1 |
 | demo-and-dast | `get: source` | plan | - | R5 read here by task: functional-and-dast | R5 | this host | 1 |
 | demo-and-dast | `get: python` | plan | - | R5 read here by task: functional-and-dast | R5 | this host | 1 |

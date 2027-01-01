@@ -118,6 +118,7 @@ def _run(
     )
     (tmp_path / "meta").mkdir()
     (tmp_path / "meta" / "sha").write_text(SHA, encoding="utf-8")
+    (tmp_path / "push").mkdir()
     backend = tmp_path / "source" / "backend"
     backend.mkdir(parents=True)
     (backend / "Dockerfile").write_text(dockerfile, encoding="utf-8")
