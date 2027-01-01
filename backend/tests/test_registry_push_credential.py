@@ -136,6 +136,15 @@ class TestWhoHoldsThePassword:
                 assert re.fullmatch(r"sha256:[0-9a-f]{64}", image["version"]["digest"])
 
 
+def test_kaniko_is_pinned_too() -> None:
+    """It writes the image that is uploaded, so a changed one would forge every build."""
+    for name in UPLOADS:
+        text = (PIPELINES / f"{name}.yml").read_text(encoding="utf-8")
+        pinned = re.findall(
+            r"kaniko-project/executor.*\n(?: +tag: .*\n)? +version: \{ digest: \"sha256:", text)
+        assert len(pinned) == text.count("gcr.io/kaniko-project/executor")
+
+
 @pytest.mark.parametrize(("where", "repository"), sorted(OWN_REPOSITORIES.items()))
 def test_each_upload_names_its_own_repository(where: tuple[str, str], repository: str) -> None:
     step = _step(*where, "push-image")

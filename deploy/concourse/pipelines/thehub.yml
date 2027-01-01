@@ -286,6 +286,7 @@ resources:
     type: registry-image
     icon: hammer-wrench
     source: { repository: gcr.io/kaniko-project/executor, tag: v1.23.2-debug }
+    version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
 
   # Cloud posture is about the subscription, not the commit. A push does not
   # change an Azure storage account's public-access setting, and scanning on

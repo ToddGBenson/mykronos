@@ -3813,6 +3813,7 @@ jobs:
             source:
               repository: gcr.io/kaniko-project/executor
               tag: v1.23.2-debug
+            version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
           inputs: [{ name: source }, { name: meta }]
           outputs: [{ name: push }]
           params:
@@ -3958,6 +3959,7 @@ jobs:
             source:
               repository: gcr.io/kaniko-project/executor
               tag: v1.23.2-debug
+            version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
           inputs: [{ name: source }, { name: meta }]
           # [TheHub #61246] Holds `verdict` only when kaniko built the image;
           # the load_var step after this task reads it.
@@ -4168,6 +4170,7 @@ jobs:
             source:
               repository: gcr.io/kaniko-project/executor
               tag: v1.23.2-debug
+            version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
           inputs: [{ name: source }, { name: meta }, { name: estate }]
           outputs: [{ name: built }, { name: push }]
           params:
@@ -4623,6 +4626,7 @@ jobs:
             source:
               repository: gcr.io/kaniko-project/executor
               tag: v1.23.2-debug
+            version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
           inputs: [{ name: source }, { name: refresh }]
           outputs: [{ name: images }]
           run:

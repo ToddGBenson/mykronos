@@ -157,7 +157,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | (resource check) | `check: trivy` | check_every 1m (default) | - | R9 a build waits for its check (a job gets it without passed:) | R9 | this host | 1 |
 | (resource check) | `check: zap` | check_every 1m (default), version pinned | - | R9 a job resolves a new pin only once its check has recorded it | R9 | this host | 1 |
 | (resource check) | `check: prowler` | check_every 1m (default) | - | R9 a build waits for its check (a job gets it without passed:) | R9 | this host | 1 |
-| (resource check) | `check: kaniko` | check_every 1m (default) | - | R9 a build waits for its check (a job gets it without passed:) | R9 | this host | 1 |
+| (resource check) | `check: kaniko` | check_every 1m (default), version pinned | - | R9 a job resolves a new pin only once its check has recorded it | R9 | this host | 1 |
 | (resource check) | `check: daily` | check_every 1m (default) | - | R9 a job triggers on it | R9 | this host | 1 |
 | (resource check) | `check: quarterly` | check_every 1m (default) | - | R9 a job triggers on it | R9 | this host | 1 |
 | (resource check) | `check: half-hourly` | check_every 1m (default) | - | R9 a job triggers on it | R9 | this host | 1 |
