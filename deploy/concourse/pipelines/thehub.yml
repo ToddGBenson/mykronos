@@ -477,6 +477,8 @@ anchors:
   #   * kaniko builds and never pushes. A Dockerfile's RUN lines run in
   #     kaniko's own container, where they could read a password it held, so
   #     it writes the image to `push/<n>` and `push-image` uploads it.
+  #     That path is given as $PWD/push/<n>: kaniko works from / and does
+  #     not resolve this one option against the directory it started in.
   #   * `registry-login` reads the password after the build, in a container no
   #     commit's code runs in. Its `try:` is for the days before Vault holds
   #     the password (an unknown var errors the step): the upload then goes
@@ -6254,7 +6256,7 @@ jobs:
                   --build-arg "HUB_BUILD_DIRTY=clean" \
                   --destination "${REGISTRY}/thehub:${SHA}" \
                   --digest-file meta/digest \
-                  --no-push --oci-layout-path push/1 \
+                  --no-push --oci-layout-path "$PWD/push/1" \
                   --single-snapshot \
                   --compressed-caching=false
                 # The digest container-tiers' verdict will name (#62421), printed
@@ -6527,7 +6529,7 @@ jobs:
                   --label "org.opencontainers.image.revision=${SHA}" \
                   --destination "$REF" \
                   --digest-file built/digest \
-                  --no-push --oci-layout-path push/1 \
+                  --no-push --oci-layout-path "$PWD/push/1" \
                   --single-snapshot \
                   --compressed-caching=false
                 # [TheHub #62515] Shell builtins only from here on: kaniko

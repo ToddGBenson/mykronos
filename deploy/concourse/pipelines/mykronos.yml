@@ -246,6 +246,8 @@ anchors:
   #   * kaniko builds and never pushes. A Dockerfile's RUN lines run in
   #     kaniko's own container, where they could read a password it held, so
   #     it writes the image to `push/<n>` and `push-image` uploads it.
+  #     That path is given as $PWD/push/<n>: kaniko works from / and does
+  #     not resolve this one option against the directory it started in.
   #   * `registry-login` reads the password after the build, in a container no
   #     commit's code runs in. Its `try:` is for the days before Vault holds
   #     the password (an unknown var errors the step): the upload then goes
@@ -3839,7 +3841,7 @@ jobs:
                 # and image-refresh #45 were SIGKILLed (137) doing that on the
                 # same 3 GiB no-swap workers (TheHub #62896). It costs build
                 # time, not correctness.
-                /kaniko/executor                   --context source                   --dockerfile source/backend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-backend:${SHA}"                   --digest-file meta/digest                   --no-push --oci-layout-path push/1                   --single-snapshot                   --compressed-caching=false
+                /kaniko/executor                   --context source                   --dockerfile source/backend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-backend:${SHA}"                   --digest-file meta/digest                   --no-push --oci-layout-path "$PWD/push/1"                   --single-snapshot                   --compressed-caching=false
                 # [TheHub #63483] push-image uploads what kaniko wrote here; the
                 # line below is read only from a build that succeeded, upload
                 # included.
@@ -3985,7 +3987,7 @@ jobs:
                 # correctness. Serial groups cannot help here: they are per pipeline,
                 # and the other jobs on that worker were thehub.yml's.
                 rc=0
-                /kaniko/executor                   --context source/frontend                   --dockerfile source/frontend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-frontend:${SHA}"                   --digest-file meta/digest                   --no-push --oci-layout-path push/1                   --single-snapshot                   --compressed-caching=false || rc=$?
+                /kaniko/executor                   --context source/frontend                   --dockerfile source/frontend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-frontend:${SHA}"                   --digest-file meta/digest                   --no-push --oci-layout-path "$PWD/push/1"                   --single-snapshot                   --compressed-caching=false || rc=$?
                 # [TheHub #61246] Killed for memory is not a build failure. kaniko
                 # SIGKILLed (137) built and pushed nothing about this commit: say so
                 # and leave built/verdict unwritten, so the load_var step after this
@@ -4199,7 +4201,7 @@ jobs:
                     --dockerfile "source/${dockerfile}" \
                     --destination "${REGISTRY}/${name}:${SHA}" \
                     --digest-file "push/$n.digest" \
-                    --no-push --oci-layout-path "push/$n" \
+                    --no-push --oci-layout-path "$PWD/push/$n" \
                     --single-snapshot --cleanup \
                     --compressed-caching=false
                   echo "${REGISTRY}/${name}:${SHA}" >> built/images.txt

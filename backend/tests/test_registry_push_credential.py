@@ -117,6 +117,13 @@ class TestWhoHoldsThePassword:
                 assert "--no-push" in _code(step), f"{job}/{step['task']} uploads from the build"
                 assert "registry-auth" not in str(step) and "registry_push" not in str(step)
 
+    def test_the_layout_goes_to_an_absolute_path(self, pipeline: str) -> None:
+        """kaniko changes to / first and leaves this one option as it is, so a
+        relative path writes the image where no later step sees it."""
+        for job, step, _ in _tasks(pipeline):
+            for path in re.findall(r"--oci-layout-path[ =](\S+)", _code(step)):
+                assert path.startswith('"$PWD/push/'), f"{job}/{step['task']}: {path}"
+
     def test_it_is_read_after_the_build_and_may_be_absent(self, pipeline: str) -> None:
         """An unknown var errors its step: `try:` keeps the upload working until
         Vault holds the password, and the optional input lets it start."""
