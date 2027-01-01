@@ -487,6 +487,14 @@ anchors:
   #   * The crane image is pinned by digest because it is handed the password,
   #     and with a password crane never gets `--insecure`, which would let it
   #     fall back to plain HTTP.
+  #   * A step that holds the password reads nothing from a build's folder
+  #     before it has refused one with anything but plain files and folders in
+  #     it. No path that a build could write down leads to the password: its
+  #     folder gets a random name after the build. The log shows no file's
+  #     content, and of crane's errors only the words in `upload_errors`,
+  #     because crane quotes an image's files in some of them.
+  upload_errors: &upload_errors "status code [0-9]{3}|UNAUTHORIZED|DENIED|NAME_(INVALID|UNKNOWN)|MANIFEST_(INVALID|UNKNOWN|UNVERIFIED|BLOB_UNKNOWN)|BLOB_(UNKNOWN|UPLOAD_INVALID|UPLOAD_UNKNOWN)|DIGEST_INVALID|SIZE_INVALID|TOOMANYREQUESTS|UNSUPPORTED|connection (refused|reset)|no such host|timeout|deadline exceeded|certificate|to HTTPS client|unexpected EOF|no space left|no such file|not a regular file|cannot parse hash|unsupported hash|hex digits|invalid character|invalid tar header|not found in tar|consider --index|media type"
+
   registry_push_tool: &registry_push_tool
     type: registry-image
     source: { repository: gcr.io/go-containerregistry/crane, tag: debug }
@@ -518,8 +526,14 @@ anchors:
                   ;;
               esac
               umask 077
+              NAME=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
+              if [ "${#NAME}" -lt 32 ]; then
+                echo "::error::no random name for the password's folder; the upload goes without it (TheHub #63483)"
+                exit 1
+              fi
+              mkdir "registry-auth/$NAME"
               AUTH=$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PUSH" | base64 | tr -d '\n')
-              printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" "$AUTH" > registry-auth/config.json
+              printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" "$AUTH" > "registry-auth/$NAME/config.json"
               echo "registry-login: the upload goes as ${REGISTRY_USER}"
 
   # Uploads push/1, push/2, ... as REPOSITORIES, in that order. The
@@ -536,16 +550,22 @@ anchors:
       params:
         REGISTRY: ((registry))
         REPOSITORIES: ""
+        UPLOAD_ERRORS: *upload_errors
       run:
         path: /busybox/sh
         args:
           - -ec
           - |
+            if ! ODD=$(find push ! -type f ! -type d 2>/dev/null) || [ -n "$ODD" ]; then
+              echo "::error::push is missing or holds something that is not a plain file or folder; nothing is uploaded (TheHub #63483)"
+              exit 1
+            fi
             SHA=$(cat meta/sha)
             TLS=--insecure
-            if [ -s registry-auth/config.json ]; then
+            CONFIG=$(echo registry-auth/*/config.json)
+            if [ -s "$CONFIG" ]; then
               TLS=
-              export DOCKER_CONFIG="$PWD/registry-auth"
+              export DOCKER_CONFIG="$PWD/${CONFIG%/config.json}"
             else
               echo "No registry password was read. If the registry answers 401 below, Vault is sealed or holds no registry_push for this pipeline (TheHub #63483)."
             fi
@@ -553,11 +573,18 @@ anchors:
             for name in $REPOSITORIES; do
               n=$((n + 1))
               DIGEST=$(cat "push/$n.digest")
-              if [ -z "$DIGEST" ] || ! grep -qF "\"$DIGEST\"" "push/$n/index.json"; then
-                echo "::error::push/$n is not the image kaniko reported for ${name} ('${DIGEST}'); it is not uploaded (TheHub #63483)"
+              HEX=${DIGEST#sha256:}
+              case "$HEX" in
+                "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+              esac
+              if [ "${#HEX}" -ne 64 ] || ! grep -qF "\"$DIGEST\"" "push/$n/index.json"; then
+                echo "::error::push/$n is not the image kaniko reported for ${name}; it is not uploaded (TheHub #63483)"
                 exit 1
               fi
-              /ko-app/crane push $TLS "push/$n" "${REGISTRY}/${name}:${SHA}"
+              if ! /ko-app/crane push $TLS "push/$n" "${REGISTRY}/${name}:${SHA}" 2>crane.err; then
+                echo "::error::push/$n was not uploaded as ${name}. What crane said, in known words only: $(grep -Eo "$UPLOAD_ERRORS" crane.err | sort -u | tr '\n' ' ')(TheHub #63483)"
+                exit 1
+              fi
             done
 
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
@@ -10943,6 +10970,7 @@ jobs:
           platform: linux
           image_resource: *registry_push_tool
           inputs: [{ name: verdict }, { name: images }, { name: registry-auth, optional: true }]
+          params: { UPLOAD_ERRORS: *upload_errors }
           run:
             path: /busybox/sh
             args:
@@ -10986,17 +11014,22 @@ jobs:
                 # re-pin to adopt), or every candidate collided, so nothing this
                 # run built and judged is offered. A partial collision publishes
                 # the rest and stays green, loudly.
+                if ! ODD=$(find images ! -type f ! -type d 2>/dev/null) || [ -n "$ODD" ]; then
+                  echo "::error::images is missing or holds something that is not a plain file or folder; nothing is published (TheHub #63483)"
+                  exit 1
+                fi
                 TLS=--insecure
-                if [ -s registry-auth/config.json ]; then
+                CONFIG=$(echo registry-auth/*/config.json)
+                if [ -s "$CONFIG" ]; then
                   TLS=
-                  export DOCKER_CONFIG="$PWD/registry-auth"
+                  export DOCKER_CONFIG="$PWD/${CONFIG%/config.json}"
                 fi
                 TAB=$(printf '\t')
                 pushed=0; unchanged=0; collided=0; unverified=0
                 while IFS="$TAB" read -r current candidate context args; do
                   [ -n "$candidate" ] || continue
                   name=$(printf '%s' "$candidate" | sed 's/[^A-Za-z0-9._-]/_/g')
-                  if ! want=$(/ko-app/crane digest --tarball "images/$name.tar" </dev/null); then
+                  if ! want=$(/ko-app/crane digest --tarball "images/$name.tar" </dev/null 2>/dev/null); then
                     echo "::error::could not read the digest of the built tarball for $candidate"
                     exit 1
                   fi
@@ -11018,11 +11051,11 @@ jobs:
                     unverified=$((unverified + 1))
                     continue
                   fi
-                  if /ko-app/crane push $TLS "images/$name.tar" "$candidate" </dev/null; then
+                  if /ko-app/crane push $TLS "images/$name.tar" "$candidate" </dev/null 2>crane.err; then
                     echo "pushed $candidate@$want"
                     pushed=$((pushed + 1))
                   else
-                    echo "::error::push of $candidate failed"
+                    echo "::error::push of $candidate failed. What crane said, in known words only: $(grep -Eo "$UPLOAD_ERRORS" crane.err | sort -u | tr '\n' ' ')(TheHub #63483)"
                     unverified=$((unverified + 1))
                   fi
                 done < verdict/plan.tsv

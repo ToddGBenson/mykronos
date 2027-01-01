@@ -2,12 +2,14 @@
 
 Each pipeline has one password for uploads, in Vault at pipeline scope
 (`registry_push`), and the registry lets it write that pipeline's repositories
-only. Three things must hold in the pipelines:
+only. Four things must hold in the pipelines:
 
 * every step that uploads can take the password, and uploads without one while
   Vault holds none, so this could merge before the registry asked for it;
 * no step that runs a commit's code holds it. kaniko runs a Dockerfile's RUN
   lines in its own container, so kaniko only builds, and another step uploads;
+* the step that uploads takes plain files and folders from a build, nothing
+  else, and its log shows no content of theirs;
 * the password goes over TLS only, and no step prints it.
 
 The scripts run here as the pipelines hold them, with crane replaced by a stub.
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -162,12 +165,26 @@ def test_each_upload_names_its_own_repository(where: tuple[str, str], repository
 
 # -- the scripts ---------------------------------------------------------------
 
+#: Notes each call and the content of the files it is handed. No tag exists yet,
+#: and an upload fails when CRANE_SAYS holds an error text.
 CRANE = """#!/bin/sh
 echo "$* config=${DOCKER_CONFIG:-none}" >> "$CALLS"
+for given in "$@"; do
+  case "$given" in
+    push/* | images/*) find -L "$given" -type f -exec cat {} + >> "$CALLS.read" ;;
+  esac
+done
+case "$*" in
+  "digest --tarball "*) echo "$CRANE_SAYS" >&2; echo "sha256:0" ;;
+  digest*) echo "MANIFEST_UNKNOWN" >&2; exit 1 ;;
+  push*) [ -z "$CRANE_SAYS" ] || { echo "$CRANE_SAYS" >&2; exit 1; } ;;
+esac
 """
 
 
-def _run(tmp_path: Path, script: str, env: dict[str, str]) -> tuple[int, str, list[str]]:
+def _run(
+    tmp_path: Path, step: dict[str, Any], env: dict[str, str] | None = None,
+) -> tuple[int, str, list[str]]:
     sh = shutil.which("bash")
     if sh is None:
         pytest.skip("no bash on this host")
@@ -175,10 +192,12 @@ def _run(tmp_path: Path, script: str, env: dict[str, str]) -> tuple[int, str, li
     stub.write_bytes(CRANE.encode())
     calls = tmp_path / "calls"
     calls.write_bytes(b"")
+    params = {**(step["config"].get("params") or {}), **(step.get("params") or {})}
     out = subprocess.run(
-        [sh, "-ec", script.replace("/ko-app/crane", f"sh '{stub.as_posix()}'")],
+        [sh, "-ec", _script(step).replace("/ko-app/crane", f"sh '{stub.as_posix()}'")],
         cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False,
-        env={"REGISTRY": REGISTRY, "PATH": "/usr/bin:/bin", "CALLS": calls.as_posix(), **env},
+        env={**{k: str(v) for k, v in params.items()}, "REGISTRY": REGISTRY,
+             "PATH": "/usr/bin:/bin", "CALLS": calls.as_posix(), **(env or {})},
     )
     return out.returncode, out.stdout + out.stderr, calls.read_text(encoding="utf-8").splitlines()
 
@@ -186,9 +205,14 @@ def _run(tmp_path: Path, script: str, env: dict[str, str]) -> tuple[int, str, li
 def _login(tmp_path: Path, pipeline: str, password: str) -> tuple[int, str]:
     (tmp_path / "registry-auth").mkdir(exist_ok=True)
     job = sorted(UPLOADS[pipeline])[0][0]
-    rc, out, _ = _run(tmp_path, _script(_step(pipeline, job, "registry-login")),
+    rc, out, _ = _run(tmp_path, _step(pipeline, job, "registry-login"),
                       {"REGISTRY_USER": pipeline, "REGISTRY_PUSH": password})
     return rc, out
+
+
+def _login_file(tmp_path: Path) -> Path:
+    (found,) = (tmp_path / "registry-auth").rglob("config.json")
+    return found
 
 
 def _built(tmp_path: Path, *digests: str) -> None:
@@ -206,7 +230,7 @@ class TestTheScripts:
     JOB = {"mykronos": "publish-backend", "thehub": "build"}
 
     def _push(self, tmp_path: Path, pipeline: str, repositories: str) -> tuple[int, str, list[str]]:
-        return _run(tmp_path, _script(_step(pipeline, self.JOB[pipeline], "push-image")),
+        return _run(tmp_path, _step(pipeline, self.JOB[pipeline], "push-image"),
                     {"REPOSITORIES": repositories})
 
     def test_login_writes_the_password_for_this_registry_and_prints_none(
@@ -214,7 +238,7 @@ class TestTheScripts:
     ) -> None:
         rc, out = _login(tmp_path, pipeline, PASSWORD)
         assert rc == 0, out
-        given = json.loads((tmp_path / "registry-auth" / "config.json").read_text("utf-8"))
+        given = json.loads(_login_file(tmp_path).read_text("utf-8"))
         pair = base64.b64encode(f"{pipeline}:{PASSWORD}".encode()).decode()
         assert given == {"auths": {REGISTRY: {"auth": pair}}}
         assert PASSWORD not in out and pair not in out
@@ -243,7 +267,8 @@ class TestTheScripts:
         assert rc == 0, out
         assert [c.split(" config=")[0] for c in calls] == [
             f"push push/1 {REGISTRY}/one:{SHA}", f"push push/2 {REGISTRY}/pgsty/two:{SHA}"]
-        assert all(c.endswith("/registry-auth") for c in calls), calls
+        folder = _login_file(tmp_path).parent.name
+        assert all(c.endswith(f"/registry-auth/{folder}") for c in calls), calls
         assert PASSWORD not in out
 
     @pytest.mark.parametrize("digest", ["", "sha256:" + "e" * 64])
@@ -259,11 +284,22 @@ def test_the_tool_images_come_from_the_derived_list(tmp_path: Path) -> None:
     _built(tmp_path, DIGEST, DIGEST)
     (tmp_path / "estate").mkdir()
     (tmp_path / "estate" / "builds.txt").write_bytes(b"zap deploy/zap f\npgsty/silo deploy/s f\n")
-    rc, out, calls = _run(tmp_path, _script(_step("mykronos", "containers", "push-image")),
-                          {"REPOSITORIES": ""})
+    rc, out, calls = _run(tmp_path, _step("mykronos", "containers", "push-image"))
     assert rc == 0, out
     assert [c.split()[3] for c in calls] == [
         f"{REGISTRY}/zap:{SHA}", f"{REGISTRY}/pgsty/silo:{SHA}"]
+
+
+def _judged(tmp_path: Path) -> None:
+    """What image-refresh's `decide` leaves for `publish`: one image to upload."""
+    verdict = tmp_path / "verdict"
+    verdict.mkdir()
+    (verdict / "publish.txt").write_bytes(b"r/a:1\n")
+    (verdict / "plan.tsv").write_bytes(b"r/a:0\tr/a:1\tctx\t\n")
+    (verdict / "date").write_bytes(b"20270101")
+    (verdict / "verdict.json").write_text('{"verdict": "improved"}', encoding="utf-8")
+    (tmp_path / "images").mkdir()
+    (tmp_path / "images" / "r_a_1.tar").write_bytes(b"an image")
 
 
 @pytest.mark.parametrize("password", [False, True])
@@ -275,17 +311,140 @@ def test_the_other_uploads_take_it_the_same_way(
 ) -> None:
     (tmp_path / "meta").mkdir()
     (tmp_path / "meta" / "sha").write_text(SHA, encoding="utf-8")
-    verdict = tmp_path / "verdict"
-    verdict.mkdir()
-    (verdict / "publish.txt").write_bytes(b"r/a:1\n")
-    (verdict / "plan.tsv").write_bytes(b"r/a:0\tr/a:1\tctx\t\n")
-    (verdict / "date").write_bytes(b"20270101")
-    (verdict / "verdict.json").write_text('{"verdict": "improved"}', encoding="utf-8")
+    _judged(tmp_path)
     if password:
         assert _login(tmp_path, pipeline, PASSWORD)[0] == 0
-    _, out, calls = _run(tmp_path, _script(_step(pipeline, job, task)), {})
+    _, out, calls = _run(tmp_path, _step(pipeline, job, task))
     remote = [c for c in calls if "--tarball" not in c]
     assert remote, out
     for call in remote:
         assert ("--insecure" in call) is not password, call
-        assert call.endswith("/registry-auth") is password, call
+        assert ("/registry-auth/" in call) is password, call
+
+
+# -- what a build leaves for the step that holds the password --------------------
+
+
+def _readers() -> list[tuple[str, str, str, str]]:
+    """(pipeline, job, task, folder) for every upload that takes a folder kaniko wrote."""
+    found = []
+    for pipeline, uploads in UPLOADS.items():
+        for job, task in sorted(uploads):
+            written = {o["name"] for j, s, _ in _tasks(pipeline)
+                       if j == job and "/kaniko/executor" in _script(s)
+                       for o in s["config"].get("outputs") or []}
+            taken = [i["name"] for i in _step(pipeline, job, task)["config"]["inputs"]]
+            found += [(pipeline, job, task, name) for name in taken if name in written]
+    return found
+
+
+READERS = _readers()
+#: Files in those folders that the step reads itself, or hands to crane.
+READ = {"push": ["1.digest", "1/blobs/sha256/" + "d" * 64], "images": ["r_a_1.tar"]}
+
+
+def _ready(tmp_path: Path, pipeline: str, job: str, task: str) -> dict[str, Any]:
+    """A build that went well, and a login with PASSWORD, which stands for the real one."""
+    _built(tmp_path, DIGEST)
+    _judged(tmp_path)
+    (tmp_path / "estate").mkdir()
+    (tmp_path / "estate" / "builds.txt").write_bytes(b"zap deploy/zap f\n")
+    assert _login(tmp_path, pipeline, PASSWORD)[0] == 0
+    return _step(pipeline, job, task)
+
+
+def _pushed(calls: list[str]) -> list[str]:
+    return [c for c in calls if c.startswith("push ")]
+
+
+def test_every_upload_of_a_build_is_looked_at() -> None:
+    assert len(READERS) == 7 and {folder for *_, folder in READERS} == set(READ)
+
+
+@pytest.mark.parametrize("where", READERS, ids="/".join)
+def test_plain_files_and_folders_are_uploaded(
+    tmp_path: Path, where: tuple[str, str, str, str],
+) -> None:
+    rc, out, calls = _run(tmp_path, _ready(tmp_path, *where[:3]))
+    assert rc == 0 and len(_pushed(calls)) == 1, out
+
+
+@pytest.mark.parametrize(("where", "name"), [(w, n) for w in READERS for n in READ[w[3]]])
+def test_the_step_reads_no_file_but_the_builds_own(
+    tmp_path: Path, where: tuple[str, str, str, str], name: str,
+) -> None:
+    step = _ready(tmp_path, *where[:3])
+    outside = _login_file(tmp_path)
+    marker = json.loads(outside.read_text("utf-8"))["auths"][REGISTRY]["auth"]
+    file = tmp_path / where[3] / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.unlink(missing_ok=True)
+    try:
+        file.symlink_to(outside)
+    except OSError:
+        pytest.skip("this host does not let a test make a link")
+    rc, out, calls = _run(tmp_path, step)
+    read = tmp_path / "calls.read"
+    assert marker not in out, "the log shows it"
+    assert not read.exists() or marker not in read.read_text("utf-8"), "crane is handed it"
+    assert rc == 1 and not _pushed(calls), out
+
+
+@pytest.mark.parametrize("where", READERS, ids="/".join)
+def test_anything_but_plain_files_and_folders_is_refused(
+    tmp_path: Path, where: tuple[str, str, str, str],
+) -> None:
+    """Whatever its name, and also when nothing would have read it."""
+    step = _ready(tmp_path, *where[:3])
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no named pipes on this host")
+    os.mkfifo(tmp_path / where[3] / "-a\nb")
+    rc, out, calls = _run(tmp_path, step)
+    assert rc == 1 and not _pushed(calls) and "not a plain file or folder" in out, out
+
+
+@pytest.mark.parametrize("where", READERS, ids="/".join)
+def test_a_folder_that_cannot_be_looked_at_is_refused(
+    tmp_path: Path, where: tuple[str, str, str, str],
+) -> None:
+    step = _ready(tmp_path, *where[:3])
+    shutil.rmtree(tmp_path / where[3])
+    rc, out, calls = _run(tmp_path, step)
+    assert rc == 1 and not _pushed(calls) and "not a plain file or folder" in out, out
+
+
+@pytest.mark.parametrize("digest", [
+    "some text", "d" * 64, "sha256:" + "d" * 63, "sha256:" + "D" * 64, DIGEST + "\nmore"])
+@pytest.mark.parametrize("where", [w for w in READERS if w[3] == "push"], ids="/".join)
+def test_only_a_digest_is_taken_as_one(
+    tmp_path: Path, where: tuple[str, str, str, str], digest: str,
+) -> None:
+    step = _ready(tmp_path, *where[:3])
+    (tmp_path / "push" / "1.digest").write_text(digest, encoding="utf-8")
+    (tmp_path / "push" / "1" / "index.json").write_text(f'"{digest}"', encoding="utf-8")
+    rc, out, calls = _run(tmp_path, step)
+    assert rc == 1 and not _pushed(calls), out
+    assert digest not in out
+
+
+@pytest.mark.parametrize("where", READERS, ids="/".join)
+def test_a_failed_upload_gives_its_reason_in_known_words_only(
+    tmp_path: Path, where: tuple[str, str, str, str],
+) -> None:
+    """crane quotes an image's files in some errors, and the log is public."""
+    says = 'cannot parse hash: "text from a file"; PUT: unexpected status code 401 Unauthorized'
+    rc, out, _ = _run(tmp_path, _ready(tmp_path, *where[:3]), {"CRANE_SAYS": says})
+    assert rc == 1 and "status code 401" in out and "cannot parse hash" in out, out
+    assert "text from a file" not in out
+
+
+@pytest.mark.parametrize("pipeline", ["mykronos", "thehub"])
+def test_where_the_password_lies_is_not_known_before(tmp_path: Path, pipeline: str) -> None:
+    """Its folder gets a new random name in each build."""
+    places = []
+    for run in ("one", "two"):
+        (tmp_path / run).mkdir()
+        assert _login(tmp_path / run, pipeline, PASSWORD)[0] == 0
+        places.append(_login_file(tmp_path / run).relative_to(tmp_path / run).as_posix())
+    assert places[0] != places[1]
+    assert all(re.fullmatch(r"registry-auth/[A-Za-z0-9]{32,}/config\.json", p) for p in places)
