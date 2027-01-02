@@ -651,7 +651,10 @@ EXTRA_VAULT_VARS = {
     # `thehub-staging-url-on-linux-3` (TheHub #62099) is not a secret, but it is
     # an address on the laptop that hosts linux-3, which this public repo never
     # holds; every address in vars/thehub.yml is this host's view instead.
-    "thehub": frozenset({"source-deploy-key", "thehub-staging-url-on-linux-3"}),
+    # `registry_push` (TheHub #63483): each pipeline's own password for uploads to
+    # the registry. Never at team level, where every pipeline would resolve it.
+    "thehub": frozenset({"source-deploy-key", "thehub-staging-url-on-linux-3", "registry_push"}),
+    "mykronos": frozenset({"registry_push"}),
 }
 
 #: Vars a `set_pipeline` step cannot supply and Vault does not hold, so the

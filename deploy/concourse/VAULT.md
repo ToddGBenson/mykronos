@@ -71,6 +71,30 @@ are here because this repository is public and where they point is not for it
 new install sets them before the first `set-*-pipeline.ps1`. `vars/README.md` has
 their shape.
 
+### `registry_push`: the password for uploads to the registry
+
+Two pipelines upload images, `mykronos` and `thehub`, and each has its own
+`registry_push` at **pipeline** scope (TheHub #63483). The user name is the
+pipeline's, and the registry's front door lets each one write only its own
+repositories. A recipe for a new repository therefore needs the operator to add
+the name there first; until then its upload is refused with 403.
+
+- **Never at team scope.** Every pipeline would resolve it there, and the two
+  would stop being separate.
+- Letters and digits only: `registry-login` refuses anything else.
+- While Vault holds none, the uploads go without a password, and the registry
+  decides. A 401 in a `push-image`, `promote-tags` or `publish` step means the
+  password was not read: Vault is sealed, or the secret is missing.
+- The step that uploads takes plain files and folders from a build and refuses
+  anything else. When an upload fails, the log names the reason in known words
+  only (`upload_errors` in the pipelines), not in `crane`'s own text, which can
+  quote the image's files. That text stays in the step's container, in the file
+  that the log names (`fly intercept`, while the container exists).
+- An upload by hand needs the password too. `crane` sends it, and so does
+  `docker push` from Docker 29 with containerd's image store. `docker login`
+  checks nothing here: the registry's `/v2/` answers 200 to everybody. For the
+  same reason an older Docker may never send the password.
+
 Values are prompted with `Read-Host -AsSecureString` and piped on **stdin**, so
 they never reach shell history and never appear in the container's process list.
 `get` prints only a length unless you pass `-Reveal`.

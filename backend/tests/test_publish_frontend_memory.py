@@ -81,6 +81,7 @@ def _run(tmp_path: Path, executor_rc: int) -> tuple[int, str, bool]:
     (tmp_path / "meta").mkdir()
     (tmp_path / "meta" / "sha").write_text("a" * 40, encoding="utf-8")
     (tmp_path / OUTPUT).mkdir()
+    (tmp_path / "push").mkdir()
     script = _script()
     assert EXECUTOR in script, f"{JOB}/{TASK} no longer calls {EXECUTOR}"
     body = script.replace(EXECUTOR, f"sh '{stub.as_posix()}'")

@@ -237,6 +237,121 @@ anchors:
     source: { repository: ((registry))/mykronos/ci-tools, tag: 1-p20261207, insecure: true }
     version: { digest: "sha256:18061c58bbc0058e239778926354f29cd3dc1a1d62485e963befdbf99fe121a6" }
 
+  # -- Uploads carry a password (TheHub #63483) -----------------------------
+  #
+  # The registry takes an upload only from CI, and this pipeline's password
+  # only for this pipeline's repositories. Vault holds it at pipeline scope
+  # (`registry_push`), never at team scope, where every pipeline would read it.
+  #
+  #   * kaniko builds and never pushes. A Dockerfile's RUN lines run in
+  #     kaniko's own container, where they could read a password it held, so
+  #     it writes the image to `push/<n>` and `push-image` uploads it.
+  #     That path is given as $PWD/push/<n>: kaniko works from / and does
+  #     not resolve this one option against the directory it started in.
+  #   * `registry-login` reads the password after the build, in a container no
+  #     commit's code runs in. Its `try:` is for the days before Vault holds
+  #     the password (an unknown var errors the step): the upload then goes
+  #     without one, as it always did, and the registry decides. TheHub #63483
+  #     removes the `try:` once the registry refuses such an upload.
+  #   * The crane image is pinned by digest because it is handed the password,
+  #     and with a password crane never gets `--insecure`, which would let it
+  #     fall back to plain HTTP.
+  #   * A step that holds the password reads nothing from a build's folder
+  #     before it has refused one with anything but plain files and folders in
+  #     it. No path that a build could write down leads to the password: its
+  #     folder gets a random name after the build. The log shows no file's
+  #     content, and of crane's errors only the words in `upload_errors`,
+  #     because crane quotes an image's files in some of them.
+  upload_errors: &upload_errors "status code [0-9]{3}|UNAUTHORIZED|DENIED|NAME_(INVALID|UNKNOWN)|MANIFEST_(INVALID|UNKNOWN|UNVERIFIED|BLOB_UNKNOWN)|BLOB_(UNKNOWN|UPLOAD_INVALID|UPLOAD_UNKNOWN)|DIGEST_INVALID|SIZE_INVALID|TAG_INVALID|TOOMANYREQUESTS|UNSUPPORTED|UNAVAILABLE|UNKNOWN|connection (refused|reset|timed out)|network is unreachable|no route to host|no such host|server misbehaving|timeout|deadline exceeded|broken pipe|certificate|remote error: tls|to HTTPS client|unexpected EOF|EOF|no space left|permission denied|no such file|could not parse reference|must not contain a URL scheme|not a regular file|is a symlink|changed while opening|cannot parse hash|unsupported hash|non-hex character|hex digits|error verifying|invalid character|invalid tar header|not found in tar|no valid manifest|only a single image|could not find descriptor|consider --index|media type"
+
+  registry_push_tool: &registry_push_tool
+    type: registry-image
+    source: { repository: gcr.io/go-containerregistry/crane, tag: debug }
+    version: { digest: "sha256:e78770b31258a3846f878036d9c1f63fbe4c871f9f56990bf77fd95c013e3c1b" }
+
+  registry_login: &registry_login
+    try:
+      task: registry-login
+      timeout: 10m
+      config:
+        platform: linux
+        image_resource: *registry_push_tool
+        outputs: [{ name: registry-auth }]
+        params:
+          REGISTRY: ((registry))
+          REGISTRY_USER: mykronos
+          REGISTRY_PUSH: ((registry_push))
+        run:
+          path: /busybox/sh
+          args:
+            - -ec
+            - |
+              case "$REGISTRY_PUSH" in
+                "" | *[!A-Za-z0-9]*)
+                  echo "::error::registry_push in Vault is empty or not letters and digits only; the upload goes without it (TheHub #63483)"
+                  exit 1
+                  ;;
+              esac
+              umask 077
+              NAME=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
+              if [ "${#NAME}" -lt 32 ]; then
+                echo "::error::no random name for the password's folder; the upload goes without it (TheHub #63483)"
+                exit 1
+              fi
+              mkdir "registry-auth/$NAME"
+              AUTH=$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PUSH" | base64 | tr -d '\n')
+              printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" "$AUTH" > "registry-auth/$NAME/config.json"
+              echo "registry-login: the upload goes as ${REGISTRY_USER}"
+
+  # Uploads push/1, push/2, ... as REPOSITORIES (or estate/builds.txt), in that order. The
+  # names never come from `push`, which the build's own code could write to.
+  push_image: &push_image
+    task: push-image
+    timeout: 30m
+    config:
+      platform: linux
+      image_resource: *registry_push_tool
+      inputs: [{ name: meta }, { name: push }, { name: registry-auth, optional: true }, { name: estate, optional: true }]
+      params:
+        REGISTRY: ((registry))
+        REPOSITORIES: ""
+        UPLOAD_ERRORS: *upload_errors
+      run:
+        path: /busybox/sh
+        args:
+          - -ec
+          - |
+            if ! ODD=$(find push ! -type f ! -type d 2>/dev/null) || [ -n "$ODD" ]; then
+              echo "::error::push is missing or holds something that is not a plain file or folder; nothing is uploaded (TheHub #63483)"
+              exit 1
+            fi
+            SHA=$(cat meta/sha)
+            TLS=--insecure
+            CONFIG=$(echo registry-auth/*/config.json)
+            if [ -s "$CONFIG" ]; then
+              TLS=
+              export DOCKER_CONFIG="$PWD/${CONFIG%/config.json}"
+            else
+              echo "No registry password was read. If the registry answers 401 below, Vault is sealed or holds no registry_push for this pipeline (TheHub #63483)."
+            fi
+            n=0
+            for name in ${REPOSITORIES:-$(cut -d' ' -f1 estate/builds.txt)}; do
+              n=$((n + 1))
+              DIGEST=$(cat "push/$n.digest")
+              HEX=${DIGEST#sha256:}
+              case "$HEX" in
+                "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+              esac
+              if [ "${#HEX}" -ne 64 ] || ! grep -qF "\"$DIGEST\"" "push/$n/index.json"; then
+                echo "::error::push/$n is not the image kaniko reported for ${name}; it is not uploaded (TheHub #63483)"
+                exit 1
+              fi
+              if ! /ko-app/crane push $TLS "push/$n" "${REGISTRY}/${name}:${SHA}" 2>crane.err; then
+                echo "::error::push/$n was not uploaded as ${name}. What crane said, in known words only: $(grep -Eo "$UPLOAD_ERRORS" crane.err | sort -u | tr '\n' ' ')(TheHub #63483). The full text is in crane.err in this step's container (fly intercept, while it exists)."
+                exit 1
+              fi
+            done
+
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
   #
   # `apt-get install curl jq git` fails in task containers with "network is
@@ -3495,16 +3610,13 @@ jobs:
                 grep -Eq '^[0-9a-f]{40}$' meta/sha \
                   || { echo "resolve-sha produced no usable SHA." >&2; exit 1; }
 
+      - *registry_login
       - task: promote-tags
         timeout: 10m
         config:
           platform: linux
-          image_resource:
-            type: registry-image
-            source:
-              repository: gcr.io/go-containerregistry/crane
-              tag: debug
-          inputs: [{ name: meta }]
+          image_resource: *registry_push_tool
+          inputs: [{ name: meta }, { name: registry-auth, optional: true }]
           params:
             REGISTRY: ((registry))
           run:
@@ -3513,9 +3625,15 @@ jobs:
               - -ec
               - |
                 SHA=$(cat meta/sha)
+                TLS=--insecure
+                CONFIG=$(echo registry-auth/*/config.json)
+                if [ -s "$CONFIG" ]; then
+                  TLS=
+                  export DOCKER_CONFIG="$PWD/${CONFIG%/config.json}"
+                fi
                 for image in mykronos-backend mykronos-frontend; do
                   echo "Promoting ${image}:${SHA} -> :latest"
-                  /ko-app/crane tag --insecure "${REGISTRY}/${image}:${SHA}" latest
+                  /ko-app/crane tag $TLS "${REGISTRY}/${image}:${SHA}" latest
                 done
 
       # [TheHub #62424] THE STORED DEPLOY VERDICT (FD-4 of epic 61328). promote
@@ -3725,7 +3843,9 @@ jobs:
             source:
               repository: gcr.io/kaniko-project/executor
               tag: v1.23.2-debug
+            version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
           inputs: [{ name: source }, { name: meta }]
+          outputs: [{ name: push }]
           params:
             REGISTRY: ((registry))
           run:
@@ -3749,7 +3869,10 @@ jobs:
                 # and image-refresh #45 were SIGKILLed (137) doing that on the
                 # same 3 GiB no-swap workers (TheHub #62896). It costs build
                 # time, not correctness.
-                /kaniko/executor                   --context source                   --dockerfile source/backend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-backend:${SHA}"                   --digest-file meta/digest                   --insecure --skip-tls-verify                   --single-snapshot                   --compressed-caching=false
+                /kaniko/executor                   --context source                   --dockerfile source/backend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-backend:${SHA}"                   --digest-file meta/digest                   --no-push --oci-layout-path "$PWD/push/1"                   --single-snapshot                   --compressed-caching=false
+                # [TheHub #63483] push-image uploads what kaniko wrote here; the
+                # line below is read only from a build that succeeded, upload
+                # included.
                 # [TheHub #62424] The digest this build pushed, printed as the one
                 # line deploy.ps1 -Fast reads from this step (DeployVerdict.ps1):
                 # `pushed <registry>/mykronos-backend:<sha> at sha256:<64 hex>`.
@@ -3771,7 +3894,11 @@ jobs:
                     exit 1
                     ;;
                 esac
+                echo "$DIGEST" > push/1.digest
                 echo "pushed ${REGISTRY}/mykronos-backend:${SHA} at ${DIGEST}"
+      - *registry_login
+      - <<: *push_image
+        params: { REPOSITORIES: mykronos-backend }
 
   - name: publish-frontend
     public: true
@@ -3862,10 +3989,11 @@ jobs:
             source:
               repository: gcr.io/kaniko-project/executor
               tag: v1.23.2-debug
+            version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
           inputs: [{ name: source }, { name: meta }]
           # [TheHub #61246] Holds `verdict` only when kaniko built the image;
           # the load_var step after this task reads it.
-          outputs: [{ name: built }]
+          outputs: [{ name: built }, { name: push }]
           params:
             REGISTRY: ((registry))
           run:
@@ -3887,7 +4015,7 @@ jobs:
                 # correctness. Serial groups cannot help here: they are per pipeline,
                 # and the other jobs on that worker were thehub.yml's.
                 rc=0
-                /kaniko/executor                   --context source/frontend                   --dockerfile source/frontend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-frontend:${SHA}"                   --digest-file meta/digest                   --insecure --skip-tls-verify                   --single-snapshot                   --compressed-caching=false || rc=$?
+                /kaniko/executor                   --context source/frontend                   --dockerfile source/frontend/Dockerfile                   --build-arg "MYKRONOS_BUILD_SHA=${SHA}"                   --destination "${REGISTRY}/mykronos-frontend:${SHA}"                   --digest-file meta/digest                   --no-push --oci-layout-path "$PWD/push/1"                   --single-snapshot                   --compressed-caching=false || rc=$?
                 # [TheHub #61246] Killed for memory is not a build failure. kaniko
                 # SIGKILLed (137) built and pushed nothing about this commit: say so
                 # and leave built/verdict unwritten, so the load_var step after this
@@ -3914,6 +4042,7 @@ jobs:
                     exit 1
                     ;;
                 esac
+                echo "$DIGEST" > push/1.digest
                 echo "pushed ${REGISTRY}/mykronos-frontend:${SHA} at ${DIGEST}"
                 echo 0 > built/verdict
       # [TheHub #61246] ERRORED, not FAILED, when kaniko above was killed for
@@ -3923,6 +4052,9 @@ jobs:
       # `passed: [publish-frontend]`, so an errored build still blocks it.
       - load_var: killed-for-memory-not-a-build-failure-re-run
         file: built/verdict
+      - *registry_login
+      - <<: *push_image
+        params: { REPOSITORIES: mykronos-frontend }
 
   # -- Stage 5: the images this pipeline just published --------------------
   #
@@ -4051,7 +4183,7 @@ jobs:
       # published (upstream's pinned weekly ZAP on a slim Alpine JRE since
       # #933, without what our usage never runs). Its local tag exists only where
       # compose built it, so the same Dockerfile is built here, from this
-      # commit, pushed beside the application images under the commit SHA, and
+      # commit, uploaded beside the application images under the commit SHA, and
       # scanned like them - which also keeps its findings under the name
       # `mykronos-zap` rather than ghcr.io's owner-prefixed path. The list is
       # derived (`builds`), for the reason #427 gives.
@@ -4068,8 +4200,9 @@ jobs:
             source:
               repository: gcr.io/kaniko-project/executor
               tag: v1.23.2-debug
+            version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
           inputs: [{ name: source }, { name: meta }, { name: estate }]
-          outputs: [{ name: built }]
+          outputs: [{ name: built }, { name: push }]
           params:
             REGISTRY: ((registry))
           run:
@@ -4078,11 +4211,13 @@ jobs:
               - -ec
               - |
                 SHA=$(cat meta/sha)
+                n=0
                 : > built/images.txt
                 # `--cleanup`: kaniko unpacks each base into its own root, so a
                 # second build in this container would start from the first's.
                 while read -r name context dockerfile; do
                   [ -n "${name}" ] || continue
+                  n=$((n + 1))
                   echo "Building ${name} from ${dockerfile}"
                   # [TheHub #62897] --compressed-caching=false, as in
                   # publish-frontend (TheHub #61246): kaniko otherwise holds
@@ -4093,12 +4228,16 @@ jobs:
                     --context "source/${context}" \
                     --dockerfile "source/${dockerfile}" \
                     --destination "${REGISTRY}/${name}:${SHA}" \
-                    --insecure --skip-tls-verify \
+                    --digest-file "push/$n.digest" \
+                    --no-push --oci-layout-path "$PWD/push/$n" \
                     --single-snapshot --cleanup \
                     --compressed-caching=false
                   echo "${REGISTRY}/${name}:${SHA}" >> built/images.txt
                 done < estate/builds.txt
-                echo "Built $(wc -l < built/images.txt) image(s) compose builds."
+                echo "Built $n image(s) compose builds."
+
+      - *registry_login
+      - *push_image
 
       - task: scan-images
         # 45m covered two application images. The estate's own images are
@@ -4517,6 +4656,7 @@ jobs:
             source:
               repository: gcr.io/kaniko-project/executor
               tag: v1.23.2-debug
+            version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
           inputs: [{ name: source }, { name: refresh }]
           outputs: [{ name: images }]
           run:
@@ -4611,28 +4751,39 @@ jobs:
                   exit 1
                 fi
 
+      - *registry_login
       - task: publish
         timeout: 30m
         config:
           platform: linux
-          image_resource:
-            type: registry-image
-            source:
-              repository: gcr.io/go-containerregistry/crane
-              tag: debug
-          inputs: [{ name: verdict }, { name: images }]
+          image_resource: *registry_push_tool
+          inputs: [{ name: verdict }, { name: images }, { name: registry-auth, optional: true }]
+          params: { UPLOAD_ERRORS: *upload_errors }
           run:
             path: /busybox/sh
             args:
               - -ec
               - |
+                TLS=--insecure
+                CONFIG=$(echo registry-auth/*/config.json)
+                if [ -s "$CONFIG" ]; then
+                  TLS=
+                  export DOCKER_CONFIG="$PWD/${CONFIG%/config.json}"
+                fi
                 if [ ! -s verdict/publish.txt ]; then
                   echo "No image improved; nothing to publish."
                 else
+                  if ! ODD=$(find images ! -type f ! -type d 2>/dev/null) || [ -n "$ODD" ]; then
+                    echo "::error::images is missing or holds something that is not a plain file or folder; nothing is published (TheHub #63483)"
+                    exit 1
+                  fi
                   while read -r candidate; do
                     [ -n "$candidate" ] || continue
                     name=$(printf '%s' "$candidate" | sed 's/[^A-Za-z0-9._-]/_/g')
-                    /ko-app/crane push --insecure "images/$name.tar" "$candidate"
+                    if ! /ko-app/crane push $TLS "images/$name.tar" "$candidate" 2>crane.err; then
+                      echo "::error::push of $candidate failed. What crane said, in known words only: $(grep -Eo "$UPLOAD_ERRORS" crane.err | sort -u | tr '\n' ' ')(TheHub #63483). The full text is in crane.err in this step's container (fly intercept, while it exists)."
+                      exit 1
+                    fi
                     echo "published $candidate"
                   done < verdict/publish.txt
                   echo "Adopt one by pinning its -p$(cat verdict/date) tag in compose, by review."

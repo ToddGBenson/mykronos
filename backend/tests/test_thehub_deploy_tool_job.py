@@ -203,6 +203,8 @@ PLAN = [
     ("task", "resolve-sha"),
     ("task", SUITE),
     ("task", "kaniko"),
+    ("try", ""),  # registry-login (TheHub #63483)
+    ("task", "push-image"),
     ("task", "scan-image"),
 ]
 
@@ -218,7 +220,7 @@ def _plan_order() -> list[tuple[str, str]]:
     return order
 
 
-def test_the_plan_is_checkout_images_sha_suite_kaniko_scan_in_that_order() -> None:
+def test_the_plan_is_checkout_images_sha_suite_kaniko_push_scan_in_that_order() -> None:
     assert _plan_order() == PLAN
 
 
@@ -531,6 +533,7 @@ def _run_kaniko(
     (tmp_path / "meta").mkdir(exist_ok=True)
     (tmp_path / "meta" / "sha").write_text(SHA, encoding="utf-8")
     (tmp_path / "built").mkdir(exist_ok=True)
+    (tmp_path / "push").mkdir(exist_ok=True)
     tool = tmp_path / "source" / "deploy-tool"
     tool.mkdir(parents=True, exist_ok=True)
     if dockerfile:

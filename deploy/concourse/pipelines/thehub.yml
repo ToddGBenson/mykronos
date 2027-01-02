@@ -286,6 +286,7 @@ resources:
     type: registry-image
     icon: hammer-wrench
     source: { repository: gcr.io/kaniko-project/executor, tag: v1.23.2-debug }
+    version: { digest: "sha256:c3109d5926a997b100c4343944e06c6b30a6804b2f9abe0994d3de6ef92b028e" }
 
   # Cloud posture is about the subscription, not the commit. A push does not
   # change an Azure storage account's public-access setting, and scanning on
@@ -466,6 +467,125 @@ anchors:
     type: registry-image
     source: { repository: ((registry))/mykronos/thehub-ci, tag: 1-p20261207, insecure: true }
     version: { digest: "sha256:076c661fc3c08e913fe7b7a15a26843ed9e24629273483844f9515bc76f84745" }
+
+  # -- Uploads carry a password (TheHub #63483) -----------------------------
+  #
+  # The registry takes an upload only from CI, and this pipeline's password
+  # only for this pipeline's repositories. Vault holds it at pipeline scope
+  # (`registry_push`), never at team scope, where every pipeline would read it.
+  #
+  #   * kaniko builds and never pushes. A Dockerfile's RUN lines run in
+  #     kaniko's own container, where they could read a password it held, so
+  #     it writes the image to `push/<n>` and `push-image` uploads it.
+  #     That path is given as $PWD/push/<n>: kaniko works from / and does
+  #     not resolve this one option against the directory it started in.
+  #   * `registry-login` reads the password after the build, in a container no
+  #     commit's code runs in. Its `try:` is for the days before Vault holds
+  #     the password (an unknown var errors the step): the upload then goes
+  #     without one, as it always did, and the registry decides. TheHub #63483
+  #     removes the `try:` once the registry refuses such an upload.
+  #   * The crane image is pinned by digest because it is handed the password,
+  #     and with a password crane never gets `--insecure`, which would let it
+  #     fall back to plain HTTP.
+  #   * A step that holds the password reads nothing from a build's folder
+  #     before it has refused one with anything but plain files and folders in
+  #     it. No path that a build could write down leads to the password: its
+  #     folder gets a random name after the build. The log shows no file's
+  #     content, and of crane's errors only the words in `upload_errors`,
+  #     because crane quotes an image's files in some of them.
+  upload_errors: &upload_errors "status code [0-9]{3}|UNAUTHORIZED|DENIED|NAME_(INVALID|UNKNOWN)|MANIFEST_(INVALID|UNKNOWN|UNVERIFIED|BLOB_UNKNOWN)|BLOB_(UNKNOWN|UPLOAD_INVALID|UPLOAD_UNKNOWN)|DIGEST_INVALID|SIZE_INVALID|TAG_INVALID|TOOMANYREQUESTS|UNSUPPORTED|UNAVAILABLE|UNKNOWN|connection (refused|reset|timed out)|network is unreachable|no route to host|no such host|server misbehaving|timeout|deadline exceeded|broken pipe|certificate|remote error: tls|to HTTPS client|unexpected EOF|EOF|no space left|permission denied|no such file|could not parse reference|must not contain a URL scheme|not a regular file|is a symlink|changed while opening|cannot parse hash|unsupported hash|non-hex character|hex digits|error verifying|invalid character|invalid tar header|not found in tar|no valid manifest|only a single image|could not find descriptor|consider --index|media type"
+
+  registry_push_tool: &registry_push_tool
+    type: registry-image
+    source: { repository: gcr.io/go-containerregistry/crane, tag: debug }
+    version: { digest: "sha256:e78770b31258a3846f878036d9c1f63fbe4c871f9f56990bf77fd95c013e3c1b" }
+
+  registry_login: &registry_login
+    try:
+      task: registry-login
+      tags: [thehub]
+      container_limits: {cpu: 512}
+      timeout: 10m
+      config:
+        platform: linux
+        image_resource: *registry_push_tool
+        outputs: [{ name: registry-auth }]
+        params:
+          REGISTRY: ((registry))
+          REGISTRY_USER: thehub
+          REGISTRY_PUSH: ((registry_push))
+        run:
+          path: /busybox/sh
+          args:
+            - -ec
+            - |
+              case "$REGISTRY_PUSH" in
+                "" | *[!A-Za-z0-9]*)
+                  echo "::error::registry_push in Vault is empty or not letters and digits only; the upload goes without it (TheHub #63483)"
+                  exit 1
+                  ;;
+              esac
+              umask 077
+              NAME=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
+              if [ "${#NAME}" -lt 32 ]; then
+                echo "::error::no random name for the password's folder; the upload goes without it (TheHub #63483)"
+                exit 1
+              fi
+              mkdir "registry-auth/$NAME"
+              AUTH=$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PUSH" | base64 | tr -d '\n')
+              printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" "$AUTH" > "registry-auth/$NAME/config.json"
+              echo "registry-login: the upload goes as ${REGISTRY_USER}"
+
+  # Uploads push/1, push/2, ... as REPOSITORIES, in that order. The
+  # names never come from `push`, which the build's own code could write to.
+  push_image: &push_image
+    task: push-image
+    tags: [thehub]
+    container_limits: {cpu: 512}
+    timeout: 30m
+    config:
+      platform: linux
+      image_resource: *registry_push_tool
+      inputs: [{ name: meta }, { name: push }, { name: registry-auth, optional: true }]
+      params:
+        REGISTRY: ((registry))
+        REPOSITORIES: ""
+        UPLOAD_ERRORS: *upload_errors
+      run:
+        path: /busybox/sh
+        args:
+          - -ec
+          - |
+            if ! ODD=$(find push ! -type f ! -type d 2>/dev/null) || [ -n "$ODD" ]; then
+              echo "::error::push is missing or holds something that is not a plain file or folder; nothing is uploaded (TheHub #63483)"
+              exit 1
+            fi
+            SHA=$(cat meta/sha)
+            TLS=--insecure
+            CONFIG=$(echo registry-auth/*/config.json)
+            if [ -s "$CONFIG" ]; then
+              TLS=
+              export DOCKER_CONFIG="$PWD/${CONFIG%/config.json}"
+            else
+              echo "No registry password was read. If the registry answers 401 below, Vault is sealed or holds no registry_push for this pipeline (TheHub #63483)."
+            fi
+            n=0
+            for name in $REPOSITORIES; do
+              n=$((n + 1))
+              DIGEST=$(cat "push/$n.digest")
+              HEX=${DIGEST#sha256:}
+              case "$HEX" in
+                "$DIGEST" | *[!0-9a-f]*) HEX= ;;
+              esac
+              if [ "${#HEX}" -ne 64 ] || ! grep -qF "\"$DIGEST\"" "push/$n/index.json"; then
+                echo "::error::push/$n is not the image kaniko reported for ${name}; it is not uploaded (TheHub #63483)"
+                exit 1
+              fi
+              if ! /ko-app/crane push $TLS "push/$n" "${REGISTRY}/${name}:${SHA}" 2>crane.err; then
+                echo "::error::push/$n was not uploaded as ${name}. What crane said, in known words only: $(grep -Eo "$UPLOAD_ERRORS" crane.err | sort -u | tr '\n' ' ')(TheHub #63483). The full text is in crane.err in this step's container (fly intercept, while it exists)."
+                exit 1
+              fi
+            done
 
   # -- #59976: apt on this host reaches Debian over IPv6 only ---------------
   #
@@ -6060,6 +6180,7 @@ jobs:
         config:
           platform: linux
           inputs: [{ name: source }, { name: meta }]
+          outputs: [{ name: push }]
           params:
             REGISTRY: ((registry))
           run:
@@ -6162,12 +6283,14 @@ jobs:
                   --build-arg "HUB_BUILD_DIRTY=clean" \
                   --destination "${REGISTRY}/thehub:${SHA}" \
                   --digest-file meta/digest \
-                  --insecure --skip-tls-verify \
+                  --no-push --oci-layout-path "$PWD/push/1" \
                   --single-snapshot \
                   --compressed-caching=false
                 # The digest container-tiers' verdict will name (#62421), printed
                 # as the one line TheHub's risk_gate.py digest-verdict reads:
-                # `pushed <ref>/thehub:<sha> at sha256:<64 hex>`.
+                # `pushed <ref>/thehub:<sha> at sha256:<64 hex>`. push-image does
+                # the upload (TheHub #63483), and the line is read only from a
+                # build that succeeded, upload included.
                 #
                 # [TheHub #62515] Shell builtins only from here on. Kaniko builds
                 # into this container's own root filesystem, and a multi-stage
@@ -6191,7 +6314,11 @@ jobs:
                     exit 1
                     ;;
                 esac
+                echo "$DIGEST" > push/1.digest
                 echo "pushed ${REGISTRY}/thehub:${SHA} at ${DIGEST}"
+      - *registry_login
+      - <<: *push_image
+        params: { REPOSITORIES: thehub }
 
   # -- `deploy-tool`: build deploy-tool/ and push estate/stack-deploy (TheHub #63480)
   #
@@ -6392,7 +6519,7 @@ jobs:
         config:
           platform: linux
           inputs: [{ name: source }, { name: meta }]
-          outputs: [{ name: built }]
+          outputs: [{ name: built }, { name: push }]
           params:
             REGISTRY: ((registry))
           run:
@@ -6415,9 +6542,10 @@ jobs:
                 # revision label, defaults it to `unknown`, and the runbook's
                 # install check reads it (review B2 of TheHub #63480). The
                 # --label sets the same revision, so the label is right
-                # whichever of the two kaniko applies last. The last three
-                # flags are `build`'s: plain HTTP to the registry, one snapshot,
-                # and --compressed-caching=false (TheHub #61246, #62896), or
+                # whichever of the two kaniko applies last. The last four
+                # flags are `build`'s: no push, one snapshot (push-image
+                # uploads the layout, TheHub #63483), and
+                # --compressed-caching=false (TheHub #61246, #62896), or
                 # kaniko holds each layer compressed in memory and is SIGKILLed
                 # at the snapshot. Flags only between the continuations below:
                 # a comment inside a continued command is joined onto it.
@@ -6428,7 +6556,7 @@ jobs:
                   --label "org.opencontainers.image.revision=${SHA}" \
                   --destination "$REF" \
                   --digest-file built/digest \
-                  --insecure --skip-tls-verify \
+                  --no-push --oci-layout-path "$PWD/push/1" \
                   --single-snapshot \
                   --compressed-caching=false
                 # [TheHub #62515] Shell builtins only from here on: kaniko
@@ -6448,7 +6576,12 @@ jobs:
                     exit 1
                     ;;
                 esac
+                echo "$DIGEST" > push/1.digest
                 echo "kaniko: built ${REF} (${DIGEST}); scan-image prints its digest line if the scan passes"
+
+      - *registry_login
+      - <<: *push_image
+        params: { REPOSITORIES: estate/stack-deploy }
 
       - task: scan-image
         tags: [thehub]
@@ -10829,15 +10962,15 @@ jobs:
                   *) echo "verdict: $VERDICT" ;;
                 esac
 
+      - *registry_login
       - task: publish
         container_limits: {cpu: 512}
         timeout: 30m
         config:
           platform: linux
-          image_resource:
-            type: registry-image
-            source: { repository: gcr.io/go-containerregistry/crane, tag: debug }
-          inputs: [{ name: verdict }, { name: images }]
+          image_resource: *registry_push_tool
+          inputs: [{ name: verdict }, { name: images }, { name: registry-auth, optional: true }]
+          params: { UPLOAD_ERRORS: *upload_errors }
           run:
             path: /busybox/sh
             args:
@@ -10881,16 +11014,29 @@ jobs:
                 # re-pin to adopt), or every candidate collided, so nothing this
                 # run built and judged is offered. A partial collision publishes
                 # the rest and stays green, loudly.
+                if ! ODD=$(find images ! -type f ! -type d 2>/dev/null) || [ -n "$ODD" ]; then
+                  echo "::error::images is missing or holds something that is not a plain file or folder; nothing is published (TheHub #63483)"
+                  exit 1
+                fi
+                TLS=--insecure
+                CONFIG=$(echo registry-auth/*/config.json)
+                if [ -s "$CONFIG" ]; then
+                  TLS=
+                  export DOCKER_CONFIG="$PWD/${CONFIG%/config.json}"
+                fi
+                # crane's own text goes to one file per candidate, so that a later
+                # one does not overwrite what an error below points to.
                 TAB=$(printf '\t')
-                pushed=0; unchanged=0; collided=0; unverified=0
+                n=0; pushed=0; unchanged=0; collided=0; unverified=0
                 while IFS="$TAB" read -r current candidate context args; do
                   [ -n "$candidate" ] || continue
+                  n=$((n + 1))
                   name=$(printf '%s' "$candidate" | sed 's/[^A-Za-z0-9._-]/_/g')
-                  if ! want=$(/ko-app/crane digest --tarball "images/$name.tar" </dev/null); then
-                    echo "::error::could not read the digest of the built tarball for $candidate"
+                  if ! want=$(/ko-app/crane digest --tarball "images/$name.tar" </dev/null 2>"crane.$n.err"); then
+                    echo "::error::could not read the digest of the built tarball for $candidate. What crane said, in known words only: $(grep -Eo "$UPLOAD_ERRORS" "crane.$n.err" | sort -u | tr '\n' ' ')(TheHub #63483). The full text is in crane.$n.err in this step's container (fly intercept, while it exists)."
                     exit 1
                   fi
-                  if have=$(/ko-app/crane digest --insecure "$candidate" 2>lookup.err </dev/null); then
+                  if have=$(/ko-app/crane digest $TLS "$candidate" 2>"crane.$n.err" </dev/null); then
                     if [ "$have" = "$want" ]; then
                       echo "present, unchanged: $candidate@$have"
                       unchanged=$((unchanged + 1))
@@ -10903,16 +11049,16 @@ jobs:
                   # crane's error lines carry the whole ref, so a bare 404 would
                   # match a tag such as -p20260404 on any failure: match the
                   # status text, never the digits.
-                  if ! grep -Eq 'MANIFEST_UNKNOWN|NAME_UNKNOWN|status code 404' lookup.err; then
-                    echo "::error::could not look up $candidate; not pushed: $(head -c 300 lookup.err)"
+                  if ! grep -Eq 'MANIFEST_UNKNOWN|NAME_UNKNOWN|status code 404' "crane.$n.err"; then
+                    echo "::error::could not look up $candidate; not pushed. What crane said, in known words only: $(grep -Eo "$UPLOAD_ERRORS" "crane.$n.err" | sort -u | tr '\n' ' ')(TheHub #63483). The full text is in crane.$n.err in this step's container (fly intercept, while it exists)."
                     unverified=$((unverified + 1))
                     continue
                   fi
-                  if /ko-app/crane push --insecure "images/$name.tar" "$candidate" </dev/null; then
+                  if /ko-app/crane push $TLS "images/$name.tar" "$candidate" </dev/null 2>"crane.$n.err"; then
                     echo "pushed $candidate@$want"
                     pushed=$((pushed + 1))
                   else
-                    echo "::error::push of $candidate failed"
+                    echo "::error::push of $candidate failed. What crane said, in known words only: $(grep -Eo "$UPLOAD_ERRORS" "crane.$n.err" | sort -u | tr '\n' ' ')(TheHub #63483). The full text is in crane.$n.err in this step's container (fly intercept, while it exists)."
                     unverified=$((unverified + 1))
                   fi
                 done < verdict/plan.tsv

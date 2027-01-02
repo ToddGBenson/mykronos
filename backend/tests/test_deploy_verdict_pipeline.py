@@ -102,6 +102,7 @@ def run_kaniko(tmp_path: Path, job: str, *, digest: str, rc: int = 0) -> tuple[i
     (tmp_path / "meta").mkdir(exist_ok=True)
     (tmp_path / "meta" / "sha").write_text(SHA, encoding="utf-8")
     (tmp_path / "built").mkdir(exist_ok=True)
+    (tmp_path / "push").mkdir(exist_ok=True)
     script = _script(job, "kaniko")
     assert EXECUTOR in script
     out = subprocess.run(
