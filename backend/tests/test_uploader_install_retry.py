@@ -53,7 +53,8 @@ PARAM = "MYKRONOS_INSTALL_UPLOADER"
 # upload-psscriptanalyzer, dependencies' osv-scanner and sbom-and-evidence and
 # containers' upload run on the ci-scan image, which carries the uploader, and
 # check its baked ref instead of installing it.
-CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 12, "personal-soc.yml": 7}
+# thehub.yml 12 -> 11 (TheHub #63493): unit's upload-unit, for the same reason.
+CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 11, "personal-soc.yml": 7}
 
 #: The only tasks that may declare `infra`, and why each is safe: each runs
 #: before anything in its job reaches a verdict, so a failed install there means
@@ -80,7 +81,8 @@ INFRA_TASKS = {
 OOM_TASKS = {
     ("thehub.yml", "unit", "pytest"),
     # TheHub #62325: the same task on a linux worker; `pytest` above is its
-    # copy on this host. Neither installs the uploader now; upload-unit does.
+    # copy on this host. Neither installs the uploader, and nor does
+    # upload-unit (TheHub #63493): its image carries it.
     ("thehub.yml", "unit", "pytest-on-linux"),
     ("thehub.yml", "post-merge", "grade"),
     # TheHub #61321: the deploy's tiers in the commit's image. It installs no
@@ -129,6 +131,12 @@ HOST_CHECK_TASKS = {
         for job in ("pr-gates", "gate-smoke", "container-tiers", "unit")
     ),
 }
+
+#: TheHub #63493. The hook on unit's upload. It follows a verdict, and writes
+#: infra/reason only when that verdict is green (ran/rc 0 for this host's
+#: commit) and the upload failed: a failed test is never laundered.
+#: test_thehub_unit_upload.py runs it both ways.
+NOT_ON_RECORD_TASKS = {("thehub.yml", "unit", "unit-not-on-record")}
 
 #: TheHub #62433. A newer develop merge supersedes this build: the check runs
 #: right before each chain job's heavy step, so nothing in the job has reached
@@ -361,7 +369,7 @@ def test_only_tasks_before_any_verdict_declare_infra() -> None:
     }
     assert declared == (
         INFRA_TASKS | OOM_TASKS | LINUX_ABSENT_TASKS | HOST_CHECK_TASKS | SUPERSEDED_TASKS
-        | CI_SCAN_CHECK_TASKS
+        | CI_SCAN_CHECK_TASKS | NOT_ON_RECORD_TASKS
     )
 
 

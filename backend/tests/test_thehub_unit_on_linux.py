@@ -125,7 +125,9 @@ def test_the_upload_runs_on_this_host_with_this_hosts_commit() -> None:
     uploads = [s for s in _steps(_unit()["plan"]) if "mykronos.upload" in str(s.get("config"))]
     assert [s.get("task") for s in uploads] == ["upload-unit"]
     (step,) = uploads
-    assert step.get("tags") == ["thehub"], "the upload must run on this host"
+    # No tag is this host's other worker, where the gets put the checkout and
+    # the image (TheHub #63493); `linux` workers take tagged steps only.
+    assert not step.get("tags"), "the upload must run on this host, beside its volumes"
     assert "MYKRONOS_TOKEN" in (step.get("params") or {})
     names = {i["name"] for i in step["config"]["inputs"]}
     assert {"source", "results", "ran", "commit"} <= names, names
@@ -362,9 +364,9 @@ def test_linux_verdict_without_host_fallback_is_unchanged(tmp_path: Path) -> Non
 
 
 def _upload_gate() -> str:
-    """upload-unit's lines up to the uploader install: the decision to send."""
+    """upload-unit's lines up to its first phase: the decision to send."""
     lines = _script(_task("upload-unit")).splitlines()
-    end = next(i for i, ln in enumerate(lines) if "MYKRONOS_INSTALL_UPLOADER" in ln)
+    end = next(i for i, ln in enumerate(lines) if ln.lstrip().startswith("phase "))
     return "\n".join(lines[:end])
 
 
@@ -391,14 +393,8 @@ def test_upload_unit_sends_only_a_checked_report(
         (tmp_path / "ran" / "rc").write_text(rc + "\n", encoding="ascii")
     if report:
         (tmp_path / "results" / "unit.xml").write_text("<testsuites/>\n", encoding="ascii")
-    stubs = tmp_path / "bin"
-    stubs.mkdir()
-    (stubs / "apt-get").write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
-    (stubs / "apt-get").chmod(0o755)
-    script = _upload_gate().replace("/etc/apt/apt.conf.d/", f"{tmp_path.as_posix()}/")
     proc = subprocess.run(
-        [_sh(), "-ec", f"{script}\necho SENDING"], cwd=tmp_path,
-        env={**os.environ, "PATH": f"{stubs.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}"},
+        [_sh(), "-ec", f"{_upload_gate()}\necho SENDING"], cwd=tmp_path,
         capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
