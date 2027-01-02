@@ -343,9 +343,11 @@ def test_every_apt_task_forces_ipv4_first() -> None:
         f"Found: {inspected}"
     )
     # TheHub #62689: 51 -> 46, five scripts moved to the pre-baked ci-scan image.
-    assert sum(inspected.values()) >= 45, (
+    # TheHub #63493: 46 -> 44, unit's upload-unit and api-inventory's
+    # report-inventory did too.
+    assert sum(inspected.values()) >= 44, (
         f"Only {sum(inspected.values())} apt-running scripts were found, against "
-        "46 since TheHub #62689. A drop that large is discovery breaking, not "
+        "44 since TheHub #63493. A drop that large is discovery breaking, not "
         f"lanes being removed. Found: {inspected}"
     )
 

@@ -47,6 +47,8 @@ LANES = {
     ("thehub", "sast"): {"semgrep", "upload-psscriptanalyzer"},
     ("thehub", "dependencies"): {"osv-scanner", "sbom-and-evidence"},
     ("thehub", "containers"): {"upload"},
+    # TheHub #63493: its upload alone; the check runs in TheHub's own image.
+    ("thehub", "api-inventory"): {"report-inventory"},
 }
 PIPELINE_NAMES = ("thehub",)
 #: Runs `Install-Module` on the pwsh image: not apt/apk/pip, a follow-up.

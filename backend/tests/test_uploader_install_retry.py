@@ -53,7 +53,9 @@ PARAM = "MYKRONOS_INSTALL_UPLOADER"
 # upload-psscriptanalyzer, dependencies' osv-scanner and sbom-and-evidence and
 # containers' upload run on the ci-scan image, which carries the uploader, and
 # check its baked ref instead of installing it.
-CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 12, "personal-soc.yml": 7}
+# thehub.yml 12 -> 10 (TheHub #63493): unit's upload-unit and api-inventory's
+# report-inventory, for the same reason.
+CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 10, "personal-soc.yml": 7}
 
 #: The only tasks that may declare `infra`, and why each is safe: each runs
 #: before anything in its job reaches a verdict, so a failed install there means
@@ -80,7 +82,8 @@ INFRA_TASKS = {
 OOM_TASKS = {
     ("thehub.yml", "unit", "pytest"),
     # TheHub #62325: the same task on a linux worker; `pytest` above is its
-    # copy on this host. Neither installs the uploader now; upload-unit does.
+    # copy on this host. Neither installs the uploader, and nor does
+    # upload-unit (TheHub #63493): its image carries it.
     ("thehub.yml", "unit", "pytest-on-linux"),
     ("thehub.yml", "post-merge", "grade"),
     # TheHub #61321: the deploy's tiers in the commit's image. It installs no
@@ -128,6 +131,16 @@ HOST_CHECK_TASKS = {
         ("thehub.yml", job, "linux-verdict")
         for job in ("pr-gates", "gate-smoke", "container-tiers", "unit")
     ),
+}
+
+#: TheHub #63493. The hooks on unit's upload and on api-inventory's. Each
+#: follows a verdict, and writes infra/reason only when that verdict is green
+#: (ran/rc 0 for this host's commit; checked/rc 0) and the upload failed: a
+#: failed test or a drift is never laundered. test_thehub_unit_upload.py and
+#: test_thehub_api_inventory_upload.py run them both ways.
+NOT_ON_RECORD_TASKS = {
+    ("thehub.yml", "unit", "unit-not-on-record"),
+    ("thehub.yml", "api-inventory", "inventory-not-on-record"),
 }
 
 #: TheHub #62433. A newer develop merge supersedes this build: the check runs
@@ -361,7 +374,7 @@ def test_only_tasks_before_any_verdict_declare_infra() -> None:
     }
     assert declared == (
         INFRA_TASKS | OOM_TASKS | LINUX_ABSENT_TASKS | HOST_CHECK_TASKS | SUPERSEDED_TASKS
-        | CI_SCAN_CHECK_TASKS
+        | CI_SCAN_CHECK_TASKS | NOT_ON_RECORD_TASKS
     )
 
 

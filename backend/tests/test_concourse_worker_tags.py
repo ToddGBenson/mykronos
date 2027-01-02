@@ -77,6 +77,16 @@ PLACEMENT: dict[str, frozenset[str]] = {
     "personal-soc": frozenset(),
 }
 
+# Plan tasks of a heavy job that carry no tag on purpose (TheHub #63493): an
+# upload with no memory budget, on the worker whose `get` holds its image.
+# With the job's tag that image is streamed to the other worker inside the
+# task's own `timeout:` (205 of 600 s in thehub/api-inventory 203.1). The
+# uploads of containers and unit are untagged for the same reason; they are
+# hooks, which the placement check never looks at.
+UNTAGGED_UPLOADS: frozenset[tuple[str, str, str]] = frozenset(
+    {("thehub", "api-inventory", "report-inventory")}
+)
+
 # The remote workers' tag: what install-concourse-worker.sh registers them with.
 REMOTE_TAG = "linux"
 INSTALLER = CONCOURSE / "linux-worker" / "install-concourse-worker.sh"
@@ -298,16 +308,28 @@ def test_the_heavy_jobs_are_found() -> None:
 
 @pytest.mark.parametrize("pipeline", PIPELINES)
 def test_every_task_of_a_heavy_job_names_its_pipelines_placement(pipeline: str) -> None:
-    """Except the REMOTE_COMPUTE tasks, which the remote-worker tests below place."""
+    """Except the REMOTE_COMPUTE tasks, which the remote-worker tests below
+    place, and UNTAGGED_UPLOADS, held by the test after this one."""
     want = PLACEMENT[pipeline]
     wrong = [
         f"{job['name']}/{task['task']}: tags {sorted(task.get('tags') or [])}"
         for job in _heavy_jobs(pipeline)
         for task in _tasks(job.get("plan"))
-        if (pipeline, job["name"], task["task"]) not in REMOTE_COMPUTE
+        if (pipeline, job["name"], task["task"]) not in REMOTE_COMPUTE | UNTAGGED_UPLOADS
         and frozenset(task.get("tags") or []) != want
     ]
     assert not wrong, f"{pipeline} heavy tasks must carry tags {sorted(want)}: {wrong}"
+
+
+@pytest.mark.parametrize("where", sorted(UNTAGGED_UPLOADS), ids="/".join)
+def test_an_untagged_upload_is_only_an_upload_beside_its_image(where: tuple[str, str, str]) -> None:
+    """Nothing heavy gets out of the placement rule by being listed there."""
+    (task,) = [t for t in _tasks(_job(where)["plan"]) if t["task"] == where[2]]
+    assert not task.get("tags"), "then it needs no exception"
+    assert "MEMORY_BUDGET_MB" not in (task.get("params") or {})
+    assert "python -m mykronos.upload" in task["config"]["run"]["args"][-1]
+    (get,) = [s for s in _job(where)["plan"] if s.get("get") == task.get("image")]
+    assert not get.get("tags"), "its image is not on the untagged worker"
 
 
 # ── the remote `linux` workers (TheHub #61659, D-181) ─────────────────────

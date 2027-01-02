@@ -645,6 +645,9 @@ anchors:
   # osv-scanner run this check FIRST and declare it. The later tasks (sast's
   # upload-psscriptanalyzer, sbom-and-evidence, containers' upload, which
   # follows trivy) declare none and say so: their check reports failure.
+  # unit's upload-unit and api-inventory's report-inventory declare none
+  # either: a not-on-record hook on each marks a green result that is not on
+  # record, this check's refusal included.
   # test_ci_scan_image.py holds where it runs.
   check_baked_uploader: &check_baked_uploader |
     set -u
@@ -1089,15 +1092,20 @@ anchors:
   # The run and the copy are one task: one script, one soft timeout, one
   # memory guard. The upload and every report stay on this host; the
   # verdict is bound to the commit `export_tree` wrote. Copied from
-  # mykronos.yml's anchor of the same name, with this host's tag.
+  # mykronos.yml's anchor of the same name, with this host's tag. The image is
+  # linux_verdict's, which this worker already holds: a `get` of python is on
+  # the other worker, and streaming it here took 227 s of this step's 5m in
+  # build 582. Past the cap the whole suite runs again (TheHub #63493).
   linux_finished: &linux_finished
     task: linux-finished
     tags: [thehub]
     container_limits: {cpu: 512}
     timeout: 5m
-    image: python
     config:
       platform: linux
+      image_resource:
+        type: registry-image
+        source: { repository: curlimages/curl, tag: "8.11.1" }
       inputs: [{ name: ran, optional: true }]
       run:
         path: sh
@@ -4853,6 +4861,9 @@ jobs:
         trigger: true
       - get: python
         attempts: *retry_fetch
+      # [TheHub #63493] upload-unit's image: git and the uploader, baked in.
+      - get: ci-scan
+        attempts: *retry_fetch
       - <<: *preflight
         tags: [thehub]
       # D-136: `Concourse / thehub` goes in_progress on this commit.
@@ -5796,12 +5807,20 @@ jobs:
         # verdict and whatever it was: a red suite still reports, as it did
         # when the upload sat before the exit in one task. Only a result
         # linux-verdict accepts is sent (it checks the same files).
+        #
+        # [TheHub #63493] Seven green suites (builds 555 to 582.1) were lost
+        # here to the 15m cap, and nothing had hung: on a slow evening the
+        # step spent it streaming the python image and the checkout to
+        # worker-2, then on apt and pip, and had seconds left for an upload
+        # that takes 2 to 44 s. So it is untagged, on the worker the gets put
+        # both volumes on, and its image carries git and the uploader. With
+        # the `thehub` tag ci-scan would be streamed instead, and it is the
+        # bigger image (402 s to sast's semgrep the same night).
         ensure:
           task: upload-unit
-          tags: [thehub]
           container_limits: {cpu: 512}
           timeout: 15m
-          image: python
+          image: ci-scan
           params: *mykronos_env
           config:
             platform: linux
@@ -5831,18 +5850,26 @@ jobs:
                   fi
                   if ! ls results/*.xml >/dev/null 2>&1; then
                     echo "Not uploaded: unit/pytest exited ${rc} before pytest wrote a report."
+                    # [TheHub #63493] Green with nothing to record is not green.
+                    [ "$rc" -ne 0 ] || exit 1
                     exit 0
                   fi
-                  # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                  # route is dead, so this must land before apt opens a socket. See the
-                  # note at the top of `anchors:`.
-                  echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                  apt-get update -qq && apt-get install -y -qq git >/dev/null
-                  bash -c "$MYKRONOS_INSTALL_UPLOADER"
+                  # [TheHub #63493] Each phase says when it starts and ends and
+                  # has a limit of its own, so the log names the one that hung;
+                  # the step's cap is only the backstop. INT, not TERM: the
+                  # uploader then still closes its scan run as failed.
+                  phase() {
+                    name="$1"; limit="$2"; shift 2; phase_rc=0
+                    echo "upload-unit: ${name} starts $(date -u +%Y-%m-%dT%H:%M:%SZ) (limit ${limit}s)"
+                    timeout -s INT -k 30 "$limit" "$@" || phase_rc=$?
+                    echo "upload-unit: ${name} ends $(date -u +%Y-%m-%dT%H:%M:%SZ) (exit ${phase_rc})"
+                    return "$phase_rc"
+                  }
+                  phase check-uploader 60 bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
                   python -c "import json,importlib.metadata as m;t=m.distribution('mykronos').read_text('direct_url.json');print('mykronos uploader @', json.loads(t).get('vcs_info',{}).get('commit_id','unknown')[:12] if t else '(local install)')" || echo "mykronos uploader @ (could not resolve)"
                   cd source/backend
                   upload_rc=0
-                  MYKRONOS_JOB=unit python -m mykronos.upload \
+                  phase upload 600 env MYKRONOS_JOB=unit python -m mykronos.upload \
                     --capability unit --tool junit \
                     --results-path ../../results \
                     --ingestion-url "$MYKRONOS_URL" --token "$MYKRONOS_TOKEN" \
@@ -5861,6 +5888,43 @@ jobs:
                     echo "::error::Uploading the unit results to Mykronos failed (exit $upload_rc) - this run is NOT on record there."
                     exit "$upload_rc"
                   fi
+          # [TheHub #63493] A green suite whose results did not arrive is an
+          # outage, not a failed test, whatever stopped the upload: its cap, a
+          # refusal, a stale image or a lost worker. This says so where every
+          # reporter reads it (see linux_absent): TheHub hears `errored`, the
+          # check `cancelled`, and the job stays red, because the step it hangs
+          # off failed. Only ran/rc 0 for this host's commit writes a reason, so
+          # a failed test keeps its verdict. Untagged, as the upload is.
+          on_failure: &unit_not_on_record
+            task: unit-not-on-record
+            container_limits: {cpu: 512}
+            timeout: 2m
+            config:
+              platform: linux
+              image_resource:
+                type: registry-image
+                source: { repository: curlimages/curl, tag: "8.11.1" }
+              inputs:
+                - { name: commit }
+                - { name: ran, optional: true }
+                - { name: infra, optional: true }
+              outputs: [{ name: infra }]
+              run:
+                path: sh
+                args:
+                  - -ec
+                  - |
+                    rc="$(head -c 16 ran/rc 2>/dev/null | tr -d '[:space:]' || true)"
+                    want="$(head -c 64 commit/sha 2>/dev/null | tr -d '[:space:]' || true)"
+                    got="$(head -c 64 ran/commit 2>/dev/null | tr -d '[:space:]' || true)"
+                    if [ "$rc" != 0 ] || [ -z "$want" ] || [ "$got" != "$want" ]; then
+                      echo "The suite did not pass on ${want:-this commit} (exit ${rc:-none}); its own verdict stands."
+                      exit 0
+                    fi
+                    reason="INFRASTRUCTURE, NOT A VERDICT: every test passed on ${want} (unit/pytest exited 0), but the results are NOT on record in MyKronos: upload-unit failed or ran out of time, and its log names the phase. No test failed; re-run the job."
+                    echo "::error:: ${reason}"
+                    printf '%s\n' "$reason" > infra/reason
+          on_error: *unit_not_on_record
 
   # == Stage 2: build =======================================================
   #
@@ -8355,10 +8419,14 @@ jobs:
         passed: [build]
       - get: python
         attempts: *retry_fetch
+      # [TheHub #63493] report-inventory's image: the uploader, baked in.
+      - get: ci-scan
+        attempts: *retry_fetch
       - get: image-fetcher
         attempts: *retry_fetch
       # Tagged: memory-guard's budget makes this a heavy job, and every
       # task of one runs on this host (test_concourse_worker_tags.py).
+      # report-inventory is the exception, and says why.
       - <<: *preflight
         tags: [thehub]
       - <<: *export_tree
@@ -8452,17 +8520,23 @@ jobs:
                     no_verdict "$rc" "NO VERDICT: api-inventory-ephemeral.sh exited ${rc} without checking the API (2 is a refusal: see the task's output)." ;;
                 esac
                 printf '%s\n' "$rc" > ../checked/rc
+      # [TheHub #63493] The same repair as unit's upload-unit. Build 203.1's
+      # check passed, and this step was then cut off at its 10m cap: 205 s
+      # streaming the python image to worker-2, 81 s of apt, and pip still
+      # running after 314 s, for an upload that takes seconds. So it is
+      # untagged, on the worker the get put its image on, and the image
+      # carries the uploader. No checkout either: the junit adapter never
+      # opens the workspace, and `tree`, made on worker-2, would be streamed
+      # here instead. `commit` and `checked` are small.
       - task: report-inventory
-        tags: [thehub]
         container_limits: {cpu: 512}
         timeout: 10m
-        image: python
-        input_mapping: { source: tree }
+        image: ci-scan
         params:
           <<: *mykronos_env
         config:
           platform: linux
-          inputs: [{ name: source }, { name: commit }, { name: checked }]
+          inputs: [{ name: commit }, { name: checked }]
           outputs: [{ name: results }]
           run:
             path: bash
@@ -8473,13 +8547,17 @@ jobs:
                 COMMIT_SHA="$(tr -d '[:space:]' < commit/sha)"
                 rc="$(tr -dc '0-9' < checked/rc)"
                 test -n "$rc" || { echo "::error::check-inventory handed over no exit code."; exit 1; }
-                # #59976: apt resolves deb.debian.org to IPv6 only on this host and the
-                # route is dead, so this must land before apt opens a socket. See the
-                # note at the top of `anchors:`. git is for the uploader's
-                # `pip install git+https://...`.
-                echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99force-ipv4
-                apt-get update -qq && apt-get install -y -qq git >/dev/null
-                cd source
+                # [TheHub #63493] Each phase says when it starts and ends and has
+                # a limit of its own, so the log names the one that hung (see
+                # upload-unit, which also says why INT).
+                phase() {
+                  name="$1"; limit="$2"; shift 2; phase_rc=0
+                  echo "report-inventory: ${name} starts $(date -u +%Y-%m-%dT%H:%M:%SZ) (limit ${limit}s)"
+                  timeout -s INT -k 30 "$limit" "$@" || phase_rc=$?
+                  echo "report-inventory: ${name} ends $(date -u +%Y-%m-%dT%H:%M:%SZ) (exit ${phase_rc})"
+                  return "$phase_rc"
+                }
+                phase check-uploader 60 bash -c "$MYKRONOS_CHECK_BAKED_UPLOADER"
 
                 # PS-1: this lane ran on every deploy and told Mykronos
                 # nothing. It reported its stage to TheHub's own lifecycle and
@@ -8490,18 +8568,17 @@ jobs:
                 # (`adapters/registry.py`), and quality stages record a run and
                 # never a finding (D-046). Only a verdict reaches here:
                 # `check-inventory` stops the job on anything else.
-                bash -c "$MYKRONOS_INSTALL_UPLOADER"
-                python -m mykronos.junit_stage \
-                  --out ../results/api-inventory.xml --suite api-inventory \
-                  --case "inventory:${rc}:../checked/inventory.txt"
+                phase make-report 60 python -m mykronos.junit_stage \
+                  --out results/api-inventory.xml --suite api-inventory \
+                  --case "inventory:${rc}:checked/inventory.txt"
                 upload_rc=0
-                MYKRONOS_JOB=api-inventory python -m mykronos.upload \
+                phase upload 240 env MYKRONOS_JOB=api-inventory python -m mykronos.upload \
                   --capability qa --tool junit \
-                  --results-path ../results \
+                  --results-path results \
                   --ingestion-url "$MYKRONOS_URL" --token "$MYKRONOS_TOKEN" \
                   --repo ToddGBenson/TheHub \
                   --commit-sha "$COMMIT_SHA" \
-                  --branch "$SCANNED_BRANCH" --workspace "$PWD" \
+                  --branch "$SCANNED_BRANCH" \
                   --severity-threshold low --blocking false || upload_rc=$?
 
                 # Reported either way, then the inventory decides the job.
@@ -8516,6 +8593,40 @@ jobs:
                   echo "::error::Uploading the api-inventory results to Mykronos failed (exit $upload_rc) - this run is NOT on record there."
                   exit "$upload_rc"
                 fi
+        # [TheHub #63493] As unit's unit-not-on-record: an inventory that
+        # matched and did not reach MyKronos is an outage, not a drift. TheHub
+        # hears `errored`, and the job stays red, because the step this hangs
+        # off failed. Only checked/rc 0 writes a reason, so a drift keeps its
+        # verdict.
+        on_failure: &inventory_not_on_record
+          task: inventory-not-on-record
+          container_limits: {cpu: 512}
+          timeout: 2m
+          config:
+            platform: linux
+            image_resource:
+              type: registry-image
+              source: { repository: curlimages/curl, tag: "8.11.1" }
+            inputs:
+              - { name: commit }
+              - { name: checked, optional: true }
+              - { name: infra, optional: true }
+            outputs: [{ name: infra }]
+            run:
+              path: sh
+              args:
+                - -ec
+                - |
+                  rc="$(head -c 16 checked/rc 2>/dev/null | tr -d '[:space:]' || true)"
+                  sha="$(head -c 64 commit/sha 2>/dev/null | tr -d '[:space:]' || true)"
+                  if [ "$rc" != 0 ]; then
+                    echo "The inventory check did not pass (exit ${rc:-none}); its own verdict stands."
+                    exit 0
+                  fi
+                  reason="INFRASTRUCTURE, NOT A VERDICT: the committed inventory matches the API of ${sha:-this commit} (check-inventory exited 0), but the result is NOT on record in MyKronos: report-inventory failed or ran out of time, and its log names the phase. Nothing has drifted; re-run the job."
+                  echo "::error:: ${reason}"
+                  printf '%s\n' "$reason" > infra/reason
+        on_error: *inventory_not_on_record
   # -- Functional: the deployed demo, as a visitor reaches it ------------------
   #
   # MyKronos defines `functional` and TheHub never reported one: the lake held
