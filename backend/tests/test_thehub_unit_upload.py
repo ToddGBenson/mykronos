@@ -182,9 +182,13 @@ def test_each_phase_says_when_it_starts_and_ends(tmp_path: Path) -> None:
 
 
 def test_an_upload_that_hangs_is_cut_off_and_named(tmp_path: Path) -> None:
+    """124 from GNU `timeout`, which the image's Debian has. The CI runner's
+    Ubuntu 26.04 has another `timeout`, which answered 137 after the same
+    second: cut off and named all the same."""
     r = _run_upload(tmp_path, limit=1, STUB_HANG="1")
-    assert r.returncode == 124, r.stdout + r.stderr
-    assert re.search(rf"(?m)^upload-unit: upload ends {STAMP} \(exit 124\)$", r.stdout), r.stdout
+    assert r.returncode in (124, 137), r.stdout + r.stderr
+    ends = rf"(?m)^upload-unit: upload ends {STAMP} \(exit {r.returncode}\)$"
+    assert re.search(ends, r.stdout), r.stdout
     assert "NOT on record" in r.stdout
 
 
