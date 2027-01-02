@@ -32,7 +32,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.pipeline_steps import find, flat
+from tests.pipeline_steps import find, flat, job_plan
 
 PIPELINE = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 JOB = "pr-gates"
@@ -49,7 +49,7 @@ def _job() -> dict[str, Any]:
 
 def _wrapper() -> dict[str, Any]:
     """The top-level plan step that holds the api-inventory task."""
-    (step,) = [s for s in _job()["plan"]
+    (step,) = [s for s in job_plan(_job())
                if s.get("do") and any(t.get("task") == TASK for t in s["do"])]
     return step
 
@@ -105,7 +105,7 @@ def test_the_serialized_job_names_the_develop_image_exactly_where_pinned() -> No
 
 
 def test_exactly_one_develop_image_is_named_and_fetched() -> None:
-    plan = _job()["plan"]
+    plan = job_plan(_job())
     steps = flat(plan)
     assert [s.get("task") for s in steps if s.get("task") == "fetch-image"] == ["fetch-image"]
     builts = [s for s in plan if s.get("get") == "built"]
@@ -116,7 +116,9 @@ def test_exactly_one_develop_image_is_named_and_fetched() -> None:
     assert not built.get("trigger"), "a develop build never triggers a pull request check"
     # Hooks included (Fable's delta on #1285: a load_var in a hook was caught
     # only by the registry count).
-    assert [s["load_var"] for s in _all_steps() if s.get("load_var")] == ["built_sha"]
+    # [TheHub #63296] Plus `judge`, pick's list the judging steps run across:
+    # a file pick wrote, never an image.
+    assert [s["load_var"] for s in _all_steps() if s.get("load_var")] == ["judge", "built_sha"]
     assert sum(1 for s in plan if s.get("get") == "image-fetcher") == 1
 
 
@@ -152,7 +154,7 @@ def test_the_image_fetch_holds_no_credential_either() -> None:
 def test_the_remote_step_is_wrapped_like_the_gates() -> None:
     """A linux worker that never ran it is an outage, not a verdict
     (linux_absent), and this host checks what it wrote (linux-verdict)."""
-    plan = _job()["plan"]
+    plan = job_plan(_job())
     wrapper = _wrapper()
     assert wrapper["on_failure"]["task"] == "linux-worker-absent"
     assert wrapper["on_error"]["task"] == "linux-worker-absent"

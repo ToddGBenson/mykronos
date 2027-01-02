@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.pipeline_steps import find
+from tests.pipeline_steps import find, job_plan
 
 PIPELINE = Path(__file__).resolve().parents[2] / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 NODE_VERSION = "24.22.3"
@@ -61,7 +61,7 @@ def test_fetch_node_runs_first_in_the_wrapper_that_holds_gates(job: str) -> None
     """In the same timed `do:` as `gates`, ahead of it: a download that fails
     stops the `do:` before gates writes ran/rc, so `linux_absent` reads it as
     infrastructure (cancelled, asked again), never a red verdict."""
-    wrapper = next(s for s in _job(job)["plan"]
+    wrapper = next(s for s in job_plan(_job(job))
                    if any(i.get("task") == "gates" for i in s.get("do") or []))
     assert [s.get("task") for s in wrapper["do"]] == ["fetch-node", "gates"]
     assert wrapper["on_failure"]["task"] == "linux-worker-absent"

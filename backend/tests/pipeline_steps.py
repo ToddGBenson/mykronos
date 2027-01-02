@@ -43,3 +43,38 @@ def holder(plan: list[dict[str, Any]], task: str) -> int:
 def find(plan: list[dict[str, Any]], task: str) -> dict[str, Any]:
     """The task step named `task`, at any depth of `plan`."""
     return next(s for s in flat(plan) if s.get("task") == task)
+
+
+#: A job's hooks, outermost first, as Concourse wraps them.
+HOOKS = ("ensure", "on_error", "on_abort", "on_failure", "on_success")
+
+
+def _pr_gates_parts(job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """[TheHub #63296] pr-gates' two parts: the choosing `do:` (the gets, the
+    probe, pick and the `judge` list) and the judging `do:` that runs `across`
+    that list. None for a job laid out as one plan."""
+    plan = job["plan"]
+    if len(plan) == 2 and "do" in plan[0] and "across" in plan[1]:
+        (judging,) = plan[1]["do"]
+        return plan[0], judging
+    return None
+
+
+def job_plan(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """A job's steps in the order a build that judges something runs them:
+    its plan, or for pr-gates the choosing steps then the judging ones."""
+    parts = _pr_gates_parts(job)
+    if parts is None:
+        return list(job["plan"])
+    choosing, judging = parts
+    return [*choosing["do"], *judging["do"]]
+
+
+def job_hook(job: dict[str, Any], hook: str) -> Any:
+    """The hook a build that judges something runs on that outcome: the job's
+    own, or for pr-gates the judging `do:`'s (on_abort stays on the job).
+    None when there is none."""
+    parts = _pr_gates_parts(job)
+    if parts is None or hook == "on_abort":
+        return job.get(hook)
+    return parts[1].get(hook)
