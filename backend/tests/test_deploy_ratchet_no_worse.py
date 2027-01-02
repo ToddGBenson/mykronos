@@ -333,3 +333,53 @@ class TestThePostWrites:
 
         assert response.status_code == 403, response.text
         assert _state(client) == before
+
+
+class TestTheConfirmedCommitIsReadable:
+    """[TheHub #63619] A person settles the ledger on the running commit, and
+    has to see that it moved: the commit rises are measured from is in the
+    answer, and it is there when the question is refused too."""
+
+    def test_a_get_shows_it_and_a_settle_moves_it(
+        self, client, run_compaction, oracle_auth, viewer_auth, admin_auth
+    ) -> None:
+        _lows(client, run_compaction, oracle_auth)
+        assert _ask(client, "get", viewer_auth, D, D)["confirmed_sha"] is None
+        _ask(client, "post", admin_auth, C1, D)
+
+        # C1 now runs. A GET about it leaves the ledger where it was ...
+        assert _ask(client, "get", viewer_auth, C1, C1)["confirmed_sha"] == D
+        # ... and SETTLE (commit = deployed = running) moves it.
+        settled = _ask(client, "post", admin_auth, C1, C1)
+
+        assert settled["confirmed_sha"] == C1
+        assert _ask(client, "get", viewer_auth, C1, C1)["confirmed_sha"] == C1
+
+    def test_a_refusal_shows_it_too(
+        self, client, run_compaction, oracle_auth, viewer_auth, admin_auth
+    ) -> None:
+        _lows(client, run_compaction, oracle_auth)
+        _ask(client, "post", admin_auth, C1, D)
+
+        body = _ask(client, "get", viewer_auth, "0" * 40, C1)
+
+        assert "no_decision" in [r["code"] for r in body["reasons"]]
+        assert body["confirmed_sha"] == D
+
+    def test_a_settle_that_cannot_be_measured_records_nothing_and_says_so(
+        self, client, run_compaction, oracle_auth, admin_auth
+    ) -> None:
+        """SETTLE says "recorded" by `accepted_creep`: null when nothing was."""
+        _lows(client, run_compaction, oracle_auth)
+        gone = "f" * 40  # confirmed once, and no scan names it any more
+        with client.app.state.db.session() as session:
+            session.add(OracleRatchetCreep(
+                repo_full_name=REPO, accepted_creep=0.17, confirmed_sha=gone, pending_json="{}",
+            ))
+        before = _state(client)
+
+        body = _ask(client, "post", admin_auth, C1, C1)
+
+        assert [r["code"] for r in body["reasons"]] == ["evaluation_failed"]
+        assert body["accepted_creep"] is None and body["confirmed_sha"] == gone
+        assert _state(client) == before

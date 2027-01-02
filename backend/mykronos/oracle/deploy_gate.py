@@ -485,6 +485,12 @@ def _read_creep(db: Database, repo_full_name: str) -> tuple[float, str, str] | N
         return (row.accepted_creep, row.confirmed_sha, row.pending_json)
 
 
+def confirmed_sha(db: Database, repo_full_name: str) -> str | None:
+    """The commit the creep ledger holds as last confirmed; None when it holds none."""
+    seen = _read_creep(db, repo_full_name)
+    return (seen[1] or None) if seen is not None else None
+
+
 def _write_creep(
     db: Database,
     repo_full_name: str,
@@ -1300,6 +1306,7 @@ class DeployGate:
     score_delta: float | None = None
     tolerance: float = TOLERANCE
     accepted_creep: float | None = None
+    confirmed_sha: str | None = None
     fix_credit_pending: int = 0
     no_go_threshold: float = 0.0
     policy_version: str = ""
@@ -1365,6 +1372,9 @@ def evaluate(
         return gate
     try:
         gate.latch = read_latch(db, repo_full_name)
+        # Read before anything can refuse, so a ledger that can no longer be
+        # measured still says which commit it is stuck on (TheHub #63619).
+        gate.confirmed_sha = confirmed_sha(db, repo_full_name)
         baseline = baseline_for(db, repo_full_name, deployed, self_build_sha)
         gate.deployed_sha = baseline.sha
         gate.baseline_source = baseline.source
@@ -1440,6 +1450,8 @@ def evaluate(
                 deadline.check()
             creep = settle_creep(db, repo_full_name, d, measure=measure, write=record)
             gate.accepted_creep = round(creep, 2)
+            if record:  # read back, not assumed: it is what a person settles by
+                gate.confirmed_sha = confirmed_sha(db, repo_full_name)
             if fresh.recommendation not in BANDS:
                 candidate_recommendation = fresh.recommendation
             if c == d:

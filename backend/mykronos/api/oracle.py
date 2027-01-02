@@ -705,6 +705,14 @@ class DeployGateOut(BaseModel):
             "confirmed when their commit was later seen running. Null when not read."
         ),
     )
+    confirmed_sha: str | None = Field(
+        default=None,
+        description=(
+            "The commit the creep ledger holds as last confirmed, which rises are "
+            "measured from. A GET never moves it; a recorded question moves it to the "
+            "running commit. Null when the ledger holds none."
+        ),
+    )
     fix_credit_pending: int = Field(
         default=0,
         description=(
@@ -944,6 +952,7 @@ def _deploy_gate_out(gate: deploy_gate.DeployGate) -> DeployGateOut:
         score_delta=gate.score_delta,
         tolerance=gate.tolerance,
         accepted_creep=gate.accepted_creep,
+        confirmed_sha=gate.confirmed_sha,
         fix_credit_pending=gate.fix_credit_pending,
         error_id=gate.error_id,
         no_go_threshold=gate.no_go_threshold,
