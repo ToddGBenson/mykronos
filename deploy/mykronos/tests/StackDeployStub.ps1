@@ -109,7 +109,8 @@ foreach ($layer in @('wrapper', 'ssh')) {
     }
 }
 if ($answer['unsent']) { Save-State; exit 255 }
-$id = "20261230T000000Z-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+# The tool names a call by its own clock.
+$id = "$([datetime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'"))-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
 
 if ($verb -ceq 'status') {
     $code = $(if ($answer.ContainsKey('exit')) { [int]$answer['exit'] } elseif ($answer['failed']) { 1 } else { 0 })
