@@ -88,7 +88,8 @@ the name there first; until then its upload is refused with 403.
 - The step that uploads takes plain files and folders from a build and refuses
   anything else. When an upload fails, the log names the reason in known words
   only (`upload_errors` in the pipelines), not in `crane`'s own text, which can
-  quote the image's files.
+  quote the image's files. That text stays in the step's container, in the file
+  that the log names (`fly intercept`, while the container exists).
 - An upload by hand needs the password too. `crane` sends it, and so does
   `docker push` from Docker 29 with containerd's image store. `docker login`
   checks nothing here: the registry's `/v2/` answers 200 to everybody. For the

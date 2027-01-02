@@ -10,7 +10,8 @@ only. Four things must hold in the pipelines:
   lines in its own container, so kaniko only builds, and another step uploads;
 * the step that uploads takes plain files and folders from a build, nothing
   else, and its log shows no content of theirs;
-* the password goes over TLS only, and no step prints it.
+* the password goes over TLS only, and no step prints it or the name of the
+  folder it lies in.
 
 The scripts run here as the pipelines hold them, with crane replaced by a stub.
 """
@@ -23,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,8 @@ AUTH = {"name": "registry-auth", "optional": True}
 # A step uploads when it runs one of these.
 CRANE_WRITE = re.compile(r"/crane (push|tag|copy|cp|append|mutate|delete)\b")
 OTHER_WRITE = re.compile(r"\b(skopeo copy|docker (image )?push|oras push)\b")
+# With tracing on, the shell shows each command with its values filled in.
+TRACE = re.compile(r"\b(set|\w*sh)\s+([^;&|\n]*\s)?-\w*x|xtrace")
 
 UPLOADS = {
     "mykronos": {
@@ -59,6 +63,7 @@ OWN_REPOSITORIES = {
 }
 
 
+@cache
 def _tasks(pipeline: str) -> list[tuple[str, dict[str, Any], bool]]:
     """(job, task step, is it inside a `try:`) for every task, in plan order."""
     doc = yaml.safe_load((PIPELINES / f"{pipeline}.yml").read_text(encoding="utf-8"))
@@ -145,6 +150,14 @@ class TestWhoHoldsThePassword:
                 image = _step(pipeline, job, name)["config"]["image_resource"]
                 assert re.fullmatch(r"sha256:[0-9a-f]{64}", image["version"]["digest"])
 
+    def test_no_step_that_holds_it_traces(self, pipeline: str) -> None:
+        """`set -x` would show the password, or the folder it lies in, in a public log."""
+        for job, task in UPLOADS[pipeline]:
+            for name in ("registry-login", task):
+                step = _step(pipeline, job, name)
+                assert step["config"]["run"]["args"][:-1] == ["-ec"], f"{job}/{name}"
+                assert not TRACE.search(_code(step)), f"{job}/{name}"
+
 
 def test_kaniko_is_pinned_too() -> None:
     """It writes the image that is uploaded, so a changed one would forge every build."""
@@ -165,8 +178,9 @@ def test_each_upload_names_its_own_repository(where: tuple[str, str], repository
 
 # -- the scripts ---------------------------------------------------------------
 
-#: Notes each call and the content of the files it is handed. No tag exists yet,
-#: and an upload fails when CRANE_SAYS holds an error text.
+#: Notes each call and the content of the files it is handed. No tag exists yet.
+#: With CRANE_SAYS, each call of the kind CRANE_FAILS (push, lookup or tarball)
+#: fails with that text, and with its arguments and the password's folder.
 CRANE = """#!/bin/sh
 echo "$* config=${DOCKER_CONFIG:-none}" >> "$CALLS"
 for given in "$@"; do
@@ -175,9 +189,18 @@ for given in "$@"; do
   esac
 done
 case "$*" in
-  "digest --tarball "*) echo "$CRANE_SAYS" >&2; echo "sha256:0" ;;
-  digest*) echo "MANIFEST_UNKNOWN" >&2; exit 1 ;;
-  push*) [ -z "$CRANE_SAYS" ] || { echo "$CRANE_SAYS" >&2; exit 1; } ;;
+  "digest --tarball "*) call=tarball ;;
+  digest*) call=lookup ;;
+  *) call=push ;;
+esac
+if [ -n "$CRANE_SAYS" ] && [ "$call" = "${CRANE_FAILS:-push}" ]; then
+  echo "$*" >> "$CALLS.failed"
+  echo "$CRANE_SAYS [$*] [$DOCKER_CONFIG/config.json]" >&2
+  exit 1
+fi
+case "$call" in
+  tarball) echo "sha256:0" ;;
+  lookup) echo "MANIFEST_UNKNOWN" >&2; exit 1 ;;
 esac
 """
 
@@ -199,7 +222,12 @@ def _run(
         env={**{k: str(v) for k, v in params.items()}, "REGISTRY": REGISTRY,
              "PATH": "/usr/bin:/bin", "CALLS": calls.as_posix(), **(env or {})},
     )
-    return out.returncode, out.stdout + out.stderr, calls.read_text(encoding="utf-8").splitlines()
+    said = out.stdout + out.stderr
+    # This holds for every run in this file. The log is public, and a file that a build
+    # swaps after the step's look could lead to the password if its folder's name were known.
+    for folder in (tmp_path / "registry-auth").glob("*"):
+        assert folder.name not in said, "the log shows the name of the password's folder"
+    return out.returncode, said, calls.read_text(encoding="utf-8").splitlines()
 
 
 def _login(tmp_path: Path, pipeline: str, password: str) -> tuple[int, str]:
@@ -427,15 +455,54 @@ def test_only_a_digest_is_taken_as_one(
     assert digest not in out
 
 
-@pytest.mark.parametrize("where", READERS, ids="/".join)
+#: What the pinned crane says when it fails, in its source's own words, and what the log may show.
+REASONS = {
+    'cannot parse hash: "text from a file"': "cannot parse hash",
+    "found non-hex character in hash: t": "non-hex character",
+    "wrong number of hex digits for sha256: text from a file": "hex digits",
+    "error verifying Digest; got \"text from a file\"": "error verifying",
+    "could not parse reference: r/Text from a file:": "could not parse reference",
+    "image reference must not contain a URL scheme (http:// or https://): text from a file":
+        "must not contain a URL scheme",
+    "PUT https://r/v2/: unexpected status code 401 Unauthorized: text from a file":
+        "status code 401",
+    "PUT https://r/v2/: TAG_INVALID: text from a file": "TAG_INVALID",
+    "PUT https://r/v2/: UNKNOWN: text from a file": "UNKNOWN",
+    "PUT https://r/v2/: UNAVAILABLE: text from a file": "UNAVAILABLE",
+    "dial tcp 192.0.2.1:443: connect: network is unreachable": "network is unreachable",
+    "dial tcp 192.0.2.1:443: connect: no route to host": "no route to host",
+    "dial tcp 192.0.2.1:443: connect: connection timed out": "connection timed out",
+    "lookup r on 192.0.2.1:53: server misbehaving": "server misbehaving",
+    "write tcp 192.0.2.1:9->192.0.2.1:443: write: broken pipe": "broken pipe",
+    "remote error: tls: internal error": "remote error: tls",
+    'Get "https://r/v2/": EOF': "EOF",
+    "open text from a file: permission denied": "permission denied",
+}
+
+
+@pytest.mark.parametrize(("where", "fails"), [
+    *((w, "push") for w in READERS),
+    (("thehub", "image-refresh", "publish", "images"), "lookup"),
+    (("thehub", "image-refresh", "publish", "images"), "tarball"),
+], ids=lambda value: value if isinstance(value, str) else "/".join(value))
 def test_a_failed_upload_gives_its_reason_in_known_words_only(
-    tmp_path: Path, where: tuple[str, str, str, str],
+    tmp_path: Path, where: tuple[str, str, str, str], fails: str,
 ) -> None:
-    """crane quotes an image's files in some errors, and the log is public."""
-    says = 'cannot parse hash: "text from a file"; PUT: unexpected status code 401 Unauthorized'
-    rc, out, _ = _run(tmp_path, _ready(tmp_path, *where[:3]), {"CRANE_SAYS": says})
-    assert rc == 1 and "status code 401" in out and "cannot parse hash" in out, out
-    assert "text from a file" not in out
+    """crane quotes an image's files in some errors, and the log is public. The
+    log says where the full text is, and that stays true after the next image."""
+    step = _ready(tmp_path, *where[:3])
+    if where[3] == "images":
+        (tmp_path / "verdict" / "publish.txt").write_bytes(b"r/a:1\nr/b:1\n")
+        (tmp_path / "verdict" / "plan.tsv").write_bytes(b"r/a:0\tr/a:1\tc\t\nr/b:0\tr/b:1\tc\t\n")
+    rc, out, _ = _run(tmp_path, step, {"CRANE_SAYS": "\n".join(REASONS), "CRANE_FAILS": fails})
+    assert rc == 1 and "text from a file" not in out.lower() and "192.0.2.1" not in out, out
+    errors = [line for line in out.splitlines() if "in known words only" in line]
+    for error, call in zip(errors, (tmp_path / "calls.failed").read_text("utf-8").splitlines(),
+                           strict=True):
+        assert not [word for word in REASONS.values() if word not in error], error
+        (name,) = re.findall(r"The full text is in (\S+) in this step's container", error)
+        text = (tmp_path / name).read_text("utf-8")
+        assert "text from a file" in text and f"[{call}]" in text
 
 
 @pytest.mark.parametrize("pipeline", ["mykronos", "thehub"])
