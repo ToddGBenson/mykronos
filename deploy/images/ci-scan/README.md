@@ -1,8 +1,8 @@
 # ci-scan: build, check, push and pin (TheHub #62689)
 
 The toolchain image for thehub's `sast`, `dependencies` and `containers`
-(upload) lanes, and for `unit`'s upload (TheHub #63493): git, curl, jq,
-semgrep, osv-scanner, syft and the mykronos
+(upload) lanes, and for the uploads of `unit` and `api-inventory` (TheHub
+#63493): git, curl, jq, semgrep, osv-scanner, syft and the mykronos
 uploader at the pipelines' `mykronos-ref`. It is pinned **by digest** in two
 places, and `backend/tests/test_ci_scan_image.py` holds them to one value:
 

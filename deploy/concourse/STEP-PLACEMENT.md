@@ -117,7 +117,7 @@ Rows are step occurrences (a hook that runs in three places is three) and resour
 
 | pipeline | rows | linux | linux-3 | web node | deferred | here R1 | here R2 | here R3 | here R4 | here R5 | here R6 | here R7 | here R8 | here R9 | here R10 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| thehub | 374 | 13 | 2 | 5 | 0 | 146 | 0 | 69 | 0 | 44 | 15 | 58 | 7 | 15 | 0 |
+| thehub | 377 | 13 | 2 | 5 | 0 | 148 | 0 | 68 | 0 | 44 | 15 | 58 | 9 | 15 | 0 |
 | mykronos | 166 | 13 | 0 | 16 | 0 | 14 | 0 | 40 | 0 | 55 | 14 | 0 | 5 | 9 | 0 |
 | personal-soc | 90 | 0 | 0 | 1 | 0 | 7 | 0 | 40 | 0 | 31 | 0 | 0 | 5 | 6 | 0 |
 
@@ -127,8 +127,8 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 
 | needs (R1-R4 evidence) | rows where it is the only R1-R4 need (at most what one change frees) | rows that name it |
 |---|---|---|
-| R1 ((registry)) | 28 | 163 |
-| R3 ((mykronos-url)) | 131 | 144 |
+| R1 ((registry)) | 29 | 165 |
+| R3 ((mykronos-url)) | 130 | 144 |
 | R3 ((thehub-url)) | 1 | 115 |
 | R3 ((concourse-url)) | 0 | 114 |
 | R3 ((minio-endpoint)) | 12 | 14 |
@@ -145,7 +145,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 
 | job | step | where | tags | evidence | rules | placement | n |
 |---|---|---|---|---|---|---|---|
-| (resource type check) | `check: registry-image` | check_every 1m (default) | - | R5 its tags would also place the fetch of its image for 253 checks and steps of this type here | R5 | this host | 1 |
+| (resource type check) | `check: registry-image` | check_every 1m (default) | - | R5 its tags would also place the fetch of its image for 256 checks and steps of this type here | R5 | this host | 1 |
 | (resource check) | `check: source` | check_every 1m (default) | - | R7 private git history, deploy key ((source-deploy-key)) | R7 | this host | 1 |
 | (resource check) | `check: deploy-tool-source` | check_every 1m (default) | - | R7 private git history, deploy key ((source-deploy-key)) | R7 | this host | 1 |
 | (resource check) | `check: ci-scan` | check_every 1m (default), version pinned | - | R1 ((registry)) | R1 | this host | 1 |
@@ -384,14 +384,17 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | deploy-demo | `task: report-to-hub` | job > on_error | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | deploy-demo | `task: report-to-hub` | job > on_abort | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | api-inventory | `get: source` | plan | - | R7 private git history, deploy key ((source-deploy-key)) | R7 | this host | 1 |
-| api-inventory | `get: python` | plan | - | R5 read here by task: export-tree, task: report-inventory | R5 | this host | 1 |
+| api-inventory | `get: python` | plan | - | R5 read here by task: export-tree | R5 | this host | 1 |
+| api-inventory | `get: ci-scan` | plan | - | R1 ((registry)) | R1 | this host | 1 |
 | api-inventory | `get: image-fetcher` | plan | - | R5 read here by task: fetch-image | R5 | this host | 1 |
 | api-inventory | `task: preflight` | plan | thehub | R3 ((mykronos-url)) | R3 | this host | 1 |
 | api-inventory | `task: export-tree` | plan | thehub | R7 private git history (source) | R7 | this host | 1 |
 | api-inventory | `load_var: sha` | plan | - | none | - | web node | 1 |
 | api-inventory | `task: fetch-image` | plan | thehub | R1 ((registry)) | R1 | this host | 1 |
 | api-inventory | `task: check-inventory` | plan | thehub | R8 not in a timed wrapper | R8 | this host | 1 |
-| api-inventory | `task: report-inventory` | plan | thehub | R3 ((mykronos-url)) | R3 | this host | 1 |
+| api-inventory | `task: report-inventory` | plan | - | R3 ((mykronos-url)); R1 ((registry)) | R1 R3 | this host | 1 |
+| api-inventory | `task: inventory-not-on-record` | plan > on_failure | - | R8 not in a timed wrapper | R8 | this host | 1 |
+| api-inventory | `task: inventory-not-on-record` | plan > on_error | - | R8 not in a timed wrapper | R8 | this host | 1 |
 | api-inventory | `task: report-to-hub` | job > on_success | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | api-inventory | `task: report-to-hub` | job > on_failure | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | api-inventory | `task: report-to-hub` | job > on_error | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |

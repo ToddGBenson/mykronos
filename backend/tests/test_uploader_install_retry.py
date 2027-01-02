@@ -53,8 +53,9 @@ PARAM = "MYKRONOS_INSTALL_UPLOADER"
 # upload-psscriptanalyzer, dependencies' osv-scanner and sbom-and-evidence and
 # containers' upload run on the ci-scan image, which carries the uploader, and
 # check its baked ref instead of installing it.
-# thehub.yml 12 -> 11 (TheHub #63493): unit's upload-unit, for the same reason.
-CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 11, "personal-soc.yml": 7}
+# thehub.yml 12 -> 10 (TheHub #63493): unit's upload-unit and api-inventory's
+# report-inventory, for the same reason.
+CALL_SITES = {"mykronos.yml": 17, "thehub.yml": 10, "personal-soc.yml": 7}
 
 #: The only tasks that may declare `infra`, and why each is safe: each runs
 #: before anything in its job reaches a verdict, so a failed install there means
@@ -132,11 +133,15 @@ HOST_CHECK_TASKS = {
     ),
 }
 
-#: TheHub #63493. The hook on unit's upload. It follows a verdict, and writes
-#: infra/reason only when that verdict is green (ran/rc 0 for this host's
-#: commit) and the upload failed: a failed test is never laundered.
-#: test_thehub_unit_upload.py runs it both ways.
-NOT_ON_RECORD_TASKS = {("thehub.yml", "unit", "unit-not-on-record")}
+#: TheHub #63493. The hooks on unit's upload and on api-inventory's. Each
+#: follows a verdict, and writes infra/reason only when that verdict is green
+#: (ran/rc 0 for this host's commit; checked/rc 0) and the upload failed: a
+#: failed test or a drift is never laundered. test_thehub_unit_upload.py and
+#: test_thehub_api_inventory_upload.py run them both ways.
+NOT_ON_RECORD_TASKS = {
+    ("thehub.yml", "unit", "unit-not-on-record"),
+    ("thehub.yml", "api-inventory", "inventory-not-on-record"),
+}
 
 #: TheHub #62433. A newer develop merge supersedes this build: the check runs
 #: right before each chain job's heavy step, so nothing in the job has reached
