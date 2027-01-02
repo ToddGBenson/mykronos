@@ -58,3 +58,16 @@ findings were last seen by, so it is a separate decision.
 `pin-check` stays red until `mykronos-ref` names a tag that has the adapter.
 Until then the job fails before uploading and names the pin. It does not fail
 on a `LookupError` partway through.
+
+**Amended 2027-01-02 (TheHub #63648).** The job asks a public resolver where its
+names are, over HTTPS, and pins the answer for its checks and for ZAP. Until
+then it used the DNS its task was given. From 2026-12-29 that DNS named the
+inside, and the job stopped at its first check.
+
+- ZAP gets the pin as a hosts file for its Java (`jdk.net.hosts.file`), which
+  replaces DNS for the whole process. So it runs `-silent`, with the add-ons of
+  the pinned image. `dast-prod` still updates its add-ons at the start, so the
+  two lanes can differ by a rule version.
+- Pinning `curl` alone was rejected: the checks would pass through Cloudflare
+  while ZAP scanned the inside, filed as `zap-edge`. ZAP must show Cloudflare's
+  headers itself before it crawls.

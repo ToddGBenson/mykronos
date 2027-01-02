@@ -143,6 +143,7 @@ param(
     # Names, not addresses: the edge and the tunnel are what is under test.
     [string]$PublicUrl = "https://hub.toddbenson.net",
     [string]$MykronosPublicUrl = "https://mykronos.toddbenson.net",
+    [string]$MykronosAppPublicUrl = "https://mykronos-app.toddbenson.net",
     # `dast-demo` scans the demo here, through Cloudflare Access with a service
     # token (TheHub #60803, option A), rather than at $DemoUrl on the LAN.
     [string]$DemoPublicUrl = "https://demo.toddbenson.net",
@@ -575,6 +576,7 @@ try {
         "thehub-prod-url: $ProdUrl",
         "thehub-public-url: $PublicUrl",
         "mykronos-public-url: $MykronosPublicUrl",
+        "mykronos-app-public-url: $MykronosAppPublicUrl",
         "thehub-demo-public-url: $DemoPublicUrl",
         "thehub-release-bucket: $ReleaseBucket",
         "deploy-timeout-minutes: $DeployTimeoutMinutes",
