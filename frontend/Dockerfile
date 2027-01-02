@@ -80,7 +80,7 @@ RUN npm run build
 # every image - the backend keeps its Debian base because it is the process
 # holding the lake, and being able to get a shell next to it matters more
 # there.
-FROM gcr.io/distroless/nodejs22-debian13:nonroot@sha256:c73ddeb03e1dc2d579aa111c83d6699c6b8b487e35c0c631d4a3a20229fc25ee AS runtime
+FROM gcr.io/distroless/nodejs22-debian13:nonroot@sha256:985b7a195968208e02e7af9713e0941b395b71a0cc861f218991076a73a28533 AS runtime
 
 # `nonroot` is uid 65532, built into the image. The previous stage created
 # uid 10001 by hand because a Debian base ships only root; distroless does
