@@ -54,6 +54,8 @@ from typing import Any
 import pytest
 import yaml
 
+from mykronos import timeout_audit
+
 ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = ROOT / "deploy" / "concourse" / "pipelines" / "thehub.yml"
 JOB = "deploy-tool"
@@ -254,6 +256,20 @@ def test_it_waits_in_the_lane_of_host_jobs_off_the_commits_clock() -> None:
         assert task.get("tags") == ["thehub"], task["task"]
         assert task.get("container_limits") == {"cpu": 512}, task["task"]
         assert task.get("timeout"), task["task"]
+
+
+# TheHub #63509: the slowest kaniko run that compiled docker and compose (38.2m
+# on 2 CPUs, 2026-12-31), plus the slowest container start among CI's last
+# twelve kaniko steps on this worker. The cap counts the start too.
+KANIKO_WORST_MINUTES = 38.2 + 6.3
+
+
+def test_the_kaniko_cap_clears_a_build_that_compiles_both_programs() -> None:
+    """PS-7, with the timeout audit's own headroom. The audit compares a whole
+    job with the sum of its caps, so it would not warn before this one fires."""
+    cap = timeout_audit.to_minutes(_plan_task("kaniko")["timeout"])
+    assert cap is not None
+    assert cap >= KANIKO_WORST_MINUTES * timeout_audit.HEADROOM_FLOOR, f"{cap}m"
 
 
 # -- what it reports -----------------------------------------------------------
