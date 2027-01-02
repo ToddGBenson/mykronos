@@ -63,9 +63,16 @@ foreach ($f in @($watcher, (Join-Path $PSScriptRoot 'AutoDeploy.ps1'), (Join-Pat
 }
 $pwsh = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source
 if (-not $pwsh) { throw 'pwsh.exe (PowerShell 7) is not on PATH; the watcher needs it.' }
+# [TheHub #62803] The watcher reports with its own scoped Hub credential
+# (X-Hub-Credential); the older token file is read only without it.
+$credentialFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.credential'
 $tokenFile = Join-Path $HOME '.mykronos-agents\mykronos-auto-deploy-hub.token'
-if (-not (Test-Path -LiteralPath $tokenFile)) {
-    Write-Warning "No Hub token at $tokenFile. Decisions are still logged; Live runs will not be reported to the Hub and incidents will not be opened until it exists."
+if (-not (Test-Path -LiteralPath $credentialFile)) {
+    if (Test-Path -LiteralPath $tokenFile) {
+        Write-Warning "No scoped Hub credential at $credentialFile; the watcher falls back to $tokenFile until the operator mints one (TheHub #62803)."
+    } else {
+        Write-Warning "No Hub credential at $credentialFile. Decisions are still logged; Live runs will not be reported to the Hub and incidents will not be opened until it exists."
+    }
 }
 
 $mode = $(if ($Live) { 'Live' } else { 'DryRun' })
