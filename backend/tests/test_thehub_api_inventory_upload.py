@@ -82,8 +82,8 @@ _STUB = """#!/bin/sh
 case "$*" in
   *mykronos.upload*)
     echo "UPLOADING job=$MYKRONOS_JOB"
-    cat results/api-inventory.xml; echo
     [ -n "$STUB_HANG" ] && exec sleep 30
+    cat results/api-inventory.xml; echo
     exit "${STUB_UPLOAD_RC:-0}" ;;
 esac
 exec "$REAL_PYTHON" "$@"
