@@ -109,7 +109,9 @@ RUNTIME_ONLY: dict[tuple[str, str, str], str] = {}
 # programs in the anchor and at those three sites, four times where it was once.
 # thehub 78 -> 79 (TheHub #63480): deploy-tool's suite step counts the junit
 # report's skips, `<<'COUNT'`.
-PROGRAM_COUNTS = {"mykronos": 23, "thehub": 79, "personal-soc": 9}
+# thehub 79 -> 80 (TheHub #63648): dast-edge reads a public resolver's answer and
+# keeps its public addresses only.
+PROGRAM_COUNTS = {"mykronos": 23, "thehub": 80, "personal-soc": 9}
 
 
 def _tasks(node: Any, name: str = "") -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:

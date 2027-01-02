@@ -39,10 +39,11 @@ thehub-prod-url: http://192.168.65.254:8000
 # The public hostnames, through Cloudflare, for `dast-edge` (TheHub #60708).
 # HTTPS names rather than addresses, on purpose: the point is to go out to the
 # edge and back through the tunnel, which an address on the LAN never does.
-# Garden resolves through 1.1.1.1, so the host's hosts-file pin of
-# mykronos.toddbenson.net to 127.0.0.1 does not reach a task.
+# The DNS a task is given may name the inside for these, so `dast-edge` asks a
+# public resolver itself (TheHub #63648).
 thehub-public-url: https://hub.toddbenson.net
 mykronos-public-url: https://mykronos.toddbenson.net
+mykronos-app-public-url: https://mykronos-app.toddbenson.net
 # `dast-demo` scans the demo through Cloudflare too (TheHub #60803, option A):
 # demo.toddbenson.net is behind Cloudflare Access, and the lane presents the
 # service token in ((cf-access-demo-client-id)) / ((cf-access-demo-client-secret)),

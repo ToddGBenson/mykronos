@@ -6,10 +6,14 @@ passive baseline pointed at the public hostname, with three things around it:
 proof that the request went through Cloudflare, an unauthenticated perimeter
 check, and a refusal to report a crawl Cloudflare challenged as a clean scan.
 
-Since TheHub #63637 an address that must be refused may be refused by the app's
-gate or by the tunnel, so the lane is right before and after the tunnel is
-narrowed. What it never takes for a refusal is a 200, a 404 from an app, or no
-answer at all.
+Since TheHub #63637 most addresses are closed at the tunnel, and only hub's API
+may still be refused by the app's gate. What is never taken for a refusal is a
+200, a 404 from an app, or no answer at all.
+
+Since TheHub #63648 the addresses come from a public resolver, for the checks
+and for ZAP. The stand-in curl and ZAP below reach the inside unless they are
+pinned to what that resolver said, as they do on a network whose own DNS names
+the inside.
 
 The task script is EXECUTED as it stands in the pipeline, with curl, ZAP, pip,
 python3 and git stubbed to record what they were asked to do, rather than
@@ -41,6 +45,15 @@ TASK = "zap-baseline-edge"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 HUB = "https://hub.example.net"
 SIBLING = "https://mk.example.net"
+APP = "https://app.example.net"
+DEMO = "https://demo.example.net"
+
+#: What the stand-in public resolver says about every name.
+PUBLIC = ["104.16.0.1", "104.16.0.2"]
+RESOLVERS = ("https://1.1.1.1/", "https://8.8.8.8/")
+#: An address that is not public. A shared one (RFC 6598), because this repository
+#: takes no private one.
+NOT_PUBLIC = "100.64.1.2"
 
 
 def _doc() -> dict[str, Any]:
@@ -82,8 +95,10 @@ def test_it_is_in_the_prod_group() -> None:
 def test_the_scan_profile_is_dast_prods() -> None:
     """Baseline, passive, 5-minute spider. Not an active scan through Cloudflare.
 
-    The one addition is `--hook`, which loads the request signer (#60724) and
-    changes no rule, no spider budget and no scan mode. `dast-prod` carries a
+    Two additions. `--hook` loads the request signer (#60724) and looks where
+    ZAP's requests end up (#63648). `-silent` is there because ZAP cannot look up
+    the add-on server with its DNS replaced. Neither changes the spider budget
+    or the scan mode. `dast-prod` carries a
     hook of its own since 2026-10-21 -- it seeds the crawl from TheHub's route
     list -- and pipes its output to a log; neither is part of the profile.
     """
@@ -91,7 +106,8 @@ def test_the_scan_profile_is_dast_prods() -> None:
 
     def bare(lines: list[str]) -> list[str]:
         return [
-            re.sub(r' --hook="[^"]*"| 2>&1| \\$', "", line).strip() for line in lines
+            re.sub(r' --hook="[^"]*"| -z "-silent"| 2>&1| \\$', "", line).strip()
+            for line in lines
         ]
 
     assert bare(profile.findall(_script())) == bare(
@@ -108,8 +124,15 @@ def test_it_targets_the_public_hostnames_over_https() -> None:
 
     assert params["TARGET_URL"] == "((thehub-public-url))"
     assert params["SIBLING_URL"] == "((mykronos-public-url))"
+    assert params["APP_URL"] == "((mykronos-app-public-url))"
+    assert params["DEMO_URL"] == "((thehub-demo-public-url))"
     assert committed["thehub-public-url"] == "https://hub.toddbenson.net"
     assert committed["mykronos-public-url"] == "https://mykronos.toddbenson.net"
+    assert committed["mykronos-app-public-url"] == "https://mykronos-app.toddbenson.net"
+    applier = (ROOT / "deploy" / "concourse" / "set-thehub-pipeline.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert '"mykronos-app-public-url: $MykronosAppPublicUrl"' in applier
     assert committed["thehub-public-url"] != committed["thehub-prod-url"]
 
 
@@ -134,13 +157,11 @@ def test_the_perimeter_checks_stay_under_thehubs_brute_force_threshold() -> None
     assert 0 < len(hub_401s) < 5
 
 
-def test_no_refused_address_may_answer_200() -> None:
-    """The one address that may is the health line, which has no gate."""
+def test_no_address_may_answer_200() -> None:
     rows = re.findall(r'^\s*expect "([^"]*)"\s+(?:"([^"]*)"|(\S+))', _script(), re.M)
-    assert len(rows) == 10
-    may_serve = [url for url, quoted, bare in rows if "200" in (quoted or bare).split()]
-    assert may_serve == ["$SIBLING_URL/healthz"]
-    assert not any("unreachable" in quoted + bare for _, quoted, bare in rows)
+    assert len(rows) == len(REFUSED + MUST_ANSWER)
+    wants = {want for _, quoted, bare in rows for want in (quoted or bare).split()}
+    assert wants == {"closed", "401", "405"}
 
 
 def test_the_scanner_token_comes_from_vault_with_an_apply_fallback() -> None:
@@ -289,15 +310,32 @@ class _FakeScript:
         return "OK"
 
 
+EDGE_ANSWER = [{"responseHeader": "HTTP/1.1 200 OK\r\nServer: cloudflare\r\nCF-RAY: 8f-LAX\r\n"}]
+
+
+class _FakeCore:
+    def __init__(self, answer: Any) -> None:
+        self.answer = answer
+        self.asked: list[str] = []
+
+    def access_url(self, url: str) -> Any:
+        self.asked.append(url)
+        return self.answer
+
+
 class _FakeZap:
-    def __init__(self, engines: list[str], accepts: str | None) -> None:
+    def __init__(
+        self, engines: list[str], accepts: str | None, answer: Any = EDGE_ANSWER
+    ) -> None:
         self.script = _FakeScript(engines, accepts)
+        self.core = _FakeCore(answer)
 
 
 def _hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str) -> dict[str, Any]:
     namespace: dict[str, Any] = {}
     exec(compile(_heredoc("PY"), "hook.py", "exec"), namespace)  # noqa: S102 - our own heredoc
     monkeypatch.setenv("HUB_SCANNER_STATUS", str(tmp_path / "status"))
+    monkeypatch.setenv("HUB_EDGE_STATUS", str(tmp_path / "edge"))
     monkeypatch.setenv("HUB_SCANNER_SCRIPT", "/s/hub-scanner-sign.js")
     monkeypatch.setenv("HUB_SCANNER_TOKEN", token)
     return namespace
@@ -335,19 +373,51 @@ def test_the_hook_loads_nothing_without_a_token(tmp_path, monkeypatch) -> None:
 
     assert zap.script.loaded == []
     assert (tmp_path / "status").read_text(encoding="utf-8") == "unsigned"
+    assert (tmp_path / "edge").read_text(encoding="utf-8") == "cloudflare"
+    assert zap.core.asked == ["https://hub.example.net/"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        [{"responseHeader": "HTTP/1.1 200 OK\r\nserver: uvicorn\r\n"}],
+        [{"responseHeader": "HTTP/1.1 200 OK\r\nserver: cloudflare\r\n"}],
+        [{"responseHeader": "HTTP/1.1 200 OK\r\nserver: uvicorn\r\ncf-ray: 8f-LAX\r\n"}],
+        [{"responseHeader": ""}],
+        [],
+        "url_not_found",
+    ],
+    ids=["inside", "no-ray", "ray-alone", "no-answer", "no-message", "zap-refused"],
+)
+def test_the_hook_stops_before_the_crawl_off_the_edge(tmp_path, monkeypatch, answer) -> None:
+    hook = _hook(tmp_path, monkeypatch, "")
+    zap = _FakeZap([], accepts=None, answer=answer)
+
+    with pytest.raises(RuntimeError, match="through the edge"):
+        hook["zap_started"](zap, "https://hub.example.net")
+
+    assert not (tmp_path / "edge").exists()
 
 
 # -- the script, executed -----------------------------------------------------
 
 _STUBS = r"""
 curl() {
-  local url="" hdr="" wfmt="" out="" prev="" a code h body="an app wrote this" cf=1 rc=0
+  local url="" hdr="" wfmt="" out="" prev="" a code h body="an app wrote this" cf=1 rc=0 host ip
   for a in "$@"; do
     case "$prev" in -D) hdr="$a" ;; -w) wfmt="$a" ;; -o) out="$a" ;; esac
     case "$a" in http://*|https://*) url="$a" ;; esac
     prev="$a"
   done
   printf '%s %s\n' "$url" "$*" >> "$WORK/curl.calls"
+  host="${url#https://}"; host="${host%%/*}"
+  case "$host" in 1.1.1.1|8.8.8.8)   # the public resolvers
+    case " ${DNS_DEAD:-} " in *" $host "*) return 28 ;; esac
+    printf '{"Status":0,"Answer":[{"type":5,"data":"alias.example.net."}'
+    for ip in ${DNS_SAYS-$PUBLIC}; do printf ',{"type":1,"data":"%s"}' "$ip"; done
+    printf ']}'
+    return 0 ;;
+  esac
   code=$(awk -v u="$url" '$1 == u { print $2 }' "$WORK/table" | tail -n 1)
   case "$code" in
     "") code=200 ;;
@@ -355,9 +425,13 @@ curl() {
     lan404) code=404; body=""; cf="" ;;   # an empty 404 that never saw Cloudflare
     dead) code=000; body=""; cf=""; rc=28 ;;
   esac
-  [ -z "$out" ] || [ "$out" = /dev/null ] || printf '%s' "$body" > "$out"
+  # Not pinned to the public addresses: this network's DNS names the inside.
+  case " $* " in *" --resolve $host:443:${PUBLIC// /,} "*) ;; *) cf="" ;; esac
+  # An empty answer leaves the file alone, as some curls do.
+  [ -z "$body" ] || [ -z "$out" ] || [ "$out" = /dev/null ] || printf '%s' "$body" > "$out"
   h="HTTP/1.1 $code X\r\n"
-  [ -n "${NO_CF:-}" ] || [ -z "$cf" ] || h="${h}server: cloudflare\r\ncf-ray: 8f00-LAX\r\n"
+  if [ -n "${NO_CF:-}" ] || [ -z "$cf" ]; then h="${h}server: uvicorn\r\n"
+  else h="${h}server: cloudflare\r\ncf-ray: 8f00-LAX\r\n"; fi
   if [ -n "${CHALLENGE:-}" ] || [ -f "$WORK/challenged" ]; then
     h="${h}cf-mitigated: challenge\r\n"
   fi
@@ -369,16 +443,19 @@ curl() {
 }
 zap-baseline.py() {
   printf '%s\n' "$@" > "$WORK/zap.args"
+  # The hook, for real, against a ZAP that resolves by its Java's hosts file.
+  local a hosts="${JAVA_TOOL_OPTIONS:-}"
+  hosts="${hosts#-Djdk.net.hosts.file=}"
+  [ ! -f "$hosts" ] || cat "$hosts" > "$WORK/zap.hosts"
+  for a in "$@"; do case "$a" in --hook=*) cat "${a#--hook=}" > "$WORK/hook.py" ;; esac; done
+  [ -n "${HOOK_SKIPPED:-}" ] || "$REAL_PY" "$WORK/zap_stub.py" "$2" || return 3
   if [ -n "${ZAP_EMPTY:-}" ]; then
     printf '{"site": []}' > "$ZAPWRK/zap.json"
   else
     printf '{"site": [{"@name": "x", "alerts": [{"alert": "A"}]}]}' > "$ZAPWRK/zap.json"
   fi
   if [ -n "${CHALLENGE_DURING_SCAN:-}" ]; then : > "$WORK/challenged"; fi
-  # Stands in for the hook (tested on its own above): what it would record.
-  if [ -z "${HUB_SCANNER_TOKEN:-}" ]; then printf unsigned > "$HUB_SCANNER_STATUS"
-  elif [ -n "${SIGNER_FAILS:-}" ]; then printf 'failed: test' > "$HUB_SCANNER_STATUS"
-  else printf signed > "$HUB_SCANNER_STATUS"; fi
+  if [ -n "${SIGNER_FAILS:-}" ]; then printf 'failed: test' > "$HUB_SCANNER_STATUS"; fi
   return "${ZAP_RC:-2}"
 }
 pip() { return 0; }
@@ -399,6 +476,44 @@ git() {
 """
 
 
+#: ZAP as the hook sees it. It looks a name up in the hosts file its Java was
+#: given and nowhere else, and reaches the inside when that file has no answer.
+_ZAP_STUB = f"""
+import os, runpy, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+WORK = Path(os.environ["WORK"])
+hosts = WORK / "zap.hosts"
+rows = [line.split() for line in hosts.read_text().splitlines()] if hosts.exists() else []
+
+
+class Core:
+    def access_url(self, url):
+        found = [row[0] for row in rows if urlsplit(url).hostname in row[1:]]
+        edge = found == {PUBLIC!r} and not os.environ.get("ZAP_INSIDE")
+        says = "Server: cloudflare\\r\\nCF-RAY: 8f00-LAX" if edge else "server: uvicorn"
+        return [{{"responseHeader": "HTTP/1.1 200 OK\\r\\n" + says + "\\r\\n\\r\\n"}}]
+
+
+class Script:
+    list_engines = ["ECMAScript : Graal.js"]
+
+    def load(self, *args):
+        return "OK"
+
+    def enable(self, name):
+        return "OK"
+
+
+class Zap:
+    core, script = Core(), Script()
+
+
+runpy.run_path(str(WORK / "hook.py"))["zap_started"](Zap(), sys.argv[1])
+"""
+
+
 #: What TheHub's own list of ungated addresses looks like. The real webhook
 #: address is in TheHub's private repository and never in this one.
 HOOK = "/api/example-hook/webhook"
@@ -410,15 +525,18 @@ GATE_FILE = f'''EXEMPT_EXACT = {{
 '''
 
 #: Every address that must be refused, and one per host that must answer.
-REFUSED = [
-    f"{HUB}/api/auth/me",
-    f"{HUB}/api/dev/stories",
+HUB_API = [f"{HUB}/api/auth/me", f"{HUB}/api/dev/stories"]  # the gate's 401 will do
+CLOSED = [  # the tunnel's own refusal, and nothing else
     f"{HUB}/docs",
     f"{HUB}/openapi.json",
     f"{SIBLING}/",
     f"{SIBLING}/api/health",
     f"{SIBLING}/docs",
+    f"{SIBLING}/healthz",
+    f"{APP}/",
+    f"{DEMO}/",
 ]
+REFUSED = HUB_API + CLOSED
 MUST_ANSWER = [f"{HUB}{HOOK}", f"{SIBLING}/api/ingest/health"]
 
 
@@ -434,21 +552,16 @@ def _run(
     zapwrk.mkdir()
     table = {
         f"{HUB}/": 200,
-        f"{HUB}/api/auth/me": 401,
-        f"{HUB}/api/dev/stories": 401,
-        f"{HUB}/docs": 401,
-        f"{HUB}/openapi.json": 401,
+        **dict.fromkeys(HUB_API, 401),
+        **dict.fromkeys(CLOSED, "closed"),
         f"{HUB}{HOOK}": 405,
-        f"{SIBLING}/": "closed",
-        f"{SIBLING}/api/health": 401,
-        f"{SIBLING}/docs": 401,
-        f"{SIBLING}/healthz": 200,
         f"{SIBLING}/api/ingest/health": 401,
         **(codes or {}),
     }
     (tmp_path / "table").write_text(
         "".join(f"{url} {code}\n" for url, code in table.items()), encoding="utf-8"
     )
+    (tmp_path / "zap_stub.py").write_text(_ZAP_STUB, encoding="utf-8")
     script = _script().replace("/zap/wrk", zapwrk.as_posix())
     inherited = {k: v for k, v in os.environ.items() if k != "HUB_SCANNER_TOKEN"}
     full_env = {
@@ -459,6 +572,9 @@ def _run(
         "SHA": SHA,
         "TARGET_URL": HUB,
         "SIBLING_URL": SIBLING,
+        "APP_URL": APP,
+        "DEMO_URL": DEMO,
+        "PUBLIC": " ".join(PUBLIC),
         "MYKRONOS_URL": "http://mykronos.test",
         "MYKRONOS_TOKEN": "tok",
         "MYKRONOS_REF": "v99",
@@ -474,7 +590,7 @@ def _run(
     # `-e` as the pipeline's `bash -ec` sets it.
     return subprocess.run(
         [bash, "-e", "-s"], input=_STUBS + script, env=full_env, cwd=tmp_path,
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=180,
     )
 
 
@@ -510,13 +626,87 @@ def test_every_probe_goes_over_ipv4() -> None:
     """
     code = [ln for ln in _script().splitlines() if not ln.lstrip().startswith("#")]
     probes = [ln for ln in code if re.search(r"(?<![\w-])curl\s", ln)]
-    assert probes
+    # The question to the public resolver, and the one way to a public name.
+    assert len(probes) == 2
+    assert 'edge_curl() { curl -4 "${PINS[@]}" "$@"; }' in probes[1]
     bad = [ln for ln in probes if not re.search(r"(?<![\w-])curl\s+-4\s", ln)]
     assert not bad, bad
 
 
+# -- asked of a public resolver, for curl and for ZAP (TheHub #63648) -----------
+
+
+def test_checks_and_scan_go_to_the_public_address(tmp_path: Path) -> None:
+    """Here as in CI since 2026-12-29, whoever asks the network's DNS gets the inside."""
+    r = _run(tmp_path)
+
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"Edge verified: {HUB}/ -> 200 via Cloudflare" in r.stdout
+    assert f"Edge verified for the scan: ZAP got 'HTTP/1.1 200 OK' from {HUB}/" in r.stdout
+    asked = []
+    for call in _calls(tmp_path):
+        url = call.split(" ", 1)[0]
+        if url.startswith(RESOLVERS):
+            asked.append(url)
+            continue
+        host = url.split("/")[2]
+        assert f" --resolve {host}:443:{','.join(PUBLIC)} " in call, call
+    assert asked == [
+        f"https://1.1.1.1/dns-query?name={name.split('/')[2]}&type=A"
+        for name in (HUB, SIBLING, APP, DEMO)
+    ]
+    args = (tmp_path / "zap.args").read_text(encoding="utf-8").split("\n")
+    assert args[args.index("-z") + 1] == "-silent"
+
+
+def test_a_silent_resolver_is_followed_by_the_second(tmp_path: Path) -> None:
+    r = _run(tmp_path, DNS_DEAD="1.1.1.1")
+
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert any(c.startswith("https://8.8.8.8/") for c in _calls(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"DNS_DEAD": "1.1.1.1 8.8.8.8"},
+        {"DNS_SAYS": ""},
+        {"DNS_SAYS": NOT_PUBLIC},
+        {"DNS_SAYS": f"{PUBLIC[0]} {NOT_PUBLIC}"},
+    ],
+    ids=["no-resolver", "no-address", "inside", "inside-among-public"],
+)
+def test_without_a_public_address_nothing_is_asked(tmp_path: Path, env: dict[str, str]) -> None:
+    r = _run(tmp_path, **env)
+
+    assert r.returncode != 0
+    assert "No public resolver gave a public address for hub.example.net" in r.stdout
+    assert all(c.startswith(RESOLVERS) for c in _calls(tmp_path))
+    assert NOT_PUBLIC not in r.stdout + r.stderr
+    assert not _scanned(tmp_path)
+
+
+def test_a_scan_that_reaches_the_inside_does_not_start(tmp_path: Path) -> None:
+    """The checks passed through Cloudflare, and that says nothing about ZAP."""
+    r = _run(tmp_path, ZAP_INSIDE="1")
+
+    assert r.returncode != 0
+    assert f"Edge verified: {HUB}/" in r.stdout
+    assert "without Cloudflare's headers (server='uvicorn'" in r.stdout
+    assert "Not crawling" in r.stdout
+    assert _uploaded(tmp_path) is None
+
+
+def test_a_scan_that_never_showed_its_way_is_not_uploaded(tmp_path: Path) -> None:
+    r = _run(tmp_path, HOOK_SKIPPED="1")
+
+    assert r.returncode != 0
+    assert "ZAP never showed that it scanned through Cloudflare" in r.stdout
+    assert _uploaded(tmp_path) is None
+
+
 def test_a_response_without_cloudflare_is_not_an_edge_scan(tmp_path: Path) -> None:
-    """A resolver that hands back the LAN address would make this a second dast-prod."""
+    """Pinned or not, an answer from the inside would make this a second dast-prod."""
     r = _run(tmp_path, NO_CF="1")
 
     assert r.returncode != 0
@@ -562,31 +752,40 @@ def test_an_open_perimeter_fails_before_any_scan(tmp_path: Path, url: str, code:
     assert _uploaded(tmp_path) is None
 
 
-# -- the tunnel, before and after it is narrowed (TheHub #63637) ----------------
+# -- the tunnel, and what it closes (TheHub #63637) ----------------------------
 
-#: Closed at the tunnel, step by step. Step 1 leaves hub's pages and API;
-#: step 2 leaves hub's webhook and nothing else.
-STEP_1 = [f"{HUB}/docs", f"{HUB}/openapi.json", *REFUSED[4:], f"{SIBLING}/healthz"]
-STEP_2 = [*REFUSED, f"{SIBLING}/healthz", f"{HUB}/"]
+#: Closed beside CLOSED, this leaves hub's webhook and nothing else of hub.
+HUB_CLOSED = [*HUB_API, f"{HUB}/"]
 
 
 def _closed(urls: list[str]) -> dict[str, int | str]:
     return dict.fromkeys(urls, "closed")
 
 
-def test_a_tunnel_narrowed_to_the_pages_is_scanned_as_before(tmp_path: Path) -> None:
-    r = _run(tmp_path, _closed(STEP_1))
+def test_every_row_is_reported_with_what_refused_it(tmp_path: Path) -> None:
+    r = _run(tmp_path)
 
     assert r.returncode == 0, r.stdout + r.stderr
-    assert f"ok   closed  {HUB}/docs" in r.stdout
-    assert f"ok   401  {HUB}/api/dev/stories" in r.stdout
-    assert _scanned(tmp_path)
-    assert _uploaded(tmp_path) is not None
+    for url in CLOSED:
+        assert f"  ok   closed  {url}  (" in r.stdout
+    for url in HUB_API:
+        assert f"  ok   401  {url}  (" in r.stdout
+
+
+def test_a_tunnel_opened_again_fails_though_a_gate_refuses(tmp_path: Path) -> None:
+    """A 401 from the app means the tunnel passed the request on."""
+    r = _run(tmp_path, dict.fromkeys(CLOSED, 401))
+
+    assert r.returncode != 0
+    for url in CLOSED:
+        assert f"::error::{url} answered 401, expected closed" in r.stdout
+    assert f"{len(CLOSED)} perimeter check(s) failed" in r.stdout
+    assert not _scanned(tmp_path)
 
 
 def test_a_tunnel_narrowed_to_the_webhook_passes_and_crawls_nothing(tmp_path: Path) -> None:
     """No page is left to crawl. A scan of the tunnel's 404 must not close findings."""
-    r = _run(tmp_path, _closed(STEP_2))
+    r = _run(tmp_path, _closed(HUB_CLOSED))
 
     assert r.returncode == 0, r.stdout + r.stderr
     assert "NO CRAWL" in r.stdout
@@ -595,7 +794,7 @@ def test_a_tunnel_narrowed_to_the_webhook_passes_and_crawls_nothing(tmp_path: Pa
 
 
 def test_with_the_start_page_closed_an_open_gate_still_fails(tmp_path: Path) -> None:
-    r = _run(tmp_path, {**_closed(STEP_2), f"{HUB}/docs": 200})
+    r = _run(tmp_path, {**_closed(HUB_CLOSED), f"{HUB}/docs": 200})
 
     assert r.returncode != 0
     assert f"{HUB}/docs answered 200" in r.stdout
@@ -619,7 +818,7 @@ def test_no_refused_address_passes_on_an_answer_that_is_no_refusal(tmp_path: Pat
 
 
 def test_no_answer_is_never_a_refusal(tmp_path: Path) -> None:
-    every = [*REFUSED, f"{SIBLING}/healthz", *MUST_ANSWER]
+    every = REFUSED + MUST_ANSWER
     r = _run(tmp_path, dict.fromkeys(every, "dead"))
 
     assert r.returncode != 0
@@ -628,7 +827,7 @@ def test_no_answer_is_never_a_refusal(tmp_path: Path) -> None:
 
 
 def test_an_address_that_must_answer_may_not_be_closed(tmp_path: Path) -> None:
-    r = _run(tmp_path, _closed(STEP_2 + MUST_ANSWER))
+    r = _run(tmp_path, _closed(HUB_CLOSED + MUST_ANSWER))
 
     assert r.returncode != 0
     assert f"{HUB}/<webhook> is closed at the tunnel" in r.stdout
@@ -636,13 +835,18 @@ def test_an_address_that_must_answer_may_not_be_closed(tmp_path: Path) -> None:
     assert "2 perimeter check(s) failed" in r.stdout
 
 
-def test_a_closed_start_page_before_an_open_api_fails(tmp_path: Path) -> None:
-    """Otherwise a slip that closes the pages alone ends the crawl on a green job."""
-    r = _run(tmp_path, _closed([*STEP_1, f"{HUB}/"]))
+@pytest.mark.parametrize("still_open", HUB_API, ids=["me", "stories"])
+def test_a_closed_start_page_before_an_open_api_fails(tmp_path: Path, still_open: str) -> None:
+    """Otherwise a slip that closes the pages alone ends the crawl on a green job.
+
+    Any address of hub's that still answers counts, not one of them.
+    """
+    r = _run(tmp_path, {**_closed(HUB_CLOSED), still_open: 401})
 
     assert r.returncode != 0
-    assert "but the API behind it answered 401" in r.stdout
+    assert f"but behind it these still answer: {still_open} (401)." in r.stdout
     assert "1 perimeter check(s) failed" in r.stdout
+    assert "NO CRAWL" not in r.stdout
 
 
 def test_the_webhooks_address_is_read_from_thehub_and_not_printed(tmp_path: Path) -> None:

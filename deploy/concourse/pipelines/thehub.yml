@@ -9646,7 +9646,7 @@ jobs:
   # capped at 5 minutes, passive rules only, on the same `daily` clock and in
   # the same `dast` serial group. Production is not hammered through
   # Cloudflare: this adds one bounded crawl a day, and the checks below are
-  # about fifteen single requests.
+  # about twenty single requests.
   #
   # **Its findings are `--tool zap-edge`, and that is the whole of the
   # separation (D-154).** Each LAN lane uploads under its own environment
@@ -9674,7 +9674,7 @@ jobs:
   # Through the tunnel, TheHub's IPS sees the WAN address in
   # CF-Connecting-IP, which is not in its trusted prefixes. Five 401s in five
   # minutes logs a `brute_force` event (critical). The perimeter checks below
-  # stay at four 401s on hub at most, but the crawl adds more. TheHub's IPS auto-bans
+  # stay at two 401s on hub at most, but the crawl adds more. TheHub's IPS auto-bans
   # only on a known attack-tool user agent, and ZAP's default user agent is
   # not one, so the scan does not lock the address out. That was read from
   # `services/security_monitor.py`, not measured.
@@ -9714,13 +9714,22 @@ jobs:
   # the only control. Cloudflare Access is on no rule. So the checks prove the
   # gate refuses an anonymous caller, rather than scanning behind it.
   #
-  # **An address may also be closed at the tunnel, and that is the better
-  # answer (TheHub #63637).** The tunnel answers an address it does not pass on
-  # with a 404 of its own, so no app sees the request. The checks take that
-  # beside the gate's 401, for the addresses that must be refused. So this lane
-  # is right whether the tunnel passes on much or little, and narrowing it, or
-  # undoing that, needs no change here. A few addresses must keep answering,
-  # and for those a closed tunnel fails the job.
+  # **The addresses come from a public resolver, for the checks and for ZAP
+  # (TheHub #63648).** The DNS a task is given may answer these names with an
+  # inside address. From 2026-12-29 it did, so this job stopped at its first
+  # check and nothing tested the public side. Now it asks 1.1.1.1, then 8.8.8.8,
+  # over HTTPS, and pins what they say: curl by `--resolve`, ZAP's Java by a
+  # hosts file of its own. With that file Java asks no DNS at all, so ZAP runs
+  # `-silent`: it scans with the add-ons of the pinned image and fetches none.
+  # The pins are not taken on trust. Curl and ZAP must each show Cloudflare's
+  # headers, ZAP before it crawls, and without them nothing is crawled.
+  #
+  # **Most addresses are closed at the tunnel (TheHub #63637).** It answers them
+  # with a 404 of its own, so no app sees the request. Those rows take nothing
+  # else, so a tunnel that opens again turns this job red. Opening one on
+  # purpose needs its row changed here. Hub's API may answer with the gate's 401
+  # or be closed. A few addresses must keep answering, and for those a closed
+  # tunnel fails the job.
   #
   # **With hub's start page closed there is nothing to crawl, so nothing is
   # crawled or uploaded.** ZAP would scan the tunnel's empty 404. Uploaded, that
@@ -9730,8 +9739,7 @@ jobs:
   #
   # **Only hub's findings are uploaded.** ((mykronos-public-url)) is MyKronos's
   # own asset. Its ingestion token must never resolve in this pipeline's scope
-  # (Import-EnvSecretsToVault.ps1). So it is checked here (the tunnel's 404
-  # outside the allowlist, a 401 inside it) and not scanned
+  # (Import-EnvSecretsToVault.ps1). So it is checked here and not scanned
   # into TheHub's findings. A ZAP scan of it belongs in the mykronos pipeline.
   #
   # `commit_sha` means what it means for `dast-prod`: the tip of
@@ -9777,6 +9785,8 @@ jobs:
             <<: *mykronos_env
             TARGET_URL: ((thehub-public-url))
             SIBLING_URL: ((mykronos-public-url))
+            APP_URL: ((mykronos-app-public-url))
+            DEMO_URL: ((thehub-demo-public-url))
             # TheHub #60724. Empty means unsigned, not failed.
             HUB_SCANNER_TOKEN: ((hub-scanner-token))
           run:
@@ -9787,6 +9797,8 @@ jobs:
                 set -uo pipefail
                 TARGET_URL="${TARGET_URL%/}"
                 SIBLING_URL="${SIBLING_URL%/}"
+                APP_URL="${APP_URL%/}"
+                DEMO_URL="${DEMO_URL%/}"
                 HDRS=$(mktemp)
                 BODY=$(mktemp)
                 if [ -z "${HUB_SCANNER_TOKEN:-}" ]; then
@@ -9794,10 +9806,52 @@ jobs:
                   echo "::warning::401s as real traffic and file a critical brute_force alert (#60724)."
                 fi
 
+                # 0. Where these names live, asked of a public resolver (TheHub
+                #    #63648, see the note above this job). Prints the addresses
+                #    of host $1, with commas. An answer that holds anything but
+                #    public addresses is no answer.
+                public_ips() {
+                  local resolver answer
+                  for resolver in https://1.1.1.1/dns-query https://8.8.8.8/resolve; do
+                    answer=$(curl -4 --silent --show-error --fail --max-time 15 \
+                      --retry 2 --retry-delay 3 -H 'accept: application/dns-json' \
+                      "$resolver?name=$1&type=A") || continue
+                    DNS_ANSWER="$answer" python3 -c '
+                import ipaddress, json, os, sys
+                answers = json.loads(os.environ["DNS_ANSWER"]).get("Answer", [])
+                ips = [a["data"] for a in answers if a["type"] == 1]
+                if not ips or not all(ipaddress.ip_address(ip).is_global for ip in ips):
+                    sys.exit(1)
+                print(",".join(ips))
+                ' && return 0
+                  done
+                  return 1
+                }
+                PINS=()
+                # What ZAP's Java reads in place of DNS: this container's own
+                # names, then the public ones.
+                EDGE_HOSTS=$(mktemp)
+                cat /etc/hosts > "$EDGE_HOSTS"
+                for url in "$TARGET_URL" "$SIBLING_URL" "$APP_URL" "$DEMO_URL"; do
+                  host="${url#https://}"
+                  host="${host%%/*}"
+                  ips=$(public_ips "$host") || {
+                    echo "::error::No public resolver gave a public address for $host."
+                    echo "::error::Not falling back to this network's DNS, which may name the inside (TheHub #63648)."
+                    exit 1
+                  }
+                  echo "Public DNS: $host is at $ips."
+                  PINS+=(--resolve "$host:443:$ips")
+                  for ip in ${ips//,/ }; do echo "$ip $host"; done >> "$EDGE_HOSTS"
+                done
+
+                # Every request to a public name goes through here, pinned.
+                #
                 # IPv4, because this host's IPv6 route is dead (#59976) and
                 # because ZAP's JVM prefers IPv4. These checks then measure the
                 # same path the scan takes.
-                #
+                edge_curl() { curl -4 "${PINS[@]}" "$@"; }
+
                 # --retry covers transport errors and 5xx. A 401 or 404 is an
                 # answer, and it is returned as one.
                 # TheHub #60724: `<ts>.<hmac_sha256(token, ts + path)>`, for
@@ -9822,7 +9876,7 @@ jobs:
                   : > "$BODY"
                   local sig
                   sig=$(sign_for "$1") || sig=""
-                  curl -4 --silent --show-error --max-time 30 \
+                  edge_curl --silent --show-error --max-time 30 \
                     --retry 3 --retry-delay 5 \
                     ${sig:+-H "X-Hub-Scanner: $sig"} \
                     -o "$BODY" -D "$HDRS" -w '%{http_code}' "$1"
@@ -9851,10 +9905,10 @@ jobs:
                   fi
                 }
 
-                # 1. Through Cloudflare, or not at all. A hosts entry or a
-                #    resolver that hands back the LAN address would turn this
-                #    into a second `dast-prod` under the edge's name. Every edge
-                #    response carries `server: cloudflare` and a `cf-ray`.
+                # 1. Through Cloudflare, or not at all. An address on the inside
+                #    would turn this into a second `dast-prod` under the edge's
+                #    name. Every edge response carries `server: cloudflare` and a
+                #    `cf-ray`.
                 code=$(status_of "$TARGET_URL/") || {
                   echo "::error::$TARGET_URL is not answering after retries (or its certificate does not verify)."
                   echo "::error::Refusing to report an empty scan as clean."
@@ -9874,23 +9928,27 @@ jobs:
                 #    anonymous internet caller may get; `closed` is the tunnel's
                 #    own refusal (closed_at_tunnel).
                 #
-                #    - Refused: 401 from the app's gate, or closed. A gated
-                #      path answering 200 here is the finding this lane exists
-                #      to catch, and it fails the job rather than waiting for a
-                #      dashboard.
+                #    - Refused: closed. Hub's API may also answer 401, from the
+                #      app's gate. Anything else here is the finding this lane
+                #      exists to catch, and it fails the job rather than waiting
+                #      for a dashboard.
                 #    - Must answer: one address per host that has to reach the
                 #      app. Closed there is a caller shut out by accident.
                 #
                 #    `unreachable` is in no list: no answer is not a refusal.
                 #
-                #    Four rows on hub take a 401, deliberately: TheHub's IPS
+                #    Few rows on hub take a 401, deliberately: TheHub's IPS
                 #    files `brute_force` at five in five minutes.
                 wrong=0
+                hub_open=""
                 expect() {
                   local url="$1" want="$2" why="$3" shown="${4:-$1}"
                   got=$(status_of "$url") || got="unreachable"
                   refuse_if_challenged "$shown"
                   if closed_at_tunnel "$got"; then got=closed; fi
+                  case "$url" in
+                    "$TARGET_URL"/*) [ "$got" = closed ] || hub_open="$hub_open $shown ($got)" ;;
+                  esac
                   case " $want " in
                     *" $got "*)
                       echo "  ok   $got  $shown  ($why)"
@@ -9907,20 +9965,20 @@ jobs:
                 echo "Must be refused:"
                 expect "$TARGET_URL/api/auth/me"     "401 closed" "no API without a token"
                 expect "$TARGET_URL/api/dev/stories" "401 closed" "no API without a token"
-                api="$got"
-                expect "$TARGET_URL/docs"            "401 closed" "Swagger is not public"
-                expect "$TARGET_URL/openapi.json"    "401 closed" "the schema is not public"
-                expect "$SIBLING_URL/"               "closed"     "outside the tunnel's path allowlist"
-                expect "$SIBLING_URL/api/health"     "401 closed" "no API without a token"
-                expect "$SIBLING_URL/docs"           "401 closed" "Swagger is not public"
-                echo "Open or closed, both are right:"
-                expect "$SIBLING_URL/healthz"        "200 closed" "the health line, which has no gate"
+                expect "$TARGET_URL/docs"            "closed"     "Swagger is not public"
+                expect "$TARGET_URL/openapi.json"    "closed"     "the schema is not public"
+                expect "$SIBLING_URL/"               "closed"     "only what GitHub calls is public"
+                expect "$SIBLING_URL/api/health"     "closed"     "only what GitHub calls is public"
+                expect "$SIBLING_URL/docs"           "closed"     "Swagger is not public"
+                expect "$SIBLING_URL/healthz"        "closed"     "only what GitHub calls is public"
+                expect "$APP_URL/"                   "closed"     "the dashboard is not public"
+                expect "$DEMO_URL/"                  "closed"     "the demo is not public"
 
-                # The start page closed while the API behind it still answers:
-                # nobody narrows a tunnel to that, and the crawl below would be
-                # skipped without anything having been closed.
-                if [ "$start" = closed ] && [ "$api" != closed ]; then
-                  echo "::error::$TARGET_URL/ is closed at the tunnel, but the API behind it answered $api."
+                # The start page closed while any of hub's rows above still
+                # answers: nobody narrows a tunnel to that, and the crawl below
+                # would be skipped with part of hub still open.
+                if [ "$start" = closed ] && [ -n "$hub_open" ]; then
+                  echo "::error::$TARGET_URL/ is closed at the tunnel, but behind it these still answer:$hub_open."
                   wrong=$((wrong + 1))
                 fi
 
@@ -9953,18 +10011,18 @@ jobs:
                 #    version is a zone setting nobody has measured, and this
                 #    image's OpenSSL may refuse to offer TLS 1.0 at all, so a
                 #    refusal here cannot say which end refused.
-                curl -4 -sS --max-time 30 --tlsv1.2 -o /dev/null "$TARGET_URL/" || {
+                edge_curl -sS --max-time 30 --tlsv1.2 -o /dev/null "$TARGET_URL/" || {
                   echo "::error::$TARGET_URL does not negotiate TLS 1.2 or later."
                   exit 1
                 }
                 for v in 1.0 1.1; do
-                  if curl -4 -s --max-time 15 "--tlsv$v" --tls-max "$v" -o /dev/null "$TARGET_URL/" 2>/dev/null; then
+                  if edge_curl -s --max-time 15 "--tlsv$v" --tls-max "$v" -o /dev/null "$TARGET_URL/" 2>/dev/null; then
                     echo "::warning::$TARGET_URL accepts TLS $v. Cloudflare's minimum TLS version is an operator setting."
                   else
                     echo "TLS $v: not negotiated. The edge refused it, or this client would not offer it."
                   fi
                 done
-                if [ -z "$(curl -4 -sS --max-time 30 -o /dev/null -D - "$TARGET_URL/" | grep -i '^strict-transport-security:')" ]; then
+                if [ -z "$(edge_curl -sS --max-time 30 -o /dev/null -D - "$TARGET_URL/" | grep -i '^strict-transport-security:')" ]; then
                   echo "::warning::$TARGET_URL/ sends no Strict-Transport-Security header at the edge."
                 fi
 
@@ -9980,7 +10038,8 @@ jobs:
                   exit 0
                 fi
 
-                # 4. The scan: `dast-prod`'s profile, plus a hook that signs.
+                # 4. The scan: `dast-prod`'s profile, plus a hook that signs and
+                #    looks where ZAP's requests end up.
                 #
                 # The hook and the sender script go in a private directory,
                 # never in /zap/wrk. That directory is the upload's
@@ -9988,6 +10047,7 @@ jobs:
                 SIGNER_DIR=$(mktemp -d)
                 export HUB_SCANNER_SCRIPT="$SIGNER_DIR/hub-scanner-sign.js"
                 export HUB_SCANNER_STATUS="$SIGNER_DIR/status"
+                export HUB_EDGE_STATUS="$SIGNER_DIR/edge"
                 HUB_SCANNER_HOST=$(python3 -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["TARGET_URL"]).hostname or "")')
                 export HUB_SCANNER_HOST
                 cat > "$HUB_SCANNER_SCRIPT" <<'JS'
@@ -10029,17 +10089,44 @@ jobs:
                 JS
                 cat > "$SIGNER_DIR/hook.py" <<'PY'
                 # TheHub #60724. Loads and enables the signing script once ZAP is up.
+                # TheHub #63648. Then looks where ZAP's own requests end up, before
+                # the crawl. An exception here ends zap-baseline with 3.
                 import os
 
                 NAME = "hub-scanner-sign"
 
 
-                def _status(text):
-                    with open(os.environ["HUB_SCANNER_STATUS"], "w") as handle:
+                def _status(text, name="HUB_SCANNER_STATUS"):
+                    with open(os.environ[name], "w") as handle:
                         handle.write(text)
 
 
                 def zap_started(zap, target):
+                    _load_signer(zap)
+                    _refuse_unless_edge(zap, target.rstrip("/") + "/")
+
+
+                def _refuse_unless_edge(zap, url):
+                    answer = zap.core.access_url(url)
+                    # A list of messages, or a word when ZAP could not ask.
+                    head = answer[0]["responseHeader"] if isinstance(answer, list) and answer else str(answer)
+                    first, *rest = head.splitlines() or [""]
+                    headers = {}
+                    for line in rest:
+                        name, _, value = line.partition(":")
+                        headers[name.strip().lower()] = value.strip()
+                    server, ray = headers.get("server", ""), headers.get("cf-ray", "")
+                    if server != "cloudflare" or not ray:
+                        print("::error::ZAP got '%s' from %s without Cloudflare's headers (server='%s', cf-ray='%s')."
+                              % (first, url, server, ray))
+                        print("::error::ZAP's requests do not traverse the edge. Not crawling.", flush=True)
+                        raise RuntimeError("ZAP does not reach the target through the edge")
+                    _status("cloudflare", "HUB_EDGE_STATUS")
+                    print("Edge verified for the scan: ZAP got '%s' from %s via Cloudflare (cf-ray %s)."
+                          % (first, url, ray), flush=True)
+
+
+                def _load_signer(zap):
                     if not os.environ.get("HUB_SCANNER_TOKEN"):
                         _status("unsigned")
                         return
@@ -10066,7 +10153,11 @@ jobs:
 
                 mkdir -p /zap/wrk
                 rc=0
-                zap-baseline.py -t "$TARGET_URL" -J zap.json -I -m 5 --hook="$SIGNER_DIR/hook.py" || rc=$?
+                # zap.sh reads Java's version from a line that says "version", and
+                # Java prints this variable first, so that word may not be in it.
+                export JAVA_TOOL_OPTIONS="-Djdk.net.hosts.file=$EDGE_HOSTS"
+                zap-baseline.py -t "$TARGET_URL" -J zap.json -I -m 5 -z "-silent" --hook="$SIGNER_DIR/hook.py" || rc=$?
+                unset JAVA_TOOL_OPTIONS
                 if [ "$rc" -gt 2 ]; then
                   echo "::error::zap-baseline exited $rc - a scan failure, not a result"
                   exit "$rc"
@@ -10075,6 +10166,10 @@ jobs:
                   echo "::error::ZAP wrote no report."
                   exit 1
                 }
+                if [ "$(cat "$HUB_EDGE_STATUS" 2>/dev/null)" != cloudflare ]; then
+                  echo "::error::ZAP never showed that it scanned through Cloudflare. Not uploading."
+                  exit 1
+                fi
 
                 # With a token set, an unsigned crawl means the signer is
                 # broken; it is not the empty-token case. It would raise the
