@@ -1091,15 +1091,20 @@ anchors:
   # The run and the copy are one task: one script, one soft timeout, one
   # memory guard. The upload and every report stay on this host; the
   # verdict is bound to the commit `export_tree` wrote. Copied from
-  # mykronos.yml's anchor of the same name, with this host's tag.
+  # mykronos.yml's anchor of the same name, with this host's tag. The image is
+  # linux_verdict's, which this worker already holds: a `get` of python is on
+  # the other worker, and streaming it here took 227 s of this step's 5m in
+  # build 582. Past the cap the whole suite runs again (TheHub #63493).
   linux_finished: &linux_finished
     task: linux-finished
     tags: [thehub]
     container_limits: {cpu: 512}
     timeout: 5m
-    image: python
     config:
       platform: linux
+      image_resource:
+        type: registry-image
+        source: { repository: curlimages/curl, tag: "8.11.1" }
       inputs: [{ name: ran, optional: true }]
       run:
         path: sh

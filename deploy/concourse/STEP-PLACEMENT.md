@@ -145,7 +145,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 
 | job | step | where | tags | evidence | rules | placement | n |
 |---|---|---|---|---|---|---|---|
-| (resource type check) | `check: registry-image` | check_every 1m (default) | - | R5 its tags would also place the fetch of its image for 252 checks and steps of this type here | R5 | this host | 1 |
+| (resource type check) | `check: registry-image` | check_every 1m (default) | - | R5 its tags would also place the fetch of its image for 253 checks and steps of this type here | R5 | this host | 1 |
 | (resource check) | `check: source` | check_every 1m (default) | - | R7 private git history, deploy key ((source-deploy-key)) | R7 | this host | 1 |
 | (resource check) | `check: deploy-tool-source` | check_every 1m (default) | - | R7 private git history, deploy key ((source-deploy-key)) | R7 | this host | 1 |
 | (resource check) | `check: ci-scan` | check_every 1m (default), version pinned | - | R1 ((registry)) | R1 | this host | 1 |
@@ -242,7 +242,7 @@ Rows that need this host, by evidence. *Only need* counts the rows where it is t
 | gate-smoke | `task: report-to-hub` | job > on_error | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | gate-smoke | `task: report-to-hub` | job > on_abort | - | R3 ((concourse-url)); R1 ((registry)); R3 ((thehub-url)) | R1 R3 | this host | 1 |
 | unit | `get: source` | plan | - | R7 private git history, deploy key ((source-deploy-key)) | R7 | this host | 1 |
-| unit | `get: python` | plan | - | R5 read here by task: export-tree, task: git-guards and 2 more | R5 | this host | 1 |
+| unit | `get: python` | plan | - | R5 read here by task: export-tree, task: git-guards and 1 more | R5 | this host | 1 |
 | unit | `get: ci-scan` | plan | - | R1 ((registry)) | R1 | this host | 1 |
 | unit | `task: preflight` | plan | thehub | R3 ((mykronos-url)) | R3 | this host | 1 |
 | unit | `task: report-check-run` | plan | thehub | R3 ((mykronos-url)) | R3 | this host | 1 |

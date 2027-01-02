@@ -8,7 +8,7 @@ Seven `thehub/unit` builds between 2026-12-14 and 2027-01-02 (555, 558, 568,
     72 s   streaming the python image to worker-2 (the `get` is on worker-1)
    166 s   streaming TheHub's checkout, `ran` and the results to worker-2
     64 s   apt-get, for git
-   595 s   pip, for the uploader and its dependencies
+   596 s   pip, for the uploader and its dependencies
      2 s   left, when the cap cut it off
 
 On 2026-12-28, with the host at full speed, the same step took 72 s in all, and
@@ -98,6 +98,16 @@ def test_the_upload_runs_where_its_image_and_checkout_already_are() -> None:
         get = next(s for s in plan if s.get("get") == name)
         assert not get.get("tags"), f"get: {name} left the untagged worker"
     assert not _upload().get("tags"), "upload-unit runs away from the volumes it reads"
+
+
+def test_linux_finished_streams_no_image() -> None:
+    """It reads one file inside a 5m cap, and the python image took 227 s of
+    it to arrive in build 582 (288 s in all). Past the cap it fails, and this
+    host then runs the whole suite a second time."""
+    step = _named("linux-finished")
+    assert "image" not in step, "linux-finished's image is streamed from another worker"
+    source = step["config"]["image_resource"]["source"]
+    assert source == {"repository": "curlimages/curl", "tag": "8.11.1"}
 
 
 # -- each phase is bounded and says so ---------------------------------------
