@@ -51,6 +51,9 @@ DEMO = "https://demo.example.net"
 #: What the stand-in public resolver says about every name.
 PUBLIC = ["104.16.0.1", "104.16.0.2"]
 RESOLVERS = ("https://1.1.1.1/", "https://8.8.8.8/")
+#: An address that is not public. A shared one (RFC 6598), because this repository
+#: takes no private one.
+NOT_PUBLIC = "100.64.1.2"
 
 
 def _doc() -> dict[str, Any]:
@@ -668,8 +671,8 @@ def test_a_silent_resolver_is_followed_by_the_second(tmp_path: Path) -> None:
     [
         {"DNS_DEAD": "1.1.1.1 8.8.8.8"},
         {"DNS_SAYS": ""},
-        {"DNS_SAYS": "10.1.2.3"},
-        {"DNS_SAYS": f"{PUBLIC[0]} 10.1.2.3"},
+        {"DNS_SAYS": NOT_PUBLIC},
+        {"DNS_SAYS": f"{PUBLIC[0]} {NOT_PUBLIC}"},
     ],
     ids=["no-resolver", "no-address", "inside", "inside-among-public"],
 )
@@ -679,7 +682,7 @@ def test_without_a_public_address_nothing_is_asked(tmp_path: Path, env: dict[str
     assert r.returncode != 0
     assert "No public resolver gave a public address for hub.example.net" in r.stdout
     assert all(c.startswith(RESOLVERS) for c in _calls(tmp_path))
-    assert "10.1.2.3" not in r.stdout + r.stderr
+    assert NOT_PUBLIC not in r.stdout + r.stderr
     assert not _scanned(tmp_path)
 
 
